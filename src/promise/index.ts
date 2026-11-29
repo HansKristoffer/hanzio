@@ -1,7 +1,22 @@
+const noop = () => {}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+	return (
+		(typeof value === 'object' || typeof value === 'function') &&
+		value !== null &&
+		'then' in value &&
+		typeof value.then === 'function'
+	)
+}
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+	;(timer as { unref?: () => void }).unref?.()
+}
+
 export type BackgroundPromiseOptions = {
-	onError?: (error: unknown) => void
-	onSuccess?: () => void
-	scheduler?: (callback: () => void) => void
+	onError?: ((error: unknown) => void) | undefined
+	onSuccess?: (() => void) | undefined
+	scheduler?: ((callback: () => void) => void) | undefined
 }
 
 export type Success<T> = {
@@ -68,36 +83,48 @@ export function backgroundPromiseSync<T>(
 	})
 }
 
-/** Resolves after `ms`; rejects with `signal.reason` if the signal aborts first. */
+/**
+ * Resolves after `ms`; rejects with `signal.reason` if the signal aborts first.
+ * Rejects with a `RangeError` when `ms` is negative or not finite.
+ */
 export function promiseTimeout(
 	ms: number,
-	options: { signal?: AbortSignal } = {}
+	options: { signal?: AbortSignal | undefined } = {}
 ): Promise<void> {
+	if (!Number.isFinite(ms) || ms < 0) {
+		return Promise.reject(
+			new RangeError(`ms must be a finite number >= 0, got ${ms}`)
+		)
+	}
 	const { signal } = options
+	if (!signal) {
+		return new Promise((resolve) => {
+			setTimeout(resolve, ms)
+		})
+	}
+	if (signal.aborted) {
+		return Promise.reject(signal.reason)
+	}
 	return new Promise((resolve, reject) => {
-		if (signal?.aborted) {
-			reject(signal.reason)
-			return
-		}
-
 		const onAbort = () => {
 			clearTimeout(timer)
-			reject(signal?.reason)
+			reject(signal.reason)
 		}
 		const timer = setTimeout(() => {
-			signal?.removeEventListener('abort', onAbort)
+			signal.removeEventListener('abort', onAbort)
 			resolve()
 		}, ms)
-		signal?.addEventListener('abort', onAbort, { once: true })
+		signal.addEventListener('abort', onAbort, { once: true })
 	})
 }
 
 /**
  * Accepts a promise or a function; sync throws inside the function are
- * captured too.
+ * captured too. The error is `unknown` because anything can be thrown; pass
+ * `E` (`tryCatch<User, ApiError>(...)`) only when you know what rejects.
  */
-export async function tryCatch<T, E = Error>(
-	input: Promise<T> | (() => T | Promise<T>)
+export async function tryCatch<T, E = unknown>(
+	input: PromiseLike<T> | (() => T | PromiseLike<T>)
 ): Promise<Result<T, E>> {
 	try {
 		return ok(await (typeof input === 'function' ? input() : input))
@@ -122,55 +149,92 @@ export class PromiseTimeoutError extends Error {
  * timeout, so the underlying work can stop too.
  */
 export async function withTimeout<T>(
-	input: Promise<T> | ((signal: AbortSignal) => Promise<T>),
+	input: PromiseLike<T> | ((signal: AbortSignal) => T | PromiseLike<T>),
 	ms: number,
-	options: { signal?: AbortSignal; message?: string } = {}
+	options: {
+		signal?: AbortSignal | undefined
+		message?: string | undefined
+	} = {}
 ): Promise<T> {
-	const controller = new AbortController()
-	const onAbort = () => controller.abort(options.signal?.reason)
-	if (options.signal?.aborted) {
-		onAbort()
-	} else {
-		options.signal?.addEventListener('abort', onAbort, { once: true })
+	const { signal, message } = options
+	const isFactory = typeof input === 'function'
+
+	if (!Number.isFinite(ms) || ms < 0) {
+		if (!isFactory) void Promise.resolve(input).catch(noop)
+		throw new RangeError(
+			`Timeout must be a non-negative finite number, got ${ms}`
+		)
 	}
 
+	if (signal?.aborted) {
+		if (!isFactory) void Promise.resolve(input).catch(noop)
+		throw signal.reason
+	}
+
+	if (!isFactory) {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		let onAbort: (() => void) | undefined
+		const racer = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				reject(new PromiseTimeoutError(ms, message))
+			}, ms)
+			if (signal) {
+				onAbort = () => reject(signal.reason)
+				signal.addEventListener('abort', onAbort, { once: true })
+			}
+		})
+		try {
+			return await Promise.race([input, racer])
+		} finally {
+			clearTimeout(timer)
+			if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+		}
+	}
+
+	const controller = new AbortController()
+	const onAbort = () => controller.abort(signal!.reason)
+	signal?.addEventListener('abort', onAbort, { once: true })
+
 	const timer = setTimeout(
-		() => controller.abort(new PromiseTimeoutError(ms, options.message)),
+		() => controller.abort(new PromiseTimeoutError(ms, message)),
 		ms
 	)
-	let rejectOnAbort: () => void = () => {}
+	let rejectOnAbort: () => void = noop
 
 	try {
+		const result = input(controller.signal)
+		if (controller.signal.aborted) {
+			if (isPromiseLike(result)) void Promise.resolve(result).catch(noop)
+			throw controller.signal.reason
+		}
+		if (!isPromiseLike(result)) return result
+
 		const aborted = new Promise<never>((_, reject) => {
 			rejectOnAbort = () => reject(controller.signal.reason)
 			controller.signal.addEventListener('abort', rejectOnAbort, { once: true })
 		})
-		if (controller.signal.aborted) throw controller.signal.reason
-
-		const promise =
-			typeof input === 'function' ? input(controller.signal) : input
-		return await Promise.race([promise, aborted])
+		return await Promise.race([result, aborted])
 	} finally {
 		clearTimeout(timer)
-		options.signal?.removeEventListener('abort', onAbort)
+		signal?.removeEventListener('abort', onAbort)
 		controller.signal.removeEventListener('abort', rejectOnAbort)
 	}
 }
 
 export type BackoffOptions = {
 	/** Delay for the first retry (default 300ms). */
-	baseMs?: number
+	baseMs?: number | undefined
 	/** Upper bound for any delay (default 30s). */
-	maxMs?: number
+	maxMs?: number | undefined
 	/**
 	 * `true`/`'full'`: random delay in [0, computed] (default).
 	 * `'partial'`: computed plus 0–`jitterRatio` extra (may exceed `maxMs`).
 	 */
-	jitter?: boolean | 'full' | 'partial'
+	jitter?: boolean | 'full' | 'partial' | undefined
 	/** Max extra fraction for `'partial'` jitter (default 0.25). */
-	jitterRatio?: number
+	jitterRatio?: number | undefined
 	/** Source of randomness in [0, 1) (default `Math.random`). */
-	random?: () => number
+	random?: (() => number) | undefined
 }
 
 /** Exponential backoff delay for a 1-based retry attempt. */
@@ -185,6 +249,7 @@ export function exponentialBackoff(
 		jitterRatio = 0.25,
 		random = Math.random
 	} = options
+	if (baseMs === 0) return 0
 	const delay = Math.min(maxMs, baseMs * 2 ** Math.max(0, attempt - 1))
 
 	if (jitter === 'partial') {
@@ -195,26 +260,47 @@ export function exponentialBackoff(
 
 export type RetryOptions = {
 	/** Retries after the first attempt (default 3). */
-	retries?: number
+	retries?: number | undefined
 	/** Delay before retry `attempt` (1-based). Default: `exponentialBackoff`. */
-	delayMs?: number | ((attempt: number, error: unknown) => number)
-	/** Return false to stop retrying and rethrow (default: always retry). */
-	shouldRetry?: (error: unknown, attempt: number) => boolean
-	onRetry?: (error: unknown, attempt: number, delayMs: number) => void
-	signal?: AbortSignal
+	delayMs?: number | ((attempt: number, error: unknown) => number) | undefined
+	/** Return false to stop retrying and rethrow (`attempt` is 1-based; default: always retry). */
+	shouldRetry?: ((error: unknown, attempt: number) => boolean) | undefined
+	/** Called before waiting for retry `attempt` (1-based). */
+	onRetry?:
+		| ((error: unknown, attempt: number, delayMs: number) => void)
+		| undefined
+	signal?: AbortSignal | undefined
 }
 
+/**
+ * Calls `fn` and retries on failure. `fn` receives a 0-based `attempt`
+ * (`0` on the initial call, `1` on the first retry, ...), while `shouldRetry`,
+ * `delayMs`, and `onRetry` receive the 1-based retry number (`1` before the
+ * first retry, ...).
+ */
 export async function retry<T>(
-	fn: (context: { attempt: number; signal?: AbortSignal }) => Promise<T> | T,
+	fn: (context: {
+		attempt: number
+		signal?: AbortSignal | undefined
+	}) => Promise<T> | T,
 	options: RetryOptions = {}
 ): Promise<T> {
 	const { retries = 3, delayMs, shouldRetry, onRetry, signal } = options
+	if (
+		!(retries >= 0) ||
+		(!Number.isInteger(retries) && retries !== Number.POSITIVE_INFINITY)
+	) {
+		throw new Error(
+			`Retries must be a non-negative integer or Infinity, got ${retries}`
+		)
+	}
 
 	for (let attempt = 0; ; attempt++) {
 		signal?.throwIfAborted()
 		try {
 			return await fn({ attempt, signal })
 		} catch (error) {
+			signal?.throwIfAborted()
 			const nextAttempt = attempt + 1
 			if (attempt >= retries || shouldRetry?.(error, nextAttempt) === false) {
 				throw error
@@ -240,22 +326,33 @@ function retryDelay(
 export async function pMap<T, R>(
 	items: Iterable<T>,
 	fn: (item: T, index: number) => Promise<R> | R,
-	options: { concurrency?: number; signal?: AbortSignal } = {}
+	options: {
+		concurrency?: number | undefined
+		signal?: AbortSignal | undefined
+	} = {}
 ): Promise<R[]> {
 	const { concurrency = Number.POSITIVE_INFINITY, signal } = options
 	if (!(concurrency >= 1)) {
-		throw new Error('Concurrency must be at least 1')
+		throw new Error(`Concurrency must be at least 1, got ${concurrency}`)
 	}
+	signal?.throwIfAborted()
 
 	const list = [...items]
 	const results = new Array<R>(list.length)
-	// One iterator shared by every worker: each item is claimed by exactly one of them.
-	const unclaimed = list.entries()
+	let nextIndex = 0
+	let stopped = false
 
 	const worker = async () => {
-		for (const [index, item] of unclaimed) {
-			signal?.throwIfAborted()
-			results[index] = await fn(item, index)
+		while (!stopped) {
+			const index = nextIndex++
+			if (index >= list.length) return
+			try {
+				signal?.throwIfAborted()
+				results[index] = await fn(list[index] as T, index)
+			} catch (error) {
+				stopped = true
+				throw error
+			}
 		}
 	}
 
@@ -267,11 +364,16 @@ export async function pMap<T, R>(
 
 export type TaskPool = {
 	/** Queues `task`; it starts once a slot is free. */
-	run<T>(task: () => Promise<T>): Promise<T>
+	run<T>(task: () => T | PromiseLike<T>): Promise<T>
 	/** Resolves once every queued and active task has settled; rejects with the first failure. */
 	drain(): Promise<void>
 	/** Throws the abort reason or the first failure, if any. */
 	throwIfFailed(): void
+}
+
+type QueuedTask = {
+	start: () => void
+	reject: (error: unknown) => void
 }
 
 /**
@@ -281,8 +383,9 @@ export type TaskPool = {
  * The first failure, or an abort, discards queued tasks and rejects later
  * `run` calls; `drain` waits for active tasks to settle before rejecting with
  * it. Pass the same `signal` to the tasks' IO so an abort interrupts them too.
- * `stopOnError: false` keeps the pool running when a task fails, for callers
- * that retry or fall back per task.
+ * `stopOnError: false` keeps the pool running when a task fails: task errors
+ * only reject their own `run` promise (neither `drain` nor `throwIfFailed`
+ * fails for them), while `signal` aborts still stop the pool.
  *
  * A `run` promise that is never awaited does not cause an unhandled rejection;
  * `drain` still reports its failure.
@@ -294,8 +397,8 @@ export type TaskPool = {
  */
 export function createTaskPool(options: {
 	concurrency: number
-	signal?: AbortSignal
-	stopOnError?: boolean
+	signal?: AbortSignal | undefined
+	stopOnError?: boolean | undefined
 }): TaskPool {
 	const { concurrency, signal, stopOnError = true } = options
 	if (!Number.isInteger(concurrency) || concurrency < 1) {
@@ -304,69 +407,140 @@ export function createTaskPool(options: {
 		)
 	}
 
-	const queued: { start: () => void; reject: (error: unknown) => void }[] = []
+	let queued: (QueuedTask | undefined)[] = []
+	let head = 0
 	const idle: (() => void)[] = []
 	let active = 0
 	let failed = false
 	let failure: unknown
+	let abortAttached = false
+
+	const hasQueued = () => head < queued.length
+
+	const shiftQueued = (): QueuedTask | undefined => {
+		if (head >= queued.length) return undefined
+		const task = queued[head]
+		queued[head] = undefined
+		head += 1
+		if (head === queued.length) {
+			queued.length = 0
+			head = 0
+		} else if (head >= 1024 && head * 2 >= queued.length) {
+			queued = queued.slice(head)
+			head = 0
+		}
+		return task
+	}
+
+	const onAbort = () => {
+		abortAttached = false
+		stop(signal!.reason)
+		if (!active && !hasQueued()) {
+			for (const resolve of idle.splice(0)) resolve()
+		}
+	}
+
+	const attachAbort = () => {
+		if (signal && !abortAttached) {
+			abortAttached = true
+			signal.addEventListener('abort', onAbort, { once: true })
+		}
+	}
+
+	const detachAbort = () => {
+		if (signal && abortAttached) {
+			abortAttached = false
+			signal.removeEventListener('abort', onAbort)
+		}
+	}
+
 	const throwIfFailed = () => {
 		signal?.throwIfAborted()
 		if (failed) throw failure
 	}
+
 	const stop = (error: unknown) => {
 		if (!failed) {
 			failed = true
 			failure = error
 		}
-		for (const task of queued.splice(0)) task.reject(failure)
+		detachAbort()
+		if (hasQueued()) {
+			const start = head
+			const items = queued
+			queued = []
+			head = 0
+			for (let i = start; i < items.length; i++) {
+				items[i]?.reject(failure)
+			}
+		}
 	}
+
 	const dispatch = () => {
 		if (signal?.aborted) stop(signal.reason)
-		while (!failed && active < concurrency && queued.length) {
+		while (!failed && active < concurrency && hasQueued()) {
 			active += 1
-			queued.shift()!.start()
+			shiftQueued()!.start()
 		}
-		if (!active && !queued.length) {
-			for (const resolve of idle.splice(0)) resolve()
+		if (hasQueued()) {
+			attachAbort()
+		} else {
+			detachAbort()
+			if (!active) {
+				for (const resolve of idle.splice(0)) resolve()
+			}
 		}
 	}
-	const run = <T>(task: () => Promise<T>): Promise<T> => {
+
+	const run = <T>(task: () => T | PromiseLike<T>): Promise<T> => {
+		if (failed || signal?.aborted) {
+			if (signal?.aborted) stop(signal.reason)
+			const rejected = Promise.reject<never>(failure)
+			void rejected.catch(noop)
+			return rejected
+		}
 		const result = new Promise<T>((resolve, reject) => {
-			if (failed || signal?.aborted) {
-				stop(signal?.aborted ? signal.reason : failure)
-				reject(failure)
-				return
-			}
 			queued.push({
 				reject,
 				start: () => {
 					// Starting in a microtask makes a synchronous throw from `task` a rejection too.
-					void Promise.resolve()
-						.then(() => {
-							throwIfFailed()
-							return task()
-						})
-						.then(resolve, (error: unknown) => {
-							if (stopOnError || signal?.aborted) stop(error)
+					queueMicrotask(() => {
+						const onError = (error: unknown) => {
+							if (signal?.aborted) {
+								stop(signal.reason)
+							} else if (stopOnError) {
+								stop(error)
+							}
 							reject(error)
-						})
-						.finally(() => {
 							active -= 1
 							dispatch()
-						})
+						}
+						try {
+							throwIfFailed()
+							Promise.resolve(task()).then((value) => {
+								resolve(value)
+								active -= 1
+								dispatch()
+							}, onError)
+						} catch (error) {
+							onError(error)
+						}
+					})
 				}
 			})
 			dispatch()
 		})
-		void result.catch(() => {})
+		void result.catch(noop)
 		return result
 	}
+
 	const drain = async () => {
-		if (active || queued.length) {
+		if (active || hasQueued()) {
 			await new Promise<void>((resolve) => idle.push(resolve))
 		}
 		throwIfFailed()
 	}
+
 	return { run, drain, throwIfFailed }
 }
 
@@ -415,16 +589,29 @@ export function anySignal(
 
 /** Aborts with a `TimeoutError` after `ms`, or earlier if `signal` aborts. */
 export function timeoutSignal(ms: number, signal?: AbortSignal): AbortSignal {
+	if (!Number.isFinite(ms) || ms < 0) {
+		throw new RangeError(
+			`Timeout must be a non-negative finite number, got ${ms}`
+		)
+	}
+	if (signal?.aborted) return signal
 	if (typeof AbortSignal.timeout === 'function') {
 		return anySignal(AbortSignal.timeout(ms), signal)
 	}
 	const controller = new AbortController()
-	setTimeout(() => {
+	const onAbort = () => {
+		clearTimeout(timer)
+		controller.abort(signal!.reason)
+	}
+	const timer = setTimeout(() => {
+		signal?.removeEventListener('abort', onAbort)
 		const reason = new Error('The operation timed out.')
 		reason.name = 'TimeoutError'
 		controller.abort(reason)
 	}, ms)
-	return anySignal(controller.signal, signal)
+	unrefTimer(timer)
+	signal?.addEventListener('abort', onAbort, { once: true })
+	return controller.signal
 }
 
 /**
@@ -436,7 +623,7 @@ export async function raceAbort<T>(
 	signal: AbortSignal | undefined
 ): Promise<T> {
 	if (!signal) return promise
-	let onAbort = () => {}
+	let onAbort = noop
 	const aborted = new Promise<never>((_, reject) => {
 		onAbort = () => reject(signal.reason)
 		if (signal.aborted) {
@@ -467,7 +654,7 @@ export type LatestGuard = {
 /** Ignores results of async work superseded by a newer call. */
 export function createLatestGuard(): LatestGuard {
 	let current = 0
-	const isCurrent = (token: number) => token === current
+	const isCurrent = (token: number) => token > 0 && token === current
 	return {
 		next: () => ++current,
 		isCurrent,

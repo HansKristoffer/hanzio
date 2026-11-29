@@ -1,5 +1,6 @@
 import { describe, expect, expectTypeOf, test } from 'bun:test'
 import i18next from 'i18next'
+import { createRenderer, defineComponent } from 'vue'
 import { createMemoryStorage } from '../storage'
 import { defineLocales } from '.'
 import { initI18next } from './i18next'
@@ -35,7 +36,19 @@ describe('createVueI18n', () => {
 	})
 
 	test('types messages and the composer by the registry', () => {
-		const vue = createVueI18n({ locales, messages })
+		const vue = createVueI18n({
+			locales,
+			messages,
+			missingWarn: false,
+			fallbackWarn: false,
+			fallbackFormat: true,
+			warnHtmlMessage: false,
+			escapeParameter: true,
+			pluralRules: {},
+			inheritLocale: false,
+			storageKey: undefined,
+			storage: undefined
+		})
 
 		function typeAssertions() {
 			expectTypeOf(vue.setLocale).parameter(0).toEqualTypeOf<'en' | 'da'>()
@@ -46,8 +59,96 @@ describe('createVueI18n', () => {
 			t('hi')
 			// @ts-expect-error the da catalog is missing
 			createVueI18n({ locales, messages: { en: messages.en } })
+			createVueI18n({
+				locales,
+				messages: {
+					en: messages.en,
+					da: messages.da,
+					// @ts-expect-error extra locale is rejected via NoInfer<L>
+					fr: messages.en
+				}
+			})
 		}
 		expectTypeOf(typeAssertions).toBeFunction()
+	})
+
+	test('returns the live vue-i18n composer directly with getters/setters intact', () => {
+		const vue = createVueI18n({ locales, messages, missingWarn: false })
+		let captured: ReturnType<typeof vue.useI18n<{ hi: 'name' }>> | undefined
+		const noop = () => {}
+		const { createApp } = createRenderer<object, object>({
+			createElement: () => ({}),
+			createText: () => ({}),
+			createComment: () => ({}),
+			setText: noop,
+			setElementText: noop,
+			insert: noop,
+			remove: noop,
+			parentNode: () => null,
+			nextSibling: () => null,
+			patchProp: noop
+		})
+		const Root = defineComponent({
+			setup() {
+				captured = vue.useI18n<{ hi: 'name' }>()
+				return () => null
+			}
+		})
+		const app = createApp(Root)
+		app.use(vue.i18n)
+		app.mount({})
+		app.unmount()
+
+		expect(captured as unknown).toBe(vue.i18n.global as unknown)
+		expect(captured!.t('hi', { name: 'Ada' })).toBe('Hi Ada')
+		expect(captured!.missingWarn).toBe(false)
+		captured!.missingWarn = true
+		expect(vue.i18n.global.missingWarn).toBe(true)
+	})
+
+	test('updates documentElement.lang safely when documentElement is present or absent', () => {
+		const globals = globalThis as {
+			document?: { documentElement?: { lang: string } | null }
+		}
+		const prev = globals.document
+		try {
+			globals.document = { documentElement: null }
+			const vueNull = createVueI18n({ locales, messages })
+			expect(() => vueNull.setLocale('da')).not.toThrow()
+
+			const root = { lang: '' }
+			globals.document = { documentElement: root }
+			const vueDom = createVueI18n({ locales, messages })
+			expect(root.lang).toBe('en-US')
+			vueDom.setLocale('da')
+			expect(root.lang).toBe('da-DK')
+		} finally {
+			if (prev === undefined) delete globals.document
+			else globals.document = prev
+		}
+	})
+
+	test('starts in the first supported navigator.languages entry', () => {
+		const globals = globalThis as {
+			navigator?: { languages?: readonly string[]; language?: string }
+		}
+		const prev = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+		try {
+			Object.defineProperty(globalThis, 'navigator', {
+				configurable: true,
+				value: { languages: ['fr-FR', 'da-DK', 'en-US'], language: 'en-US' }
+			})
+			expect(
+				createVueI18n({ locales, messages }).i18n.global.locale.value
+			).toBe('da')
+			globals.navigator = { language: 'da' }
+			expect(
+				createVueI18n({ locales, messages }).i18n.global.locale.value
+			).toBe('da')
+		} finally {
+			if (prev) Object.defineProperty(globalThis, 'navigator', prev)
+			else delete globals.navigator
+		}
 	})
 
 	test('falls back to the default locale', () => {
@@ -104,16 +205,112 @@ describe('initI18next', () => {
 		await next.ready
 		expect(next.locale()).toBe('en')
 	})
+
+	test('setLocale and syncLocale wait for ready before changing language', async () => {
+		let releaseStorage!: (value: string | null) => void
+		const map = new Map<string, string>()
+		const storage = {
+			getItem: () =>
+				new Promise<string | null>((resolve) => {
+					releaseStorage = resolve
+				}),
+			setItem: async (key: string, value: string) => {
+				map.set(key, value)
+			},
+			removeItem: async (key: string) => {
+				map.delete(key)
+			}
+		}
+		const i18n = i18next.createInstance()
+		const app = initI18next(i18n, {
+			showSupportNotice: false,
+			locales,
+			resources,
+			storageKey: 'ui-locale',
+			storage
+		})
+
+		// Call syncLocale before ready resolves; init must not overwrite it.
+		const syncing = app.syncLocale('da-DK')
+		releaseStorage('en')
+		await syncing
+
+		expect(app.locale()).toBe('da')
+		expect(map.get('ui-locale')).toBe('da')
+	})
+
+	test('throws when only one of storageKey and storage is passed', () => {
+		const storage = {
+			getItem: async () => null,
+			setItem: async () => {},
+			removeItem: async () => {}
+		}
+		const loose = initI18next as (
+			i18n: unknown,
+			options: Record<string, unknown>
+		) => unknown
+		expect(() =>
+			loose(i18next.createInstance(), { locales, resources, storage })
+		).toThrow(
+			new TypeError(
+				'initI18next needs storageKey and storage together; got only storage'
+			)
+		)
+		expect(() =>
+			loose(i18next.createInstance(), {
+				locales,
+				resources,
+				storageKey: 'ui-locale'
+			})
+		).toThrow('got only storageKey')
+
+		function typeAssertions() {
+			// @ts-expect-error storage without storageKey
+			initI18next(i18next.createInstance(), { locales, resources, storage })
+			const keyOnly = { locales, resources, storageKey: 'ui-locale' }
+			// @ts-expect-error storageKey without storage
+			initI18next(i18next.createInstance(), keyOnly)
+		}
+		expectTypeOf(typeAssertions).toBeFunction()
+	})
+
+	test('types resources via NoInfer and accepts explicit undefined optionals', () => {
+		function typeAssertions() {
+			initI18next(i18next.createInstance(), {
+				locales,
+				resources,
+				deviceLocales: undefined,
+				storageKey: undefined,
+				storage: undefined
+			})
+			initI18next(i18next.createInstance(), {
+				locales,
+				// @ts-expect-error the da resource is missing
+				resources: { en: resources.en }
+			})
+			initI18next(i18next.createInstance(), {
+				locales,
+				resources: {
+					en: resources.en,
+					da: resources.da,
+					// @ts-expect-error extra locale is rejected via NoInfer<L>
+					fr: resources.en
+				}
+			})
+		}
+		expectTypeOf(typeAssertions).toBeFunction()
+	})
 })
 
 describe('localeCatalogReloadPlugin', () => {
-	function run(file: string, environment = 'client') {
+	function run(
+		file: string,
+		environment = 'client',
+		ids = ['virtual:intlify-i18n-0', '/src/main.ts']
+	) {
 		const invalidated: string[] = []
 		const sent: unknown[] = []
-		const modules = new Map([
-			['virtual:intlify-i18n-0', { id: 'virtual:intlify-i18n-0' }],
-			['/src/main.ts', { id: '/src/main.ts' }]
-		])
+		const modules = new Map(ids.map((id) => [id, { id }]))
 		const context = {
 			environment: {
 				name: environment,
@@ -133,16 +330,30 @@ describe('localeCatalogReloadPlugin', () => {
 		return { result, invalidated, sent }
 	}
 
-	test('invalidates catalog modules and reloads on a catalog change', () => {
-		expect(run('/app/src/locales/da.json')).toEqual({
+	test('invalidates catalog modules (with or without leading \\0) and reloads on client', () => {
+		expect(
+			run('/app/src/locales/da.json', 'client', [
+				'virtual:intlify-i18n-0',
+				'\0virtual:intlify-i18n-1',
+				'/src/main.ts'
+			])
+		).toEqual({
 			result: [],
-			invalidated: ['virtual:intlify-i18n-0'],
+			invalidated: ['virtual:intlify-i18n-0', '\0virtual:intlify-i18n-1'],
 			sent: [{ type: 'full-reload' }]
 		})
 	})
 
-	test('ignores other files and non-client environments', () => {
-		expect(run('/app/src/main.ts').sent).toEqual([])
-		expect(run('/app/src/locales/da.json', 'ssr').sent).toEqual([])
+	test('invalidates SSR modules without sending full-reload, and ignores unrelated files', () => {
+		expect(run('/app/src/main.ts')).toEqual({
+			result: undefined,
+			invalidated: [],
+			sent: []
+		})
+		expect(run('/app/src/locales/da.json', 'ssr')).toEqual({
+			result: [],
+			invalidated: ['virtual:intlify-i18n-0'],
+			sent: []
+		})
 	})
 })

@@ -274,6 +274,20 @@ describe('typedSwitch runtime behavior', () => {
 			)
 		})
 
+		test('reports null instead of object when discriminant value is null', () => {
+			const invalidEvent = { type: null } as unknown as Event
+
+			expect(() =>
+				typedSwitch(invalidEvent, 'type', {
+					click: () => 'clicked',
+					scroll: () => 'scrolled',
+					key: () => 'keyed'
+				})
+			).toThrow(
+				'Invalid discriminant value for key "type": expected string, number or boolean, received null'
+			)
+		})
+
 		test('throws on unhandled object discriminant without default', () => {
 			const invalidEvent = { type: 'hover' } as unknown as Event
 
@@ -568,6 +582,45 @@ describe('typedSwitch object mode type inference', () => {
 		expectTypeOf(fromRow).toEqualTypeOf<string | number>()
 		expect(fromRow).toBe(2)
 		expect(fromShape).toBe(6)
+	})
+
+	test('preserves readonly discriminants while keeping mutable ones mutable', () => {
+		type ReadonlyRow = { readonly id: string; readonly status: 'a' | 'b' | 'c' }
+		type MutableRow = { id: string; status: 'a' | 'b' | 'c' }
+
+		const assertMutability = (ro: ReadonlyRow, mut: MutableRow) => {
+			typedSwitch(ro, 'status', {
+				a: (r) => {
+					expectTypeOf(r.status).toEqualTypeOf<'a'>()
+					// @ts-expect-error status must stay readonly after narrowing
+					r.status = 'a'
+				},
+				b: () => {},
+				c: () => {}
+			})
+
+			typedSwitch(ro, 'status', { a: () => {} }, (r) => {
+				expectTypeOf(r.status).toEqualTypeOf<'b' | 'c'>()
+				// @ts-expect-error status must stay readonly in default handler
+				r.status = 'b'
+			})
+
+			typedSwitch(mut, 'status', {
+				a: (r) => {
+					expectTypeOf(r.status).toEqualTypeOf<'a'>()
+					r.status = 'a'
+				},
+				b: () => {},
+				c: () => {}
+			})
+
+			typedSwitch(mut, 'status', { a: () => {} }, (r) => {
+				expectTypeOf(r.status).toEqualTypeOf<'b' | 'c'>()
+				r.status = 'b'
+			})
+		}
+
+		expect(assertMutability).toBeDefined()
 	})
 
 	test('with default: a member whose discriminant is a union is narrowed to unhandled values', () => {

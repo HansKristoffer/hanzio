@@ -12,13 +12,16 @@ export type SecretErrorCode =
 /** Contains only safe diagnostic metadata; never attach underlying errors. */
 export class SecretLoadError extends Error {
 	readonly code: SecretErrorCode
-	readonly operation?: string
-	readonly status?: number
+	readonly operation?: string | undefined
+	readonly status?: number | undefined
 
 	constructor(
 		code: SecretErrorCode,
 		message: string,
-		details: { operation?: string; status?: number } = {}
+		details: {
+			operation?: string | undefined
+			status?: number | undefined
+		} = {}
 	) {
 		super(message)
 		this.name = 'SecretLoadError'

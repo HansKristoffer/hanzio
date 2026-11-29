@@ -1,11 +1,11 @@
 import { stableStringify } from '../string'
 
 type AnyFunction = (...args: never[]) => unknown
-type CachedFunction<
+
+export type CachedFunction<
 	T extends AnyFunction,
 	TPeek = Awaited<ReturnType<T>> | undefined
-> = {
-	(...args: Parameters<T>): ReturnType<T>
+> = T & {
 	clearCache: () => void
 	/** Drops the entry (and any in-flight call) for these arguments. */
 	invalidate: (...args: Parameters<T>) => void
@@ -23,6 +23,10 @@ export type CacheStoreEntry = {
 	timestamp: number
 }
 
+type MemoryCacheEntry = CacheStoreEntry & {
+	isPromise: boolean
+}
+
 /**
  * Contract for external cache stores (e.g. a Redis adapter).
  * Serialization is the adapter's responsibility; this library never imports
@@ -34,38 +38,57 @@ export type CacheStore = {
 	set: (key: string, entry: CacheStoreEntry, ttlMs: number) => Promise<void>
 	delete: (key: string) => Promise<void>
 	/** Optional; called by clearCache when defined. */
-	clear?: () => Promise<void>
+	clear?: (() => Promise<void>) | undefined
 }
 
 export type CacheFunctionOptions<T extends AnyFunction> = {
 	name: string
 	fn: T
-	cacheTimeMs?: number
-	refreshInBackground?: boolean
-	cacheKeyArgs?: number[]
-	cacheKeyFn?: (...args: Parameters<T>) => unknown[]
+	cacheTimeMs?: number | undefined
+	refreshInBackground?: boolean | undefined
+	cacheKeyArgs?: readonly number[] | undefined
+	cacheKeyFn?: ((...args: Parameters<T>) => readonly unknown[]) | undefined
 	/** Called when a background refresh fails (default: silent). */
-	onBackgroundRefreshError?: (error: unknown, context: { name: string }) => void
+	onBackgroundRefreshError?:
+		| ((error: unknown, context: { name: string }) => void)
+		| undefined
 	/**
 	 * External cache store (e.g. a Redis adapter). Only supported for async
 	 * functions; when omitted the built-in in-memory cache is used.
 	 */
-	store?: ReturnType<T> extends Promise<unknown> ? CacheStore : never
+	store?: ReturnType<T> extends Promise<unknown>
+		? CacheStore | undefined
+		: never
 	/** Called when a store get/set/delete/clear fails (default: silent). */
-	onStoreError?: (error: unknown, context: { name: string }) => void
+	onStoreError?:
+		| ((error: unknown, context: { name: string }) => void)
+		| undefined
 	/**
 	 * Evicts the least recently used entry beyond this many entries (default:
 	 * unbounded). Applies to the in-memory cache only.
 	 */
-	maxEntries?: number
+	maxEntries?: number | undefined
+}
+
+function unrefInterval(timer: ReturnType<typeof setInterval>): void {
+	;(timer as { unref?: () => void }).unref?.()
 }
 
 export function cacheFunction<T extends AnyFunction>(
 	options: CacheFunctionOptions<T> & { store: CacheStore }
 ): CachedFunction<T, Promise<Awaited<ReturnType<T>> | undefined>>
 export function cacheFunction<T extends AnyFunction>(
-	options: CacheFunctionOptions<T>
+	options: CacheFunctionOptions<T> & { store?: undefined }
 ): CachedFunction<T>
+/** A store that may be undefined: `peek` returns a value or a Promise. */
+export function cacheFunction<T extends AnyFunction>(
+	options: CacheFunctionOptions<T>
+): CachedFunction<
+	T,
+	| Awaited<ReturnType<T>>
+	| undefined
+	| Promise<Awaited<ReturnType<T>> | undefined>
+>
 export function cacheFunction<T extends AnyFunction>(
 	options: CacheFunctionOptions<T>
 ): CachedFunction<T, unknown> {
@@ -82,13 +105,28 @@ export function cacheFunction<T extends AnyFunction>(
 		maxEntries
 	} = options
 
+	if (!Number.isFinite(cacheTimeMs) || cacheTimeMs <= 0) {
+		throw new RangeError(
+			`cacheTimeMs must be a positive finite number, got ${cacheTimeMs}`
+		)
+	}
+	if (
+		maxEntries !== undefined &&
+		(!Number.isInteger(maxEntries) || maxEntries < 1)
+	) {
+		throw new RangeError(
+			`maxEntries must be a positive integer, got ${maxEntries}`
+		)
+	}
+
 	const externalStore = store as CacheStore | undefined
 
-	const cache = new Map<string, CacheStoreEntry>()
+	const cache = new Map<string, MemoryCacheEntry>()
 	const pendingPromises = new Map<string, Promise<unknown>>()
+	const pendingLookups = new Map<string, Promise<CacheStoreEntry | undefined>>()
 
 	// Stale entries are kept for an extra TTL so refreshInBackground can serve
-	// them while revalidating.
+	// them while revalidating. Past it an entry is never served, swept or not.
 	const entryLifetimeMs = refreshInBackground ? cacheTimeMs * 2 : cacheTimeMs
 
 	let cleanupInterval: ReturnType<typeof setInterval> | undefined
@@ -121,7 +159,7 @@ export function cacheFunction<T extends AnyFunction>(
 			},
 			Math.min(cacheTimeMs / 2, 5 * 60 * 1000)
 		)
-		cleanupInterval.unref?.()
+		unrefInterval(cleanupInterval)
 	}
 
 	// cacheKeyFn takes precedence over cacheKeyArgs; with neither, every argument is in the key.
@@ -137,13 +175,25 @@ export function cacheFunction<T extends AnyFunction>(
 	const isFresh = (entry: CacheStoreEntry) =>
 		Date.now() - entry.timestamp < cacheTimeMs
 
-	// The value a call would return straight from the cache, if any.
-	const servable = (entry: CacheStoreEntry | undefined) =>
+	// In-memory entries die at entryLifetimeMs even if the sweep has not run.
+	const liveEntry = (key: string): MemoryCacheEntry | undefined => {
+		const entry = cache.get(key)
+		if (entry && Date.now() - entry.timestamp >= entryLifetimeMs) {
+			cache.delete(key)
+			return undefined
+		}
+		return entry
+	}
+
+	// The value a call would return straight from the store, if any.
+	const servable = <E extends CacheStoreEntry>(
+		entry: E | undefined
+	): E | undefined =>
 		entry && (refreshInBackground || isFresh(entry)) ? entry : undefined
 
 	// Map keeps insertion order, so re-inserting on every hit and write makes
 	// the first key the least recently used.
-	const touch = (key: string, entry: CacheStoreEntry) => {
+	const touch = (key: string, entry: MemoryCacheEntry) => {
 		cache.delete(key)
 		cache.set(key, entry)
 		if (maxEntries !== undefined && cache.size > maxEntries) {
@@ -163,12 +213,19 @@ export function cacheFunction<T extends AnyFunction>(
 		}
 	}
 
-	const save = (key: string, value: unknown) => {
-		const entry = { value, timestamp: Date.now() }
+	const save = (key: string, value: unknown, isPromise: boolean) => {
+		const timestamp = Date.now()
 		if (externalStore) {
-			return guardStore(() => externalStore.set(key, entry, entryLifetimeMs))
+			return guardStore(() =>
+				externalStore.set(key, { value, timestamp }, entryLifetimeMs)
+			)
 		}
-		touch(key, entry)
+		const entry: MemoryCacheEntry = { value, timestamp, isPromise }
+		if (maxEntries !== undefined) {
+			touch(key, entry)
+		} else {
+			cache.set(key, entry)
+		}
 		ensureCleanup()
 	}
 
@@ -180,10 +237,17 @@ export function cacheFunction<T extends AnyFunction>(
 		args: Parameters<T>,
 		stale?: CacheStoreEntry
 	): unknown => {
-		const result = fn(...args)
+		let result: unknown
+		try {
+			result = fn(...args)
+		} catch (error) {
+			if (!stale) throw error
+			onBackgroundRefreshError?.(error, { name })
+			return stale.value
+		}
 
 		if (!isPromiseLike(result)) {
-			save(key, result)
+			save(key, result, false)
 			return result
 		}
 
@@ -192,7 +256,7 @@ export function cacheFunction<T extends AnyFunction>(
 				async (value) => {
 					// Skip the save when invalidate/clearCache ran meanwhile.
 					if (pendingPromises.get(key) === promise) {
-						await save(key, value)
+						await save(key, value, true)
 					}
 					return value
 				},
@@ -220,6 +284,34 @@ export function cacheFunction<T extends AnyFunction>(
 		return entry.value
 	}
 
+	const getFromStore = (
+		cacheStore: CacheStore,
+		key: string
+	): Promise<CacheStoreEntry | undefined> => {
+		const existing = pendingLookups.get(key)
+		if (existing) return existing
+
+		let lookup: Promise<CacheStoreEntry | undefined> | undefined
+		let settled = false
+		lookup = (async () => {
+			try {
+				return await cacheStore.get(key)
+			} catch (error) {
+				onStoreError?.(error, { name })
+				return undefined
+			} finally {
+				settled = true
+				if (lookup !== undefined && pendingLookups.get(key) === lookup) {
+					pendingLookups.delete(key)
+				}
+			}
+		})()
+		if (!settled) {
+			pendingLookups.set(key, lookup)
+		}
+		return lookup
+	}
+
 	const callWithStore = (
 		cacheStore: CacheStore,
 		key: string,
@@ -232,14 +324,11 @@ export function cacheFunction<T extends AnyFunction>(
 		}
 
 		return (async () => {
-			const entry = await guardStore(() => cacheStore.get(key))
+			const entry = await getFromStore(cacheStore, key)
 			const cached = servable(entry)
 
 			if (cached) {
 				return serve(key, args, cached)
-			}
-			if (entry) {
-				await guardStore(() => cacheStore.delete(key))
 			}
 
 			// A concurrent caller may have started a fetch while we awaited the
@@ -255,12 +344,16 @@ export function cacheFunction<T extends AnyFunction>(
 			return callWithStore(externalStore, key, args) as ReturnType<T>
 		}
 
-		const cached = servable(cache.get(key))
+		const cached = liveEntry(key)
 		if (cached) {
-			touch(key, cached)
-			return serve(key, args, cached) as ReturnType<T>
+			if (maxEntries !== undefined) {
+				touch(key, cached)
+			}
+			const value = serve(key, args, cached)
+			return (
+				cached.isPromise ? Promise.resolve(value) : value
+			) as ReturnType<T>
 		}
-		cache.delete(key)
 
 		return (pendingPromises.get(key) ?? run(key, args)) as ReturnType<T>
 	}
@@ -268,6 +361,7 @@ export function cacheFunction<T extends AnyFunction>(
 	wrappedFn.clearCache = () => {
 		cache.clear()
 		pendingPromises.clear()
+		pendingLookups.clear()
 		stopCleanup()
 		const clearStore = externalStore?.clear?.bind(externalStore)
 		if (clearStore) {
@@ -279,6 +373,7 @@ export function cacheFunction<T extends AnyFunction>(
 		const key = buildKey(args)
 		cache.delete(key)
 		pendingPromises.delete(key)
+		pendingLookups.delete(key)
 		if (externalStore) {
 			void guardStore(() => externalStore.delete(key))
 		}
@@ -291,15 +386,15 @@ export function cacheFunction<T extends AnyFunction>(
 				(entry) => servable(entry)?.value
 			)
 		}
-		return servable(cache.get(key))?.value
+		return liveEntry(key)?.value
 	}
 
-	return wrappedFn
+	return wrappedFn as unknown as CachedFunction<T, unknown>
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 	return (
-		typeof value === 'object' &&
+		(typeof value === 'object' || typeof value === 'function') &&
 		value !== null &&
 		'then' in value &&
 		typeof value.then === 'function'

@@ -6,11 +6,11 @@ export type VerifySvixSignatureOptions = {
 	secret: string
 	/** The raw request body, exactly as received. */
 	payload: string
-	headers: Headers | Record<string, string | undefined>
+	headers: Headers | Record<string, string | readonly string[] | undefined>
 	/** Max age/skew of the timestamp header, in seconds. Default: 300 */
-	toleranceSec?: number
+	toleranceSec?: number | undefined
 	/** Current time in milliseconds. Default: `Date.now()` */
-	now?: number
+	now?: number | undefined
 }
 
 const TIMESTAMP = /^\d+$/
@@ -21,7 +21,7 @@ const TIMESTAMP = /^\d+$/
  * of the `whsec_` secret. Reads `svix-*` headers, falling back to `webhook-*`.
  * Every `v1,` entry in the space-separated signature header is checked, so
  * secret rotation works. Returns `false` for missing/stale headers or a bad
- * signature; throws on an invalid secret.
+ * signature; throws on an invalid secret or invalid `toleranceSec`/`now`.
  */
 export async function verifySvixSignature(
 	options: VerifySvixSignatureOptions
@@ -33,6 +33,19 @@ export async function verifySvixSignature(
 		toleranceSec = 300,
 		now = Date.now()
 	} = options
+
+	if (
+		typeof toleranceSec !== 'number' ||
+		Number.isNaN(toleranceSec) ||
+		toleranceSec < 0
+	) {
+		throw new RangeError(
+			`toleranceSec must be a non-negative number, got ${toleranceSec}`
+		)
+	}
+	if (!Number.isFinite(now)) {
+		throw new RangeError(`now must be a finite number, got ${now}`)
+	}
 
 	let key: Uint8Array
 	try {
@@ -76,11 +89,17 @@ function readHeader(
 	headers: VerifySvixSignatureOptions['headers'],
 	name: string
 ): string | undefined {
-	if (typeof headers.get === 'function') {
+	if (typeof (headers as Headers).get === 'function') {
 		return (headers as Headers).get(name) ?? undefined
 	}
 	for (const [key, value] of Object.entries(headers)) {
-		if (key.toLowerCase() === name) return value
+		if (key.toLowerCase() === name) {
+			if (typeof value === 'string') return value
+			if (Array.isArray(value)) {
+				return typeof value[0] === 'string' ? value[0] : undefined
+			}
+			return undefined
+		}
 	}
 	return undefined
 }

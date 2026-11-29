@@ -40,6 +40,11 @@ const BUNDLER_SUFFIXES = [
 	'/index.mjs'
 ]
 
+const JS_TO_TS: readonly (readonly [RegExp, string])[] = [
+	[/\.js$/, '.ts'],
+	[/\.mjs$/, '.mts']
+]
+
 function resolveLikeBundlers() {
 	// Missing under Bun, which needs no help, and under Node before 22.15.
 	nodeModule.registerHooks?.({
@@ -53,6 +58,14 @@ function resolveLikeBundlers() {
 					(code === 'ERR_MODULE_NOT_FOUND' ||
 						code === 'ERR_UNSUPPORTED_DIR_IMPORT')
 				if (!retry) throw error
+				for (const [pattern, replacement] of JS_TO_TS) {
+					if (!pattern.test(specifier)) continue
+					try {
+						return nextResolve(specifier.replace(pattern, replacement), context)
+					} catch {
+						// Fall through to bundler suffixes; original error is rethrown below.
+					}
+				}
 				for (const suffix of BUNDLER_SUFFIXES) {
 					try {
 						return nextResolve(specifier + suffix, context)
@@ -70,17 +83,29 @@ async function loadConfig(file: string | undefined): Promise<Loaded> {
 	const path = file
 		? resolve(file)
 		: CONFIG_NAMES.map((name) => resolve(name)).find((path) => existsSync(path))
-	if (!path || !existsSync(path))
+	if (file !== undefined && path && !existsSync(path))
+		throw new CliError(`Config file not found: ${path}`)
+	if (!path)
 		throw new CliError(
 			`No i18n config found: pass --config or add ${CONFIG_NAMES[0]}.`
 		)
 	resolveLikeBundlers()
 	const loaded = (await import(pathToFileURL(path).href)) as {
-		default?: I18nConfig
+		default?: unknown
 	}
-	if (!loaded.default?.catalogs)
-		throw new CliError(`${path} must default-export an i18n config`)
-	return { config: loaded.default, root: dirname(path) }
+	const cfg = loaded.default as Partial<I18nConfig> | undefined
+	if (
+		!cfg ||
+		typeof cfg !== 'object' ||
+		!Array.isArray(cfg.catalogs) ||
+		!Array.isArray(cfg.locales) ||
+		typeof cfg.baseLocale !== 'string'
+	) {
+		throw new CliError(
+			`${path} must default-export an i18n config with baseLocale, locales and catalogs`
+		)
+	}
+	return { config: cfg as I18nConfig, root: dirname(path) }
 }
 
 function failOnIssues(issues: CatalogIssue[], ctx: CommandContext) {

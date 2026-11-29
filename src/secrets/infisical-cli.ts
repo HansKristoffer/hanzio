@@ -1,4 +1,5 @@
 import { acquireCliLock } from './cli-lock'
+import { raceAbort } from './deadline'
 import { getProcessEnvironment } from './environment'
 import { SecretLoadError } from './errors'
 
@@ -15,8 +16,18 @@ type SharedRead = {
 	waiting: number
 }
 
-// One token read per siteUrl at a time in this process; callers share it.
+// One token read per normalized siteUrl at a time in this process; callers share it.
 const reads = new Map<string, SharedRead>()
+
+function normalizeSiteUrlKey(siteUrl: string): string {
+	try {
+		const url = new URL(siteUrl)
+
+		return `${url.origin}${url.pathname.replace(/\/+$/, '')}`
+	} catch {
+		return siteUrl.replace(/\/+$/, '')
+	}
+}
 
 /**
  * Read the active CLI session without a shell or credential-bearing errors.
@@ -26,6 +37,8 @@ export async function readInfisicalCliToken(
 	options: { readonly siteUrl: string; readonly signal: AbortSignal },
 	cliTimeoutMs = CLI_TIMEOUT_MS
 ): Promise<string> {
+	options.signal.throwIfAborted()
+
 	// Import subprocess support only when the CLI is actually selected.
 	const { spawn } = await import('node:child_process').catch(() => {
 		throw new SecretLoadError(
@@ -37,7 +50,8 @@ export async function readInfisicalCliToken(
 
 	signal.throwIfAborted()
 
-	let read = reads.get(siteUrl)
+	const readKey = normalizeSiteUrlKey(siteUrl)
+	let read = reads.get(readKey)
 
 	if (!read) {
 		const controller = new AbortController()
@@ -46,20 +60,22 @@ export async function readInfisicalCliToken(
 			const release = await acquireCliLock(controller.signal)
 
 			try {
+				controller.signal.throwIfAborted()
+
 				return await runCli(spawn, siteUrl, controller.signal, cliTimeoutMs)
 			} finally {
 				await release()
 			}
 		})().finally(() => {
-			if (reads.get(siteUrl) === read) {
-				reads.delete(siteUrl)
+			if (reads.get(readKey) === read) {
+				reads.delete(readKey)
 			}
 		})
 
 		// Callers observe the result; a read nobody waits for must not crash.
 		promise.catch(() => {})
 		read = { promise, controller, waiting: 0 }
-		reads.set(siteUrl, read)
+		reads.set(readKey, read)
 	}
 
 	const shared = read
@@ -71,24 +87,13 @@ export async function readInfisicalCliToken(
 	} finally {
 		// Stop the CLI only when every caller has given up on it.
 		if (--shared.waiting === 0 && signal.aborted) {
-			if (reads.get(siteUrl) === shared) {
-				reads.delete(siteUrl)
+			if (reads.get(readKey) === shared) {
+				reads.delete(readKey)
 			}
 
 			shared.controller.abort()
 		}
 	}
-}
-
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-	return new Promise<T>((resolve, reject) => {
-		const abort = () => reject(signal.reason)
-
-		signal.addEventListener('abort', abort, { once: true })
-		promise
-			.then(resolve, reject)
-			.finally(() => signal.removeEventListener('abort', abort))
-	})
 }
 
 function runCli(
@@ -117,6 +122,12 @@ function runCli(
 		)
 
 	return new Promise<string>((resolve, reject) => {
+		if (signal.aborted) {
+			reject(signal.reason)
+
+			return
+		}
+
 		const child = spawn(
 			'infisical',
 			['user', 'get', 'token', '--plain', `--domain=${siteUrl}`, '--silent'],
@@ -126,11 +137,19 @@ function runCli(
 		let settled = false
 		let stdout = ''
 
+		const destroyStreams = () => {
+			child.stdout?.destroy?.()
+			child.stderr?.destroy?.()
+		}
 		const stop = (reason: typeof stopped) => {
 			stopped ??= reason
+			destroyStreams()
 			child.kill('SIGKILL')
 		}
-		const abort = () => child.kill('SIGKILL')
+		const abort = () => {
+			destroyStreams()
+			child.kill('SIGKILL')
+		}
 		const timer = setTimeout(() => stop('timeout'), timeoutMs)
 		// CLI output can hold the token or other secrets: never put it in errors.
 		const settle = (error: unknown, token?: string) => {
@@ -157,6 +176,10 @@ function runCli(
 
 			stream?.setEncoding('utf8')
 			stream?.on('data', (chunk: string) => {
+				if (stopped || signal.aborted) {
+					return
+				}
+
 				size += chunk.length
 
 				if (size > MAX_OUTPUT) {

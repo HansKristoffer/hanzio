@@ -26,18 +26,27 @@ export function initI18next<L extends string>(
 	i18n: I18next,
 	options: Omit<InitOptions, 'lng' | 'resources'> & {
 		locales: LocaleRegistry<L>
-		resources: Record<L, ResourceLanguage>
+		resources: Record<NoInfer<L>, ResourceLanguage>
 		/** Device languages in preference order, e.g. from `expo-localization`. */
-		deviceLocales?: () => readonly (string | null | undefined)[]
-		/** Remembers the chosen locale (a raw string). Needs `storage`. */
-		storageKey?: string
-		storage?: AsyncStorageLike
-	}
+		deviceLocales?: (() => readonly (string | null | undefined)[]) | undefined
+	} & (
+			| {
+					/** Remembers the chosen locale (a raw string) in `storage`. */
+					storageKey: string
+					storage: AsyncStorageLike
+			  }
+			| { storageKey?: undefined; storage?: undefined }
+		)
 ) {
 	const { locales, deviceLocales, storageKey, storage, ...initOptions } =
 		options
+	if ((storageKey === undefined) !== (storage === undefined)) {
+		throw new TypeError(
+			`initI18next needs storageKey and storage together; got only ${storageKey === undefined ? 'storage' : 'storageKey'}`
+		)
+	}
 	const persisted =
-		storageKey && storage
+		storageKey !== undefined && storage !== undefined
 			? createAsyncStorageItem<string | null>({
 					key: storageKey,
 					fallback: null,
@@ -67,6 +76,7 @@ export function initI18next<L extends string>(
 	})()
 
 	async function setLocale(locale: L) {
+		await ready
 		if (i18n.language !== locale) await i18n.changeLanguage(locale)
 		await persisted?.set(locale)
 	}

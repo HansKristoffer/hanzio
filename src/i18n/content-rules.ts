@@ -51,8 +51,15 @@ const maskPlaceholders = (value: string) =>
 const escapeRegExp = (value: string) =>
 	value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
+// Unicode word boundaries so non-ASCII markers/words (`på`, `är`, `für`, `naïve`) match.
+const WORD_START = '(?<![\\p{L}\\p{N}_])'
+const WORD_END = '(?![\\p{L}\\p{N}_])'
+
 const wordPattern = (words: readonly string[], flags: string) =>
-	new RegExp(`\\b(?:${words.map(escapeRegExp).join('|')})\\w*`, flags)
+	new RegExp(
+		`${WORD_START}(?:${words.map(escapeRegExp).join('|')})[\\p{L}\\p{N}_]*`,
+		flags
+	)
 
 const CODE_SHAPES: { name: string; pattern: RegExp }[] = [
 	// carTitle(car), stageName(enrollment.stageId)
@@ -89,7 +96,7 @@ export function createContentRules(config: ContentRulesConfig = {}) {
 	const wrongLanguage = config.wrongLanguage
 	const markerPattern = wrongLanguage?.markers.length
 		? new RegExp(
-				`\\b(?:${wrongLanguage.markers.map(escapeRegExp).join('|')})\\b`,
+				`${WORD_START}(?:${wrongLanguage.markers.map(escapeRegExp).join('|')})${WORD_END}`,
 				'giu'
 			)
 		: undefined
@@ -111,8 +118,8 @@ export function createContentRules(config: ContentRulesConfig = {}) {
 
 	const brands = [...DEFAULT_BRANDS, ...(config.identical?.brands ?? [])]
 	const brandOrSymbols = new RegExp(
-		`^[\\W\\d]*$|^(?:${brands.map(escapeRegExp).join('|')})\\b`,
-		'i'
+		`^[^\\p{L}]*$|^(?:${brands.map(escapeRegExp).join('|')})${WORD_END}`,
+		'iu'
 	)
 	const identicalAllow = config.identical?.allowKeys ?? {}
 	const isAllowedIdentical = (key: string, locale: string) => {
@@ -140,11 +147,12 @@ export function createContentRules(config: ContentRulesConfig = {}) {
 		/** The marker words found when a base value is in the wrong language. */
 		wrongLanguage(key: string, value: string): string | null {
 			if (!markerPattern || wrongLanguageAllow.has(key)) return null
+			const masked = maskPlaceholders(value)
 			const distinct = new Set(
-				(value.match(markerPattern) ?? []).map((m) => m.toLowerCase())
+				(masked.match(markerPattern) ?? []).map((m) => m.toLowerCase())
 			)
 			if (distinct.size === 0) return null
-			if (distinct.size >= 2 || markerLetters?.test(value)) {
+			if (distinct.size >= 2 || markerLetters?.test(masked)) {
 				return [...distinct].sort().join(', ')
 			}
 			return null
@@ -171,7 +179,7 @@ export function createContentRules(config: ContentRulesConfig = {}) {
 		): boolean {
 			if (source !== translated) return false
 			if (isAllowedIdentical(key, locale) || isExempt(key)) return false
-			const value = translated.trim()
+			const value = translated.replace(/\{\w+\}/g, ' ').trim()
 			if (NON_PROSE.test(value) || brandOrSymbols.test(value)) return false
 			if (NON_ASCII_LETTER.test(value)) return false
 			return (value.match(/\p{L}{2,}/gu) ?? []).length >= 2

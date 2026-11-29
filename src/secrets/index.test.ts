@@ -442,10 +442,35 @@ describe('optional keys and loaders alongside Infisical options', () => {
 		).rejects.toThrow('Missing secrets: APP_SECRET')
 	})
 
-	test('rejects a missing projectId at declaration without a loader', () => {
+	test.each([
+		[{ projectId: ' ' }, 'Infisical projectId is required'],
+		[{ projectId: 'project id' }, 'Infisical projectId is required'],
+		[{ organizationId: 'org\na' }, 'Infisical organizationId is required'],
+		[{ siteUrl: 'not a url' }, 'Invalid Infisical siteUrl.'],
+		[{ siteUrl: 'https://user:pass@eu.infisical.com' }, 'Infisical siteUrl'],
+		[{ secretPath: 'backend' }, 'Infisical secretPath must start with /'],
+		[{ auth: 'machine' }, "Infisical auth must be 'auto', 'http' or 'cli'"]
+	])('rejects bad Infisical configuration at declaration (%j)', (bad, message) => {
+		// Local values satisfy the key, so only declaration-time checks can catch it.
+		process.env.APP_SECRET = 'from-env'
+
 		expect(() =>
-			createSecretSet(['APP_SECRET'], { ...infisical, projectId: ' ' })
-		).toThrow('Infisical projectId is required')
+			createSecretSet(['APP_SECRET'], {
+				...infisical,
+				...(bad as { readonly auth?: 'auto' })
+			})
+		).toThrow(message)
+	})
+
+	test('infisicalLoader rejects a bad siteUrl or secretPath at declaration', () => {
+		const credentials = { ...infisical, clientId: 'id', clientSecret: 'secret' }
+
+		expect(() =>
+			infisicalLoader({ ...credentials, siteUrl: 'ftp://eu.infisical.com' })
+		).toThrow('Infisical siteUrl must be an HTTP(S) URL')
+		expect(() =>
+			infisicalLoader({ ...credentials, secretPath: 'backend' })
+		).toThrow('Infisical secretPath must start with /')
 	})
 
 	test('optional keys share the fetch, mirror only set values, and never fail', async () => {

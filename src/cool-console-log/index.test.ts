@@ -3,6 +3,7 @@ import {
 	type CoolLogger,
 	colorize,
 	createCoolLogger,
+	type LogLevel,
 	logBanner,
 	logOperationSummary,
 	startOperation,
@@ -39,14 +40,47 @@ const logged = (
 ): unknown[][] =>
 	(console[method] as unknown as ReturnType<typeof spyOn>).mock.calls
 
+function withStdoutTty(isTTY: boolean, fn: () => void) {
+	const descriptor = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY')
+	Object.defineProperty(process.stdout, 'isTTY', {
+		configurable: true,
+		value: isTTY
+	})
+	try {
+		fn()
+	} finally {
+		if (descriptor) Object.defineProperty(process.stdout, 'isTTY', descriptor)
+		else delete (process.stdout as { isTTY?: boolean }).isTTY
+	}
+}
+
 describe('supportsColor', () => {
-	test('NO_COLOR disables, FORCE_COLOR enables', () => {
-		setEnv({ NO_COLOR: '1', FORCE_COLOR: '1' })
-		expect(supportsColor()).toBe(false)
-		setEnv({ FORCE_COLOR: '1' })
-		expect(supportsColor()).toBe(true)
-		setEnv({ FORCE_COLOR: '0' })
-		expect(supportsColor()).toBe(process.stdout.isTTY === true)
+	test('NO_COLOR disables, FORCE_COLOR=0/false disables even on TTY, empty FORCE_COLOR falls back to TTY', () => {
+		withStdoutTty(true, () => {
+			setEnv({ NO_COLOR: '1', FORCE_COLOR: '1' })
+			expect(supportsColor()).toBe(false)
+			setEnv({ FORCE_COLOR: '0' })
+			expect(supportsColor()).toBe(false)
+			setEnv({ FORCE_COLOR: 'false' })
+			expect(supportsColor()).toBe(false)
+			setEnv({ FORCE_COLOR: '' })
+			expect(supportsColor()).toBe(true)
+			setEnv({})
+			expect(supportsColor()).toBe(true)
+		})
+
+		withStdoutTty(false, () => {
+			setEnv({ FORCE_COLOR: '1' })
+			expect(supportsColor()).toBe(true)
+			setEnv({ FORCE_COLOR: '0' })
+			expect(supportsColor()).toBe(false)
+			setEnv({ FORCE_COLOR: 'false' })
+			expect(supportsColor()).toBe(false)
+			setEnv({ FORCE_COLOR: '' })
+			expect(supportsColor()).toBe(false)
+			setEnv({})
+			expect(supportsColor()).toBe(false)
+		})
 	})
 
 	test('does not throw without process', () => {
@@ -59,32 +93,75 @@ describe('supportsColor', () => {
 		} finally {
 			globalThis.process = saved
 		}
-		expect(logged('debug')).toEqual([['[DEBUG]', 'hi', '']])
+		expect(logged('debug')).toEqual([['[DEBUG]', 'hi']])
 	})
 })
 
 describe('createCoolLogger', () => {
-	test('plain output uses console[level] when colors are off', () => {
+	test('plain output uses console[level] and omits 3rd arg when attributes are undefined', () => {
 		setEnv({ NO_COLOR: '1' })
-		createCoolLogger().warn('careful', { n: 1 })
-		expect(logged('warn')).toEqual([['[WARN]', 'careful', { n: 1 }]])
+		const logger = createCoolLogger()
+		logger.warn('careful', { n: 1 })
+		logger.warn('no-attrs')
+		expect(logged('warn')).toEqual([
+			['[WARN]', 'careful', { n: 1 }],
+			['[WARN]', 'no-attrs']
+		])
 	})
 
-	test('colored output renders attributes compactly', () => {
+	test('colored output routes every level to console[level] and formats attributes compactly', () => {
 		setEnv({ FORCE_COLOR: '1' })
+		const logger = createCoolLogger()
+		logger.debug('dbg')
+		logger.warn('careful')
+		logger.error('boom')
+
 		const circular: Record<string, unknown> = {}
 		circular.self = circular
-		createCoolLogger().info('hello', {
-			user: { id: 1 },
+		logger.info('hello', {
+			user: { id: 1, big: 99n, inner: new Error('nested') },
 			err: new Error('boom'),
+			empty: { toJSON: () => undefined },
 			circular
 		})
 
-		const line = logged('log')[0]?.[0] as string
+		expect(logged('log')).toHaveLength(0)
+		expect(logged('debug')[0]?.[0]).toContain(ESC)
+		expect(logged('debug')[0]?.[0]).toContain('[DEBUG]')
+		expect(logged('warn')[0]?.[0]).toContain('[WARN ]')
+		expect(logged('error')[0]?.[0]).toContain('[ERROR]')
+
+		const line = logged('info')[0]?.[0] as string
 		expect(line).toContain(ESC)
-		expect(line).toContain('{"id":1}')
+		expect(line).toContain('{"id":1,"big":"99","inner":"Error: nested"}')
 		expect(line).toContain('Error: boom')
+		expect(line).toContain('empty=')
+		expect(line).toContain('undefined')
 		expect(line).toContain('[Unserializable]')
+	})
+
+	test('validates minLevel and returns shared noop for filtered levels without onLog', () => {
+		expect(() => createCoolLogger({ minLevel: 'verbose' as LogLevel })).toThrow(
+			'Invalid log level: verbose'
+		)
+
+		setEnv({ NO_COLOR: '1' })
+		const logger = createCoolLogger({ minLevel: 'error' })
+		expect(logger.debug).toBe(logger.info)
+		expect(logger.info).toBe(logger.warn)
+		logger.debug('a', { x: 1 })
+		logger.info('b', { x: 2 })
+		logger.warn('c', { x: 3 })
+		expect(logged('debug')).toHaveLength(0)
+		expect(logged('info')).toHaveLength(0)
+		expect(logged('warn')).toHaveLength(0)
+	})
+
+	test('child({}) preserves empty base', () => {
+		setEnv({ NO_COLOR: '1' })
+		const child = createCoolLogger().child({})
+		child.info('plain')
+		expect(logged('info')).toEqual([['[INFO]', 'plain']])
 	})
 
 	test('minLevel defaults to info in production and is configurable', () => {
@@ -139,7 +216,29 @@ describe('operation helpers', () => {
 		expect(logged('log')).toHaveLength(0)
 	})
 
-	test('colorize and logBanner fall back to plain text without color support', () => {
+	test('logOperationSummary handles falsy and empty errors cleanly', () => {
+		setEnv({ NO_COLOR: '1' })
+		logOperationSummary('op', 1.2, false, { error: 0 })
+		logOperationSummary('op', 1.2, false, { error: false })
+		logOperationSummary('op', 1.2, false, { error: new Error('') })
+		logOperationSummary('op', 1.2, false, { error: '' })
+		logOperationSummary('op', 1.2, false, { error: null })
+		expect(logged('log').map((call) => call[0])).toEqual([
+			'op ✗ · 1.2ms · 0',
+			'op ✗ · 1.2ms · false',
+			'op ✗ · 1.2ms',
+			'op ✗ · 1.2ms',
+			'op ✗ · 1.2ms'
+		])
+
+		setEnv({ FORCE_COLOR: '1' })
+		logOperationSummary('op', 2.5, true)
+		const colored = logged('log')[5]?.[0] as string
+		expect(colored).toContain(ESC)
+		expect(colored).toContain('2.5ms')
+	})
+
+	test('colorize and logBanner respect color support and production devOnly', () => {
 		setEnv({ NO_COLOR: '1' })
 		expect(colorize('x', 'red', 'bold')).toBe('x')
 		logBanner('Hi')
@@ -147,5 +246,68 @@ describe('operation helpers', () => {
 
 		setEnv({ FORCE_COLOR: '1' })
 		expect(colorize('x', 'red')).toBe(`${ESC}31mx${ESC}0m`)
+		logBanner('Hi', 'green')
+		expect(logged('log').slice(1)).toEqual([
+			[`${ESC}32m╔══════╗${ESC}0m`],
+			[`${ESC}32m║  ${ESC}1mHi${ESC}0m${ESC}32m  ║${ESC}0m`],
+			[`${ESC}32m╚══════╝${ESC}0m`]
+		])
+
+		setEnv({ NODE_ENV: 'production', FORCE_COLOR: '1' })
+		logBanner('Prod')
+		expect(logged('log')).toHaveLength(4)
+
+		setEnv({ NODE_ENV: 'production', NO_COLOR: '1' })
+		logBanner('ProdPlain')
+		expect(logged('log')).toHaveLength(4)
+		logBanner('ProdPlainForced', 'cyan', { devOnly: false })
+		expect(logged('log')[4]).toEqual(['=== ProdPlainForced ==='])
+
+		setEnv({ NODE_ENV: 'production', FORCE_COLOR: '1' })
+		logBanner('ProdStyled', 'cyan', { devOnly: false })
+		expect(logged('log')[5]?.[0]).toContain('╔')
+	})
+
+	test('logBanner computes border width by grapheme clusters and handles multi-line text', () => {
+		setEnv({ FORCE_COLOR: '1' })
+		logBanner('⚠️  Warning', 'yellow')
+		// '⚠️' is 1 grapheme cluster (2 UTF-16 code units) + 2 spaces + 7 letters = 10 graphemes -> 14 border chars
+		expect(logged('log')).toEqual([
+			[`${ESC}33m╔${'═'.repeat(14)}╗${ESC}0m`],
+			[`${ESC}33m║  ${ESC}1m⚠️  Warning${ESC}0m${ESC}33m  ║${ESC}0m`],
+			[`${ESC}33m╚${'═'.repeat(14)}╝${ESC}0m`]
+		])
+
+		logBanner('Line 1\r\nLonger line 2\n🚀 Go', 'cyan')
+		// Widest line is 'Longer line 2' (13 graphemes) -> 17 border chars
+		expect(logged('log').slice(3)).toEqual([
+			[`${ESC}36m╔${'═'.repeat(17)}╗${ESC}0m`],
+			[`${ESC}36m║  ${ESC}1mLine 1${ESC}0m${ESC}36m         ║${ESC}0m`],
+			[`${ESC}36m║  ${ESC}1mLonger line 2${ESC}0m${ESC}36m  ║${ESC}0m`],
+			[`${ESC}36m║  ${ESC}1m🚀 Go${ESC}0m${ESC}36m           ║${ESC}0m`],
+			[`${ESC}36m╚${'═'.repeat(17)}╝${ESC}0m`]
+		])
+	})
+
+	test('compile-time types: exactOptionalPropertyTypes and literal checks', () => {
+		const _typeCheck = () => {
+			createCoolLogger({
+				colorsInDevOnly: undefined,
+				minLevel: undefined,
+				onLog: undefined
+			})
+			logOperationSummary('op', 1, true, {
+				devOnly: undefined,
+				error: undefined
+			})
+			startOperation('op', { devOnly: undefined })
+			logBanner('Hi', 'cyan', { devOnly: undefined })
+
+			// @ts-expect-error invalid log level
+			createCoolLogger({ minLevel: 'trace' })
+			// @ts-expect-error invalid terminal color
+			colorize('x', 'orange')
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

@@ -33,12 +33,18 @@ const options = countryCodes.map((code) => ({
 | `currencyNames` | ISO 4217 codes in circulation (no historic codes, funds or metals) | `CurrencyCode`, `isCurrencyCode` |
 | `languageNames` | All 183 ISO 639-1 codes, lowercase | `LanguageCode`, `isLanguageCode` |
 
-`countryCodes`, `currencyCodes` and `languageCodes` list the keys.
+Names use the current short English form, with diacritics:
+`countryNames.SZ` is `'Eswatini'`, `countryNames.RE` is `'Réunion'`.
+`countryCodes`, `currencyCodes` and `languageCodes` list the keys, sorted by
+code; sort by name yourself, with `localeCompare`, for a picker.
 `matchLanguageCode(tag)` returns the language subtag of a BCP-47-ish tag when
 it is an ISO 639-1 code; map languages your app treats as one (`'nn'` to
 `'nb'`, say) yourself.
 
 `languageFromE164PhoneNumber(number)` guesses a conversation language from a
-phone number's calling code (`'+4520304050'` → `'da'`). It covers the Nordics,
-the UK, Ireland, North America and the larger Western European countries, and
-returns `null` for anything else.
+phone number's calling code (`'+4520304050'` → `'da'`). It covers Scandinavia
+(Denmark, Norway, Sweden), the UK, Ireland, North America and the larger
+Western European countries. It returns `null` for an unmapped calling code
+and for anything that is not 7 to 15 digits once separators are stripped. The
+return type is `LanguageCode | null`, so mapping a new code is not a type
+change.

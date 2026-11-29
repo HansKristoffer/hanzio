@@ -12,14 +12,17 @@ describe('zOptionalE164', () => {
 	})
 
 	test('serializes without an empty enum value (Gemini rejects enum: [""])', () => {
-		const json = JSON.stringify(
-			z.toJSONSchema(z.object({ phone: zOptionalE164 }), {
-				io: 'input',
-				unrepresentable: 'any'
-			})
-		)
+		const schema = z.toJSONSchema(z.object({ phone: zOptionalE164 }), {
+			io: 'input',
+			unrepresentable: 'any'
+		})
+		const json = JSON.stringify(schema)
 		expect(json).not.toContain('"const":""')
 		expect(json).not.toContain('"enum":[""]')
+		expect(zOptionalE164.description).toBe(
+			'E.164 phone number (e.g. +14155551234); empty string clears it'
+		)
+		expect(json).toContain(zOptionalE164.description!)
 	})
 
 	test('infers string | null as output', () => {

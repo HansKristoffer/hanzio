@@ -91,7 +91,7 @@ describe('createEmitter', () => {
 		}
 	})
 
-	test('clear removes one event or all', () => {
+	test('clear removes one event or all, including mid-emit', () => {
 		const emitter = createEmitter<Events>()
 		emitter.on('ready', () => {})
 		emitter.on('message', () => {})
@@ -100,5 +100,91 @@ describe('createEmitter', () => {
 		expect(emitter.listenerCount('message')).toBe(1)
 		emitter.clear()
 		expect(emitter.listenerCount('message')).toBe(0)
+
+		const seen: string[] = []
+		emitter.on('ready', () => {
+			seen.push('first')
+			emitter.clear('ready')
+		})
+		emitter.on('ready', () => seen.push('second'))
+		emitter.emit('ready')
+		expect(seen).toEqual(['first'])
+
+		const seenAll: string[] = []
+		emitter.on('ready', () => {
+			seenAll.push('first')
+			emitter.clear()
+		})
+		emitter.on('ready', () => seenAll.push('second'))
+		emitter.emit('ready')
+		expect(seenAll).toEqual(['first'])
+	})
+
+	test('accepts interface event maps without index signatures', () => {
+		interface AppEvents {
+			login: { userId: string }
+			logout: void
+		}
+		const emitter = createEmitter<AppEvents>()
+		const users: string[] = []
+		emitter.on('login', ({ userId }) => users.push(userId))
+		emitter.emit('login', { userId: 'u1' })
+		emitter.emit('logout')
+		const _typeCheck = () => {
+			// @ts-expect-error login requires a payload object
+			emitter.emit('login')
+			// @ts-expect-error unknown event name
+			emitter.emit('unknown')
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+		expect(users).toEqual(['u1'])
+	})
+
+	test('single-listener fast-path defers listeners added during emit and rethrows directly', () => {
+		const emitter = createEmitter<Events>()
+		const seen: string[] = []
+		emitter.on('ready', () => {
+			seen.push('first')
+			emitter.on('ready', () => seen.push('added'))
+		})
+		emitter.emit('ready')
+		expect(seen).toEqual(['first'])
+		emitter.emit('ready')
+		expect(seen).toEqual(['first', 'first', 'added'])
+
+		const err = new Error('single boom')
+		emitter.clear('ready')
+		emitter.on('ready', () => {
+			throw err
+		})
+		expect(() => emitter.emit('ready')).toThrow(err)
+	})
+
+	test('live lookup reflects once/on upgrades during emit and stale unsubscribe does not remove newer listeners', () => {
+		const emitter = createEmitter<Events>()
+		const seen: string[] = []
+		const second = () => seen.push('second')
+
+		// Upgrade second from once -> on during emit so it stays subscribed.
+		emitter.on('ready', () => {
+			seen.push('first')
+			emitter.on('ready', second)
+		})
+		emitter.once('ready', second)
+		emitter.emit('ready')
+		expect(emitter.listenerCount('ready')).toBe(2)
+		emitter.emit('ready')
+		expect(seen).toEqual(['first', 'second', 'first', 'second'])
+
+		// Stale unsubscribe after map eviction must not delete newly registered listeners.
+		emitter.clear('message')
+		const staleUnsub = emitter.on('message', () => {})
+		staleUnsub()
+		const received: string[] = []
+		emitter.on('message', (text) => received.push(text))
+		staleUnsub()
+		emitter.emit('message', 'still-here')
+		expect(received).toEqual(['still-here'])
+		expect(emitter.listenerCount('message')).toBe(1)
 	})
 })

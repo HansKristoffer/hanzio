@@ -37,7 +37,7 @@ const decoded = jwtDecode(token) // { header, payload } | null
 | `expiresIn` | `exp` | seconds from now                          |
 | `notBefore` | `nbf` | seconds from now                          |
 | `issuer`    | `iss` |                                           |
-| `audience`  | `aud` | `string \| string[]`                      |
+| `audience`  | `aud` | `string \| readonly string[]`             |
 | `algorithm` | none  | `'HS256'` (default), `'HS384'`, `'HS512'` |
 
 - `iat` is always set to the current time.
@@ -61,10 +61,10 @@ const decoded = jwtDecode(token) // { header, payload } | null
 
 - The signature is checked before any claim, so unsigned claims never decide the error code.
 - `alg: 'none'` and anything outside `algorithms` is rejected as `unsupported_alg`.
-- Configuration errors (no Web Crypto, empty secret) throw. `jwtVerify` swallows them
-  and returns `null`, like any other failure.
+- Configuration errors (no Web Crypto, empty secret, negative/non-finite `leewaySec`)
+  throw. `jwtVerify` swallows them and returns `null`, like any other failure.
 
-Imported `CryptoKey`s are cached per secret, algorithm and usage (up to 100 entries).
+Imported `CryptoKey`s are cached per secret and algorithm (up to 100 entries).
 
 The base64url and UTF-8 helpers this module uses are public in
 [`hanzio/crypto`](../crypto/README.md) (`encodeBase64Url`, `decodeBase64Url`, …).

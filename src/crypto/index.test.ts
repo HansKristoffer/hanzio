@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 // Test-only: node:crypto reproduces lullu's Node implementation for compat checks.
 import {
 	createCipheriv,
@@ -7,6 +7,7 @@ import {
 	hkdfSync,
 	randomBytes as nodeRandomBytes
 } from 'node:crypto'
+import type { IncomingHttpHeaders } from 'node:http'
 import {
 	bytesToHex,
 	createSealer,
@@ -49,32 +50,83 @@ describe('encoding', () => {
 	})
 
 	test('rejects invalid input without echoing it', () => {
-		for (const bad of ['a', 'ab+c', 'a b', 'ab==c']) {
+		for (const bad of [
+			'a',
+			'ab+c',
+			'a b',
+			'ab==c',
+			'=',
+			'==',
+			'a=',
+			'a==',
+			'ab=',
+			'abc==',
+			'abcd=',
+			'abcd=='
+		]) {
 			expect(() => decodeBase64Url(bad)).toThrow(TypeError)
 		}
-		expect(() => decodeBase64('ab-c')).toThrow(TypeError)
-		expect(() => decodeBase64('abcde')).toThrow(TypeError)
+		for (const bad of [
+			'ab-c',
+			'abcde',
+			'=',
+			'==',
+			'a=',
+			'a==',
+			'ab=',
+			'abc==',
+			'abcd=',
+			'abcd=='
+		]) {
+			expect(() => decodeBase64(bad)).toThrow(TypeError)
+		}
+		expect(decodeBase64('')).toEqual(new Uint8Array())
+		expect(decodeBase64Url('')).toEqual(new Uint8Array())
+		expect(decodeBase64('ab==')).toEqual(decodeBase64('ab'))
+		expect(decodeBase64('abc=')).toEqual(decodeBase64('abc'))
 		expect(() => hexToBytes('abc')).toThrow('Invalid hex string')
 		expect(() => hexToBytes('zz')).toThrow(TypeError)
-		expect(hexToBytes('ABff')).toEqual(new Uint8Array([0xab, 0xff]))
+		for (const bad of ['/0', ':0', '@0', 'G0', '`0', 'g0']) {
+			expect(() => hexToBytes(bad)).toThrow(TypeError)
+		}
+		expect(hexToBytes('')).toEqual(new Uint8Array())
+		expect(bytesToHex(new Uint8Array())).toBe('')
+		expect(hexToBytes('09afAFABff')).toEqual(
+			new Uint8Array([0x09, 0xaf, 0xaf, 0xab, 0xff])
+		)
 	})
 
-	test('utf8', () => {
+	test('utf8 handles regular and SharedArrayBuffer-backed bytes', () => {
 		expect(utf8Decode(utf8Encode('æøå 🙂'))).toBe('æøå 🙂')
 		expect(utf8Encode('æ')).toEqual(new Uint8Array([0xc3, 0xa6]))
+		const sab = new SharedArrayBuffer(2)
+		const shared = new Uint8Array(sab)
+		shared.set([0xc3, 0xa6])
+		expect(utf8Decode(shared)).toBe('æ')
 	})
 })
 
 describe('safeEqual', () => {
-	test('compares strings and bytes', () => {
+	test('compares strings, Uint8Arrays and ArrayBuffers', () => {
 		expect(safeEqual('secret', 'secret')).toBe(true)
 		expect(safeEqual('secret', 'secreT')).toBe(false)
 		expect(safeEqual('secret', 'secret1')).toBe(false)
 		expect(safeEqual('', '')).toBe(true)
 		expect(safeEqual('', 'a')).toBe(false)
 		expect(safeEqual('æ', new Uint8Array([0xc3, 0xa6]))).toBe(true)
+		expect(safeEqual('æ', new Uint8Array([0xc3, 0xa6]).buffer)).toBe(true)
+		expect(
+			safeEqual(new Uint8Array([1, 2]).buffer, new Uint8Array([1, 2]).buffer)
+		).toBe(true)
+		expect(
+			safeEqual(new Uint8Array([1, 2]).buffer, new Uint8Array([1, 3]).buffer)
+		).toBe(false)
 		// Prefix + zero padding must not match the shorter input.
 		expect(safeEqual(new Uint8Array([1]), new Uint8Array([1, 0]))).toBe(false)
+		expect(() => safeEqual(undefined as unknown as string, 'a')).toThrow(
+			TypeError
+		)
+		expect(() => safeEqual(null as unknown as string, 'a')).toThrow('got null')
 	})
 })
 
@@ -85,24 +137,35 @@ describe('random', () => {
 		expect(randomToken()).toMatch(/^[A-Za-z0-9_-]{43}$/)
 		expect(randomToken(16)).toHaveLength(22)
 		expect(randomToken()).not.toBe(randomToken())
-		expect(() => randomBytes(-1)).toThrow(RangeError)
-		expect(() => randomBytes(1.5)).toThrow(RangeError)
-		expect(() => randomToken(0)).toThrow(RangeError)
+		expect(() => randomBytes(-1)).toThrow('got -1')
+		expect(() => randomBytes(1.5)).toThrow('got 1.5')
+		expect(() => randomToken(0)).toThrow('got 0')
+		expect(() => randomToken(Number.NaN)).toThrow('got NaN')
 	})
 })
 
 describe('sha256', () => {
-	test('known vectors', async () => {
-		expect(await sha256Hex('abc')).toBe(
+	test('known vectors and buffer views', async () => {
+		const abcHash =
 			'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
-		)
+		expect(await sha256Hex('abc')).toBe(abcHash)
 		expect(await sha256Hex('')).toBe(
 			'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 		)
 		expect(await sha256(new Uint8Array([0x61, 0x62, 0x63]))).toEqual(
-			hexToBytes(
-				'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
-			)
+			hexToBytes(abcHash)
+		)
+		// Subarray with non-zero byteOffset and SharedArrayBuffer-backed view
+		const padded = new Uint8Array([0x00, 0x61, 0x62, 0x63, 0x00])
+		expect(await sha256Hex(padded.subarray(1, 4))).toBe(abcHash)
+		const sab = new SharedArrayBuffer(3)
+		new Uint8Array(sab).set([0x61, 0x62, 0x63])
+		expect(await sha256Hex(new Uint8Array(sab))).toBe(abcHash)
+		expect(await sha256Hex(new Uint8Array([0x61, 0x62, 0x63]).buffer)).toBe(
+			abcHash
+		)
+		await expect(sha256(undefined as unknown as string)).rejects.toThrow(
+			'got undefined'
 		)
 	})
 })
@@ -284,6 +347,60 @@ describe('verifySvixSignature', () => {
 		expect(error).toBeInstanceOf(TypeError)
 		expect((error as Error).message).not.toContain('not base64')
 	})
+
+	test('accepts Node IncomingHttpHeaders with string array values', async () => {
+		const nodeHeaders: IncomingHttpHeaders = {
+			'svix-id': [headers['svix-id'], 'ignored'],
+			'svix-timestamp': [timestamp],
+			'svix-signature': [signature]
+		}
+		expect(
+			await verifySvixSignature({ secret, payload, headers: nodeHeaders, now })
+		).toBe(true)
+		expect(
+			await verifySvixSignature({
+				secret,
+				payload,
+				headers: { ...nodeHeaders, 'svix-id': [] },
+				now
+			})
+		).toBe(false)
+	})
+
+	test('rejects invalid toleranceSec and now upfront', async () => {
+		for (const toleranceSec of [Number.NaN, -1, Number.NEGATIVE_INFINITY]) {
+			await expect(
+				verifySvixSignature({ secret, payload, headers, now, toleranceSec })
+			).rejects.toThrow(RangeError)
+		}
+		for (const badNow of [
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY
+		]) {
+			await expect(
+				verifySvixSignature({ secret, payload, headers, now: badNow })
+			).rejects.toThrow(RangeError)
+		}
+		expect(
+			await verifySvixSignature({
+				secret,
+				payload,
+				headers,
+				now,
+				toleranceSec: 0
+			})
+		).toBe(true)
+		expect(
+			await verifySvixSignature({
+				secret,
+				payload,
+				headers,
+				now: now + 10_000_000,
+				toleranceSec: Number.POSITIVE_INFINITY
+			})
+		).toBe(true)
+	})
 })
 
 describe('createSealer', () => {
@@ -398,5 +515,129 @@ describe('createSealer', () => {
 			decipher.final()
 		])
 		expect(JSON.parse(plain.toString('utf8'))).toEqual(value)
+	})
+
+	test('copies caller secret buffers so later mutation cannot affect derivation', async () => {
+		const primaryBuf = new Uint8Array(utf8Encode(secret))
+		const fallbackBuf = new Uint8Array(utf8Encode('fallback-secret-0123456789'))
+		const sealedWithPrimary = await createSealer({ secret }).seal('primary')
+		const sealedWithFallback = await createSealer({
+			secret: 'fallback-secret-0123456789'
+		}).seal('fallback')
+
+		const sealer = createSealer({
+			secret: primaryBuf,
+			fallbacks: [{ secret: fallbackBuf }]
+		})
+		primaryBuf.fill(0)
+		fallbackBuf.fill(0)
+
+		expect(await sealer.open(sealedWithPrimary)).toBe('primary')
+		expect(await sealer.open(sealedWithFallback)).toBe('fallback')
+	})
+
+	test('fallback entries reset salt and info to defaults unless explicitly set', async () => {
+		const oldSecret = 'old-secret-with-enough-entropy-0123456789'
+		const sealedDefault = await createSealer({ secret: oldSecret }).seal('ok')
+		const sealer = createSealer({
+			secret,
+			salt: 'custom-salt',
+			info: 'custom-info',
+			fallbacks: [{ secret: oldSecret }]
+		})
+		expect(await sealer.open(sealedDefault)).toBe('ok')
+	})
+
+	test('recovers from a transient key derivation failure', async () => {
+		const sealer = createSealer({ secret })
+		const spy = spyOn(
+			globalThis.crypto.subtle,
+			'deriveKey'
+		).mockRejectedValueOnce(new Error('transient'))
+		try {
+			await expect(sealer.seal('hi')).rejects.toThrow('transient')
+			const sealed = await sealer.seal('hi')
+			expect(await sealer.open(sealed)).toBe('hi')
+		} finally {
+			spy.mockRestore()
+		}
+	})
+})
+
+describe('public exports', () => {
+	test('does not leak internal sealer helpers from hanzio/crypto', async () => {
+		const exports = await import('.')
+		for (const internal of [
+			'sealerKeyInputs',
+			'formatEnvelope',
+			'parseEnvelope',
+			'jsonToSeal'
+		]) {
+			expect(internal in exports).toBe(false)
+		}
+		expect(typeof exports.createSealer).toBe('function')
+		expect(typeof exports.SealerError).toBe('function')
+		expect(typeof exports.verifySvixSignature).toBe('function')
+	})
+})
+
+describe('crypto: types', () => {
+	test('compile-time types', () => {
+		const _typeCheck = async (nodeHeaders: IncomingHttpHeaders) => {
+			const digest: Uint8Array<ArrayBuffer> = await sha256('abc')
+			// @ts-expect-error sha256 returns bytes, not string
+			const _badDigest: string = await sha256('abc')
+
+			const eq: boolean = safeEqual(digest.buffer, 'abc')
+			// @ts-expect-error safeEqual does not accept numbers
+			safeEqual(123, 'abc')
+
+			await hmacSign('k', 'd', { algorithm: undefined, encoding: undefined })
+			await verifyHmacSignature('k', 'd', 'sig', {
+				algorithm: undefined,
+				encoding: undefined,
+				prefix: undefined
+			})
+			// @ts-expect-error invalid HMAC algorithm
+			await hmacSign('k', 'd', { algorithm: 'SHA-1' })
+
+			await verifySvixSignature({
+				secret: 'whsec_AA==',
+				payload: '',
+				headers: nodeHeaders,
+				toleranceSec: undefined,
+				now: undefined
+			})
+			// @ts-expect-error headers cannot be a number
+			await verifySvixSignature({ secret: 's', payload: '', headers: 123 })
+
+			createSealer({
+				secret: 'k',
+				salt: undefined,
+				info: undefined,
+				fallbacks: [{ secret: undefined, salt: undefined, info: undefined }],
+				passthroughUnsealed: undefined
+			})
+
+			type CryptoExports = typeof import('.')
+			// @ts-expect-error internal sealer helpers are not exported from hanzio/crypto
+			type _NoSealerKeyInputs = CryptoExports['sealerKeyInputs']
+			// @ts-expect-error internal sealer helpers are not exported from hanzio/crypto
+			type _NoFormatEnvelope = CryptoExports['formatEnvelope']
+			// @ts-expect-error internal sealer helpers are not exported from hanzio/crypto
+			type _NoParseEnvelope = CryptoExports['parseEnvelope']
+			// @ts-expect-error internal sealer helpers are not exported from hanzio/crypto
+			type _NoJsonToSeal = CryptoExports['jsonToSeal']
+
+			void digest
+			void _badDigest
+			void eq
+			void (null as unknown as
+				| _NoSealerKeyInputs
+				| _NoFormatEnvelope
+				| _NoParseEnvelope
+				| _NoJsonToSeal)
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

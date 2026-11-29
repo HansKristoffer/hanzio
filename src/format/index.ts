@@ -1,11 +1,32 @@
 // Locale-aware formatting on top of `Intl`. Every function takes the locale
 // (a BCP-47 tag) explicitly, and everything that reads the clock takes `now`.
 
-import { stableStringify } from '../string'
-
-type DateInput = Date | string | number
+export type DateInput = Date | string | number
 
 const MAX_CACHED_FORMATTERS = 100
+
+// Flat-object cache key for `Intl.*Options`: skips `undefined`, treats `{}` and
+// `undefined` identically as `''`, and is order-independent.
+function optionsKey(options: object | undefined): string {
+	if (!options) return ''
+	const keys = Object.keys(options)
+	if (keys.length === 0) return ''
+	if (keys.length === 1) {
+		const k = keys[0]!
+		const v = (options as Record<string, unknown>)[k]
+		return v === undefined ? '' : `${k}=${typeof v}:${String(v)}`
+	}
+	keys.sort()
+	let out = ''
+	for (let i = 0; i < keys.length; i++) {
+		const k = keys[i]!
+		const v = (options as Record<string, unknown>)[k]
+		if (v === undefined) continue
+		if (out) out += '\0'
+		out += `${k}=${typeof v}:${String(v)}`
+	}
+	return out
+}
 
 // ponytail: one LRU per formatter kind, 100 entries each; raise if an app
 // really cycles through more (locale, options) pairs than that.
@@ -13,10 +34,14 @@ function memoize<O extends object, F>(
 	create: (locale: string, options?: O) => F
 ): (locale: string, options?: O) => F {
 	const cache = new Map<string, F>()
+	let lastKey: string | undefined
+	let lastValue: F | undefined
 	return (locale, options) => {
-		const key = `${locale}|${options ? stableStringify(options) : ''}`
+		const optsKey = optionsKey(options)
+		const key = optsKey ? `${locale}\0${optsKey}` : locale
+		if (key === lastKey) return lastValue as F
 		let formatter = cache.get(key)
-		if (formatter) {
+		if (formatter !== undefined) {
 			cache.delete(key)
 		} else {
 			formatter = create(locale, options)
@@ -26,36 +51,38 @@ function memoize<O extends object, F>(
 			}
 		}
 		cache.set(key, formatter)
+		lastKey = key
+		lastValue = formatter
 		return formatter
 	}
 }
 
 /** Cached `Intl.NumberFormat`, one instance per (locale, options). */
-export const getNumberFormat = memoize(
+export const getNumberFormat = /* @__PURE__ */ memoize(
 	(locale, options?: Intl.NumberFormatOptions) =>
 		new Intl.NumberFormat(locale, options)
 )
 
 /** Cached `Intl.DateTimeFormat`, one instance per (locale, options). */
-export const getDateTimeFormat = memoize(
+export const getDateTimeFormat = /* @__PURE__ */ memoize(
 	(locale, options?: Intl.DateTimeFormatOptions) =>
 		new Intl.DateTimeFormat(locale, options)
 )
 
 /** Cached `Intl.RelativeTimeFormat`, one instance per (locale, options). */
-export const getRelativeTimeFormat = memoize(
+export const getRelativeTimeFormat = /* @__PURE__ */ memoize(
 	(locale, options?: Intl.RelativeTimeFormatOptions) =>
 		new Intl.RelativeTimeFormat(locale, options)
 )
 
 /** Cached `Intl.ListFormat`, one instance per (locale, options). */
-export const getListFormat = memoize(
+export const getListFormat = /* @__PURE__ */ memoize(
 	(locale, options?: Intl.ListFormatOptions) =>
 		new Intl.ListFormat(locale, options)
 )
 
 /** Cached `Intl.PluralRules`, one instance per (locale, options). */
-export const getPluralRules = memoize(
+export const getPluralRules = /* @__PURE__ */ memoize(
 	(locale, options?: Intl.PluralRulesOptions) =>
 		new Intl.PluralRules(locale, options)
 )
@@ -65,6 +92,19 @@ function toTime(value: DateInput): number {
 }
 
 // ─── Numbers ────────────────────────────────────────────────────────────────
+
+const PERCENT_OPTS = {
+	style: 'percent'
+} as const satisfies Intl.NumberFormatOptions
+
+const WHOLE_UNIT_OPTS = {
+	minimumFractionDigits: 0,
+	maximumFractionDigits: 0
+} as const satisfies Intl.NumberFormatOptions
+
+const COMPACT_OPTS = {
+	notation: 'compact'
+} as const satisfies Intl.NumberFormatOptions
 
 export function formatNumber(
 	value: number,
@@ -80,7 +120,11 @@ export function formatPercent(
 	locale: string,
 	options?: Intl.NumberFormatOptions
 ): string {
-	return formatNumber(value, locale, { ...options, style: 'percent' })
+	return formatNumber(
+		value,
+		locale,
+		options ? { ...options, style: 'percent' } : PERCENT_OPTS
+	)
 }
 
 /**
@@ -114,49 +158,51 @@ export function formatPrice(
 		amount,
 		currency,
 		locale,
-		Number.isInteger(amount)
-			? { minimumFractionDigits: 0, maximumFractionDigits: 0 }
-			: undefined
+		Number.isInteger(amount) ? WHOLE_UNIT_OPTS : undefined
 	)
 }
 
 /** Short compact notation: `1234` -> `"1.2K"` (en-US), `"1,2 t"` (da-DK). */
 export function formatCompactNumber(value: number, locale: string): string {
-	return formatNumber(value, locale, { notation: 'compact' })
+	return formatNumber(value, locale, COMPACT_OPTS)
 }
 
 export type FormatBytesOptions = {
 	/** Default `'en-US'`. */
-	locale?: string
+	locale?: string | undefined
 	/** Fraction digits (trailing zeros dropped). Default 0 for KB, 1 above. */
-	decimals?: number
+	decimals?: number | undefined
 	/** 1 KB = 1024 B when true (default), 1000 B when false. */
-	binary?: boolean
+	binary?: boolean | undefined
 }
 
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] as const
 
 /**
  * Human-readable file size: `"512 B"`, `"12 KB"`, `"3.4 MB"`. Unit labels are
- * not localized; the number is.
+ * not localized; the number is. Non-finite input returns `''`.
  */
 export function formatBytes(
 	bytes: number,
 	options: FormatBytesOptions = {}
 ): string {
+	if (!Number.isFinite(bytes)) return ''
 	const { locale = 'en-US', decimals, binary = true } = options
 	const base = binary ? 1024 : 1000
+	const last = BYTE_UNITS.length - 1
 	let exponent = 0
-	while (
-		Math.abs(bytes) >= base ** (exponent + 1) &&
-		exponent < BYTE_UNITS.length - 1
-	) {
+	while (Math.abs(bytes) >= base ** (exponent + 1) && exponent < last) {
 		exponent++
 	}
-	const defaultDigits = exponent === 1 ? 0 : 1
-	const maximumFractionDigits = exponent === 0 ? 0 : (decimals ?? defaultDigits)
-	const value = formatNumber(bytes / base ** exponent, locale, {
-		maximumFractionDigits
+	const digitsAt = (e: number) => decimals ?? (e <= 1 ? 0 : 1)
+	// 1023.9 B rounds to "1024 B"; print it as the next unit instead.
+	const rounding = 10 ** digitsAt(exponent)
+	const rounded =
+		Math.round((Math.abs(bytes) / base ** exponent) * rounding) / rounding
+	if (rounded >= base && exponent < last) exponent++
+	const scaled = bytes === 0 ? 0 : bytes / base ** exponent
+	const value = formatNumber(scaled, locale, {
+		maximumFractionDigits: digitsAt(exponent)
 	})
 	return `${value} ${BYTE_UNITS[exponent]}`
 }
@@ -200,9 +246,9 @@ export function formatClockDuration(ms: number): string {
 
 export type FormatDurationOptions = {
 	/** `'long'` "1 hour, 5 minutes", `'short'` "1 hr, 5 min" (default), `'narrow'` "1h 5m". */
-	style?: 'long' | 'short' | 'narrow'
+	style?: 'long' | 'short' | 'narrow' | undefined
 	/** Adjacent units shown, starting at the largest non-zero one. Default 2. */
-	maxUnits?: number
+	maxUnits?: number | undefined
 }
 
 const DURATION_UNITS = [
@@ -223,6 +269,11 @@ export function formatDuration(
 	options: FormatDurationOptions = {}
 ): string {
 	const { style = 'short', maxUnits = 2 } = options
+	if (!Number.isInteger(maxUnits) || maxUnits < 1) {
+		throw new RangeError(
+			`maxUnits must be an integer >= 1, got ${String(maxUnits)}`
+		)
+	}
 	const parts = splitDuration(ms)
 	const unit = (value: number, name: string) =>
 		formatNumber(value, locale, {
@@ -232,44 +283,67 @@ export function formatDuration(
 		})
 	const first = DURATION_UNITS.findIndex(([key]) => parts[key] > 0)
 	if (first === -1) return unit(0, 'second')
-	const shown = DURATION_UNITS.slice(first, first + Math.max(1, maxUnits))
+	const shown = DURATION_UNITS.slice(first, first + maxUnits)
 		.filter(([key]) => parts[key] > 0)
 		.map(([key, name]) => unit(parts[key], name))
+	if (shown.length === 1) return shown[0]!
 	return formatList(shown, locale, { type: 'unit', style })
 }
 
 // ─── Relative time ──────────────────────────────────────────────────────────
 
+const RELATIVE_AUTO_OPTS = {
+	numeric: 'auto'
+} as const satisfies Intl.RelativeTimeFormatOptions
+
+const RELATIVE_ALWAYS_OPTS = {
+	numeric: 'always'
+} as const satisfies Intl.RelativeTimeFormatOptions
+
+const WAIT_UNIT_OPTS = {
+	minute: { style: 'unit', unit: 'minute', unitDisplay: 'short' },
+	hour: { style: 'unit', unit: 'hour', unitDisplay: 'short' },
+	day: { style: 'unit', unit: 'day', unitDisplay: 'short' }
+} as const satisfies Record<string, Intl.NumberFormatOptions>
+
+// Each threshold is checked against the rounded amount, so 59.6 s reads
+// "1 minute ago", never "60 seconds ago".
+const RELATIVE_UNITS = [
+	['second', SECOND_MS, 60],
+	['minute', MINUTE_MS, 60],
+	['hour', HOUR_MS, 24],
+	['day', DAY_MS, 30],
+	['month', 30 * DAY_MS, 12]
+] as const
+
 function relativeUnit(ms: number): {
 	value: number
 	unit: Intl.RelativeTimeFormatUnitSingular
 } {
-	const seconds = ms / 1000
-	if (Math.abs(seconds) < 60)
-		return { value: Math.round(seconds), unit: 'second' }
-	const minutes = seconds / 60
-	if (Math.abs(minutes) < 60)
-		return { value: Math.round(minutes), unit: 'minute' }
-	const hours = minutes / 60
-	if (Math.abs(hours) < 24) return { value: Math.round(hours), unit: 'hour' }
-	const days = hours / 24
-	if (Math.abs(days) < 30) return { value: Math.round(days), unit: 'day' }
-	const months = days / 30
-	if (Math.abs(months) < 12) return { value: Math.round(months), unit: 'month' }
-	return { value: Math.round(days / 365), unit: 'year' }
+	for (const [unit, size, limit] of RELATIVE_UNITS) {
+		const value = roundHalfAway(ms / size)
+		if (Math.abs(value) < limit) return { value, unit }
+	}
+	return { value: roundHalfAway(ms / (365 * DAY_MS)), unit: 'year' }
+}
+
+// Past and future round alike: -11.5 months is "12 months ago", as +11.5 is
+// "in 12 months". Keeps the sign of zero, so a moment ago is "0 seconds ago".
+function roundHalfAway(value: number): number {
+	return Math.sign(value) * Math.round(Math.abs(value))
 }
 
 export type FormatRelativeTimeOptions = {
 	/** Reference time. Default `Date.now()`. */
-	now?: DateInput
+	now?: DateInput | undefined
 	/** `'auto'` (default) says "yesterday"; `'always'` says "1 day ago". */
-	numeric?: Intl.RelativeTimeFormatNumeric
-	style?: Intl.RelativeTimeFormatStyle
+	numeric?: Intl.RelativeTimeFormatNumeric | undefined
+	style?: Intl.RelativeTimeFormatStyle | undefined
 	/**
 	 * `false` drops "ago"/"in" and prints the bare amount ("5 minutes"), for
 	 * use next to a label that already says when. Default `true`.
 	 */
-	withSuffix?: boolean
+	withSuffix?: boolean | undefined
 }
 
 /**
@@ -291,7 +365,14 @@ export function formatRelativeTime(
 	if (!Number.isFinite(diff)) return ''
 	const { value, unit } = relativeUnit(diff)
 	if (withSuffix) {
-		return getRelativeTimeFormat(locale, { numeric, style }).format(value, unit)
+		return getRelativeTimeFormat(
+			locale,
+			style !== undefined
+				? { numeric, style }
+				: numeric === 'auto'
+					? RELATIVE_AUTO_OPTS
+					: RELATIVE_ALWAYS_OPTS
+		).format(value, unit)
 	}
 	return formatNumber(Math.abs(value), locale, {
 		style: 'unit',
@@ -311,22 +392,30 @@ export function formatRelativeTime(
 export function formatWait(
 	value: DateInput,
 	locale: string,
-	options: { now?: DateInput } = {}
+	options: { now?: DateInput | undefined } = {}
 ): string {
 	const elapsed =
 		typeof value === 'number'
 			? value
 			: toTime(options.now ?? Date.now()) - toTime(value)
+	if (!Number.isFinite(elapsed)) return ''
 	const waited = Math.max(0, elapsed)
-	if (!Number.isFinite(waited)) return ''
 
-	const short = (amount: number, unit: string) =>
-		formatNumber(amount, locale, { style: 'unit', unit, unitDisplay: 'short' })
 	if (waited < HOUR_MS) {
-		return short(Math.max(1, Math.floor(waited / MINUTE_MS)), 'minute')
+		return formatNumber(
+			Math.max(1, Math.floor(waited / MINUTE_MS)),
+			locale,
+			WAIT_UNIT_OPTS.minute
+		)
 	}
-	if (waited < DAY_MS) return short(Math.floor(waited / HOUR_MS), 'hour')
-	return short(Math.floor(waited / DAY_MS), 'day')
+	if (waited < DAY_MS) {
+		return formatNumber(
+			Math.floor(waited / HOUR_MS),
+			locale,
+			WAIT_UNIT_OPTS.hour
+		)
+	}
+	return formatNumber(Math.floor(waited / DAY_MS), locale, WAIT_UNIT_OPTS.day)
 }
 
 // ─── Dates and lists ────────────────────────────────────────────────────────
@@ -346,6 +435,17 @@ const DATE_COMPONENTS = [
 	'timeStyle'
 ] as const
 
+const DEFAULT_DATE_RANGE_OPTS = {
+	day: 'numeric',
+	month: 'short',
+	year: 'numeric'
+} as const satisfies Intl.DateTimeFormatOptions
+
+const DATE_TIME_OPTS = {
+	dateStyle: 'medium',
+	timeStyle: 'short'
+} as const satisfies Intl.DateTimeFormatOptions
+
 /**
  * One span with the shared parts collapsed: "24–30 Aug 2026". Without any
  * date/time fields in `options` it uses day + short month + year; `timeZone`
@@ -355,15 +455,14 @@ export function formatDateRange(
 	start: DateInput,
 	end: DateInput,
 	locale: string,
-	options: Intl.DateTimeFormatOptions = {}
+	options?: Intl.DateTimeFormatOptions
 ): string {
-	const hasFields = DATE_COMPONENTS.some((key) => options[key] !== undefined)
-	const format = getDateTimeFormat(
-		locale,
-		hasFields
+	const resolvedOptions = !options
+		? DEFAULT_DATE_RANGE_OPTS
+		: DATE_COMPONENTS.some((key) => options[key] !== undefined)
 			? options
-			: { day: 'numeric', month: 'short', year: 'numeric', ...options }
-	)
+			: { ...DEFAULT_DATE_RANGE_OPTS, ...options }
+	const format = getDateTimeFormat(locale, resolvedOptions)
 	const from = new Date(toTime(start))
 	const to = new Date(toTime(end))
 	// Older engines (some Hermes builds) lack formatRange.
@@ -407,16 +506,21 @@ export function formatDate(
 	format: DatePreset | Intl.DateTimeFormatOptions,
 	locale: string
 ): string {
-	const options = typeof format === 'string' ? DATE_PRESETS[format] : format
+	let options: Intl.DateTimeFormatOptions
+	if (typeof format === 'string') {
+		if (!Object.hasOwn(DATE_PRESETS, format)) {
+			throw new RangeError(`Unknown date preset: "${format}"`)
+		}
+		options = DATE_PRESETS[format]
+	} else {
+		options = format
+	}
 	return getDateTimeFormat(locale, options).format(toTime(date))
 }
 
 /** Medium date and short time: "5 Mar 2026, 14:30" (en-GB). */
 export function formatDateTime(date: DateInput, locale: string): string {
-	return getDateTimeFormat(locale, {
-		dateStyle: 'medium',
-		timeStyle: 'short'
-	}).format(toTime(date))
+	return getDateTimeFormat(locale, DATE_TIME_OPTS).format(toTime(date))
 }
 
 /**
@@ -434,6 +538,7 @@ function placeInDays(date: DateInput, now: DateInput | undefined) {
 	const value = new Date(toTime(date))
 	if (Number.isNaN(value.getTime())) return null
 	const reference = new Date(toTime(now ?? Date.now()))
+	if (Number.isNaN(reference.getTime())) return null
 	return {
 		value,
 		offset: dayOffset(value, reference),
@@ -443,7 +548,7 @@ function placeInDays(date: DateInput, now: DateInput | undefined) {
 
 /** "today" / "yesterday" in the locale's own words. */
 const relativeDay = (offset: 0 | -1, locale: string) =>
-	getRelativeTimeFormat(locale, { numeric: 'auto' }).format(offset, 'day')
+	getRelativeTimeFormat(locale, RELATIVE_AUTO_OPTS).format(offset, 'day')
 
 /**
  * Compact activity timestamp for a list row: the time today, "yesterday",
@@ -453,7 +558,7 @@ const relativeDay = (offset: 0 | -1, locale: string) =>
 export function formatCompactTime(
 	date: DateInput,
 	locale: string,
-	options: { now?: DateInput } = {}
+	options: { now?: DateInput | undefined } = {}
 ): string {
 	const placed = placeInDays(date, options.now)
 	if (!placed) return ''
@@ -474,7 +579,7 @@ export function formatCompactTime(
 export function formatDayDivider(
 	date: DateInput,
 	locale: string,
-	options: { now?: DateInput } = {}
+	options: { now?: DateInput | undefined } = {}
 ): string {
 	const placed = placeInDays(date, options.now)
 	if (!placed) return ''
@@ -508,8 +613,14 @@ export function formatList(
  */
 export const EM_DASH = '—'
 
-/** Badge count: `150` -> `"99+"`. Negative or NaN is `"0"`. */
+/**
+ * Badge count: `150` -> `"99+"`. Negative or NaN is `"0"`. Throws a
+ * `RangeError` when `max` is negative or not finite.
+ */
 export function formatCappedCount(count: number, max = 99): string {
+	if (!Number.isFinite(max) || max < 0) {
+		throw new RangeError(`max must be a finite number >= 0, got ${String(max)}`)
+	}
 	if (!(count > 0)) return '0'
 	return count > max ? `${max}+` : String(count)
 }
@@ -520,7 +631,9 @@ export function formatCappedCount(count: number, max = 99): string {
  */
 export function pluralize(
 	count: number,
-	forms: Partial<Record<Intl.LDMLPluralRule, string>> & { other: string },
+	forms: Partial<Record<Intl.LDMLPluralRule, string | undefined>> & {
+		other: string
+	},
 	locale: string
 ): string {
 	const form = forms[getPluralRules(locale).select(count)] ?? forms.other
@@ -549,13 +662,17 @@ export function withLocale(locale: string | (() => string)) {
 		formatPrice: (amount: number, currency: string) =>
 			formatPrice(amount, currency, get()),
 		formatCompactNumber: (value: number) => formatCompactNumber(value, get()),
+		formatBytes: (
+			bytes: number,
+			options?: Omit<FormatBytesOptions, 'locale'>
+		) => formatBytes(bytes, { ...options, locale: get() }),
 		formatDuration: (ms: number, options?: FormatDurationOptions) =>
 			formatDuration(ms, get(), options),
 		formatRelativeTime: (
 			date: DateInput,
 			options?: FormatRelativeTimeOptions
 		) => formatRelativeTime(date, get(), options),
-		formatWait: (value: DateInput, options?: { now?: DateInput }) =>
+		formatWait: (value: DateInput, options?: { now?: DateInput | undefined }) =>
 			formatWait(value, get(), options),
 		formatDateRange: (
 			start: DateInput,
@@ -567,15 +684,21 @@ export function withLocale(locale: string | (() => string)) {
 			format: DatePreset | Intl.DateTimeFormatOptions
 		) => formatDate(date, format, get()),
 		formatDateTime: (date: DateInput) => formatDateTime(date, get()),
-		formatCompactTime: (date: DateInput, options?: { now?: DateInput }) =>
-			formatCompactTime(date, get(), options),
-		formatDayDivider: (date: DateInput, options?: { now?: DateInput }) =>
-			formatDayDivider(date, get(), options),
+		formatCompactTime: (
+			date: DateInput,
+			options?: { now?: DateInput | undefined }
+		) => formatCompactTime(date, get(), options),
+		formatDayDivider: (
+			date: DateInput,
+			options?: { now?: DateInput | undefined }
+		) => formatDayDivider(date, get(), options),
 		formatList: (items: readonly string[], options?: Intl.ListFormatOptions) =>
 			formatList(items, get(), options),
 		pluralize: (
 			count: number,
-			forms: Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }
+			forms: Partial<Record<Intl.LDMLPluralRule, string | undefined>> & {
+				other: string
+			}
 		) => pluralize(count, forms, get())
 	}
 }

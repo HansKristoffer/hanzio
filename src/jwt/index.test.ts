@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { jwtDecode, jwtSign, jwtVerify, jwtVerifyResult } from '.'
 
 const secret = 'test-secret-at-least-32-chars-long!!'
@@ -120,5 +120,97 @@ describe('jwt', () => {
 
 		expect(jwtDecode<{ sub: string }>(token)?.payload.sub).toBe('user-1')
 		expect(jwtDecode('garbage')).toBeNull()
+	})
+
+	test('rejects empty secret upfront in jwtSign and jwtVerifyResult', async () => {
+		await expect(jwtSign({ sub: 'u' }, '')).rejects.toThrow(
+			'JWT secret must not be empty'
+		)
+		await expect(jwtVerifyResult('not-a-token', '')).rejects.toThrow(
+			'JWT secret must not be empty'
+		)
+		expect(await jwtVerify('not-a-token', '')).toBeNull()
+	})
+
+	test('rejects invalid leewaySec upfront', async () => {
+		const expired = await jwtSign({ exp: 1 }, secret)
+		for (const leewaySec of [
+			Number.NaN,
+			-1,
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY
+		]) {
+			await expect(
+				jwtVerifyResult(expired, secret, { leewaySec })
+			).rejects.toThrow(TypeError)
+			expect(await jwtVerify(expired, secret, { leewaySec })).toBeNull()
+		}
+		expect(await errorCode(expired, { leewaySec: 0 })).toBe('expired')
+	})
+
+	test('caches a single sign+verify HMAC key per secret and algorithm', async () => {
+		const uniqueSecret = `unique-cache-secret-${crypto.randomUUID()}`
+		const spy = spyOn(globalThis.crypto.subtle, 'importKey')
+		try {
+			const token = await jwtSign({ sub: 'u' }, uniqueSecret)
+			const verified = await jwtVerify<{ sub: string }>(token, uniqueSecret)
+			expect(verified?.sub).toBe('u')
+			expect(spy).toHaveBeenCalledTimes(1)
+		} finally {
+			spy.mockRestore()
+		}
+	})
+
+	test('accepts readonly algorithms and audience tuples', async () => {
+		const algorithms = ['HS256'] as const
+		const audience = ['web', 'mobile'] as const
+		const token = await jwtSign({ sub: 'u' }, secret, { audience })
+		expect(
+			await errorCode(token, { algorithms, audience: 'mobile' })
+		).toBeNull()
+	})
+
+	test('compile-time types: interface payloads and exactOptionalPropertyTypes', () => {
+		interface UserClaims {
+			sub: string
+			role: 'admin' | 'member'
+		}
+
+		const _typeCheck = async (claims: UserClaims) => {
+			const token = await jwtSign(claims, secret, {
+				expiresIn: undefined,
+				notBefore: undefined,
+				issuer: undefined,
+				audience: ['a'] as readonly string[],
+				algorithm: undefined
+			})
+			const verified = await jwtVerify<UserClaims>(token, secret, {
+				leewaySec: undefined,
+				issuer: undefined,
+				audience: undefined,
+				algorithms: ['HS256'] as const
+			})
+			const result = await jwtVerifyResult<UserClaims>(token, secret)
+			const decoded = jwtDecode<UserClaims>(token)
+
+			const role: 'admin' | 'member' | undefined = verified?.role
+			if (result.ok) {
+				const sub: string = result.data.sub
+				// @ts-expect-error role is not a number
+				const _badRole: number = result.data.role
+				void sub
+				void _badRole
+			}
+			const decodedRole: 'admin' | 'member' | undefined = decoded?.payload.role
+
+			// @ts-expect-error payload must be an object
+			await jwtSign('not-an-object', secret)
+			// @ts-expect-error unsupported algorithm
+			await jwtSign(claims, secret, { algorithm: 'RS256' })
+
+			void role
+			void decodedRole
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

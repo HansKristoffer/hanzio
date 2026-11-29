@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import { formatPhone } from './phone'
 
 describe('formatPhone', () => {
@@ -42,6 +42,28 @@ describe('formatPhone', () => {
 		expect(formatPhone('12345678')).toBe('12345678')
 	})
 
+	test('keeps text around a number instead of extracting the number', () => {
+		expect(formatPhone(' Call +4520304050 (office) ')).toBe(
+			'Call +4520304050 (office)'
+		)
+		expect(formatPhone('Call +4520304050 (office)', 'DK')).toBe(
+			'Call +4520304050 (office)'
+		)
+		expect(formatPhone('extension 4021', 'DK')).toBe('extension 4021')
+	})
+
+	test('a toll-free number on a shared calling code is local to its reader', () => {
+		expect(formatPhone('+18005551234', 'US')).toBe('(800) 555-1234')
+		expect(formatPhone('+18005551234', 'DK')).toBe('+1 800 555 1234')
+	})
+
+	test('normalizes lowercase and whitespace-padded country codes', () => {
+		expect(formatPhone('+4520304050', 'dk')).toBe('20 30 40 50')
+		expect(formatPhone('+4520304050', ' dk ')).toBe('20 30 40 50')
+		expect(formatPhone('+4791234567', 'no')).toBe('91 23 45 67')
+		expect(formatPhone('+4520304050', '   ')).toBe('+45 20 30 40 50')
+	})
+
 	test('empty input is an empty label, not a dash', () => {
 		// The caller decides what stands in for "no number" (EM_DASH, a hollow
 		// avatar, a hidden row); a formatter that invented one would be a second
@@ -50,5 +72,17 @@ describe('formatPhone', () => {
 		expect(formatPhone('   ')).toBe('')
 		expect(formatPhone(null)).toBe('')
 		expect(formatPhone(undefined)).toBe('')
+	})
+
+	test('types: accepts nullish inputs and returns string', () => {
+		expectTypeOf(formatPhone).returns.toEqualTypeOf<string>()
+		expectTypeOf(formatPhone).parameters.toEqualTypeOf<
+			[value: string | null | undefined, country?: string | null]
+		>()
+		const _typeCheck = () => {
+			// @ts-expect-error number is not a valid phone input
+			formatPhone(4520304050)
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

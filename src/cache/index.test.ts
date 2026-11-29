@@ -1,5 +1,10 @@
-import { describe, expect, spyOn, test } from 'bun:test'
-import { type CacheStore, type CacheStoreEntry, cacheFunction } from '.'
+import { describe, expect, expectTypeOf, spyOn, test } from 'bun:test'
+import {
+	type CachedFunction,
+	type CacheStore,
+	type CacheStoreEntry,
+	cacheFunction
+} from '.'
 
 describe('cacheFunction', () => {
 	describe('basic caching', () => {
@@ -1045,6 +1050,296 @@ describe('cacheFunction', () => {
 			expect(await miss).toBeUndefined()
 			await cached('a')
 			expect(await cached.peek('a')).toBe('value-a')
+		})
+	})
+
+	describe('entry lifetime with refreshInBackground', () => {
+		test('never serves or peeks an entry older than twice cacheTimeMs, even before the sweep', async () => {
+			const now = spyOn(Date, 'now').mockReturnValue(1000)
+			let calls = 0
+			const cached = cacheFunction({
+				name: 'swr-lifetime',
+				fn: () => ++calls,
+				cacheTimeMs: 100,
+				refreshInBackground: true
+			})
+
+			try {
+				expect(cached()).toBe(1)
+				// Stale but within the extra TTL: served and refreshed in the background.
+				now.mockReturnValue(1150)
+				expect(cached.peek()).toBe(1)
+				expect(cached()).toBe(1)
+				expect(calls).toBe(2)
+				expect(cached()).toBe(2)
+
+				// Past timestamp + 2 * cacheTimeMs: a miss, so fn runs and its value is returned.
+				now.mockReturnValue(1150 + 200)
+				expect(cached.peek()).toBeUndefined()
+				expect(cached()).toBe(3)
+				expect(calls).toBe(3)
+			} finally {
+				cached.clearCache()
+				now.mockRestore()
+			}
+		})
+
+		test('async callers wait for fn once the entry is past its lifetime', async () => {
+			const now = spyOn(Date, 'now').mockReturnValue(1000)
+			let calls = 0
+			const cached = cacheFunction({
+				name: 'swr-lifetime-async',
+				fn: async () => `v${++calls}`,
+				cacheTimeMs: 100,
+				refreshInBackground: true
+			})
+
+			try {
+				expect(await cached()).toBe('v1')
+				now.mockReturnValue(1200)
+				expect(cached.peek()).toBeUndefined()
+				expect(await cached()).toBe('v2')
+			} finally {
+				cached.clearCache()
+				now.mockRestore()
+			}
+		})
+	})
+
+	describe('peek types', () => {
+		test('peek is a Promise with a store, a value without, and either for a conditional store', () => {
+			const store: CacheStore = {
+				get: async () => undefined,
+				set: async () => {},
+				delete: async () => {}
+			}
+			const fn = async (id: string) => id.length
+			const withStore = cacheFunction({ name: 'peek-t1', fn, store })
+			const without = cacheFunction({ name: 'peek-t2', fn })
+			const explicitUndefined = cacheFunction({
+				name: 'peek-t3',
+				fn,
+				store: undefined
+			})
+			const maybeStore: CacheStore | undefined =
+				Math.random() > 2 ? store : undefined
+			const conditional = cacheFunction({
+				name: 'peek-t4',
+				fn,
+				store: maybeStore
+			})
+
+			expectTypeOf(withStore.peek('a')).toEqualTypeOf<
+				Promise<number | undefined>
+			>()
+			expectTypeOf(without.peek('a')).toEqualTypeOf<number | undefined>()
+			expectTypeOf(explicitUndefined.peek('a')).toEqualTypeOf<
+				number | undefined
+			>()
+			expectTypeOf(conditional.peek('a')).toEqualTypeOf<
+				number | undefined | Promise<number | undefined>
+			>()
+			expectTypeOf(conditional('a')).toEqualTypeOf<Promise<number>>()
+
+			const _typeCheck = () => {
+				// @ts-expect-error a conditional store may return a Promise from peek
+				const _n: number | undefined = conditional.peek('a')
+				void _n
+			}
+			expect(_typeCheck).toBeInstanceOf(Function)
+			expect(conditional.peek('a')).toBeUndefined()
+		})
+	})
+
+	describe('validation and correctness improvements', () => {
+		test('async cache hits return Promises supporting .then() while peek returns unwrapped value', async () => {
+			let calls = 0
+			const cached = cacheFunction({
+				name: 'promise-hit',
+				fn: async (id: string) => {
+					calls++
+					return `v-${id}`
+				},
+				cacheTimeMs: 50,
+				refreshInBackground: true
+			})
+
+			const first = cached('1')
+			expect(first).toBeInstanceOf(Promise)
+			expect(await first.then((v) => v.toUpperCase())).toBe('V-1')
+
+			const hit = cached('1')
+			expect(hit).toBeInstanceOf(Promise)
+			expect(await hit.then((v) => `${v}!`)).toBe('v-1!')
+			expect(cached.peek('1')).toBe('v-1')
+			expect(calls).toBe(1)
+
+			await new Promise((r) => setTimeout(r, 60))
+			const staleHit = cached('1')
+			expect(staleHit).toBeInstanceOf(Promise)
+			expect(await staleHit.then((v) => v)).toBe('v-1')
+			cached.clearCache()
+		})
+
+		test('validates cacheTimeMs and maxEntries and names the bad value', () => {
+			expect(() =>
+				cacheFunction({ name: 'bad-ttl-0', fn: () => 1, cacheTimeMs: 0 })
+			).toThrow('0')
+			expect(() =>
+				cacheFunction({ name: 'bad-ttl-neg', fn: () => 1, cacheTimeMs: -10 })
+			).toThrow('-10')
+			expect(() =>
+				cacheFunction({
+					name: 'bad-ttl-nan',
+					fn: () => 1,
+					cacheTimeMs: Number.NaN
+				})
+			).toThrow('NaN')
+			expect(() =>
+				cacheFunction({
+					name: 'bad-ttl-inf',
+					fn: () => 1,
+					cacheTimeMs: Number.POSITIVE_INFINITY
+				})
+			).toThrow('Infinity')
+
+			expect(() =>
+				cacheFunction({ name: 'bad-max-0', fn: () => 1, maxEntries: 0 })
+			).toThrow('0')
+			expect(() =>
+				cacheFunction({ name: 'bad-max-neg', fn: () => 1, maxEntries: -2 })
+			).toThrow('-2')
+			expect(() =>
+				cacheFunction({ name: 'bad-max-float', fn: () => 1, maxEntries: 1.5 })
+			).toThrow('1.5')
+			expect(() =>
+				cacheFunction({
+					name: 'bad-max-nan',
+					fn: () => 1,
+					maxEntries: Number.NaN
+				})
+			).toThrow('NaN')
+		})
+
+		test('catches synchronous throws during background refresh and keeps serving stale value', () => {
+			const now = spyOn(Date, 'now').mockReturnValue(1000)
+			const errors: unknown[] = []
+			let calls = 0
+			const cached = cacheFunction({
+				name: 'sync-swr-throw',
+				fn: () => {
+					calls++
+					if (calls > 1) throw new Error('sync refresh boom')
+					return 'stale-ok'
+				},
+				cacheTimeMs: 50,
+				refreshInBackground: true,
+				onBackgroundRefreshError: (error) => errors.push(error)
+			})
+
+			try {
+				expect(cached()).toBe('stale-ok')
+				now.mockReturnValue(1060)
+				expect(cached()).toBe('stale-ok')
+				expect(errors).toHaveLength(1)
+				expect((errors[0] as Error).message).toBe('sync refresh boom')
+			} finally {
+				cached.clearCache()
+				now.mockRestore()
+			}
+		})
+
+		test('external store deduplicates concurrent cold-miss get() calls and avoids redundant delete on expiry', async () => {
+			const entries = new Map<string, CacheStoreEntry>()
+			let getCalls = 0
+			let deleteCalls = 0
+			let fnCalls = 0
+			const store: CacheStore = {
+				get: async (key) => {
+					getCalls++
+					await new Promise((r) => setTimeout(r, 10))
+					return entries.get(key)
+				},
+				set: async (key, entry) => {
+					entries.set(key, entry)
+				},
+				delete: async (key) => {
+					deleteCalls++
+					entries.delete(key)
+				}
+			}
+
+			const cached = cacheFunction({
+				name: 'store-lookup-dedupe',
+				fn: async (id: string) => {
+					fnCalls++
+					return `val-${id}-${fnCalls}`
+				},
+				cacheTimeMs: 50,
+				store
+			})
+
+			const results = await Promise.all(
+				Array.from({ length: 15 }, () => cached('k'))
+			)
+			expect(results.every((r) => r === 'val-k-1')).toBe(true)
+			expect(getCalls).toBe(1)
+			expect(fnCalls).toBe(1)
+			expect(deleteCalls).toBe(0)
+
+			// Expired entry in store is overwritten directly without calling store.delete first.
+			entries.set('store-lookup-dedupe:["k"]', {
+				value: 'old',
+				timestamp: Date.now() - 500
+			})
+			expect(await cached('k')).toBe('val-k-2')
+			expect(deleteCalls).toBe(0)
+			cached.clearCache()
+		})
+
+		test('accepts readonly cacheKeyArgs and readonly cacheKeyFn tuples and preserves generic/overloaded types', () => {
+			function identity<V>(value: V): V {
+				return value
+			}
+			const cachedId = cacheFunction({
+				name: 'generic-id',
+				fn: identity,
+				cacheKeyArgs: [0] as const
+			})
+			const str: string = cachedId('hello')
+			const num: number = cachedId(42)
+			expect(str).toBe('hello')
+			expect(num).toBe(42)
+			cachedId.clearCache()
+
+			function formatVal(x: string): number
+			function formatVal(x: number): string
+			function formatVal(x: string | number): string | number {
+				return typeof x === 'string' ? x.length : String(x)
+			}
+			const cachedFormat = cacheFunction({
+				name: 'overloaded',
+				fn: formatVal,
+				cacheKeyFn: (x) => [x] as const
+			})
+			const len: number = cachedFormat('abc')
+			const txt: string = cachedFormat(9)
+			expect(len).toBe(3)
+			expect(txt).toBe('9')
+			cachedFormat.clearCache()
+
+			const _typeCheck = () => {
+				const typed: CachedFunction<typeof identity> = cachedId
+				const okStr: string = typed('x')
+				// @ts-expect-error generic return type is string, not number
+				const _badNum: number = typed('x')
+				// @ts-expect-error overloaded return type for string input is number, not string
+				const _badOverload: string = cachedFormat('abc')
+				void okStr
+				void _badNum
+				void _badOverload
+			}
+			expect(_typeCheck).toBeInstanceOf(Function)
 		})
 	})
 })

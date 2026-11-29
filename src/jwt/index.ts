@@ -12,28 +12,31 @@ export type JWTPayload = Record<string, unknown>
 
 export type JwtAlgorithm = 'HS256' | 'HS384' | 'HS512'
 
-export type JwtHeader = { alg: string; typ?: string } & Record<string, unknown>
+export type JwtHeader = {
+	alg: string
+	typ?: string | undefined
+} & Record<string, unknown>
 
 export type JwtSignOptions = {
 	/** Seconds from now until `exp`. */
-	expiresIn?: number
+	expiresIn?: number | undefined
 	/** Seconds from now until `nbf`. */
-	notBefore?: number
-	issuer?: string
-	audience?: string | string[]
+	notBefore?: number | undefined
+	issuer?: string | undefined
+	audience?: string | readonly string[] | undefined
 	/** Default: `'HS256'` */
-	algorithm?: JwtAlgorithm
+	algorithm?: JwtAlgorithm | undefined
 }
 
 export type JwtVerifyOptions = {
 	/** Clock skew tolerance for `exp`/`nbf`, in seconds. Default: 0 */
-	leewaySec?: number
+	leewaySec?: number | undefined
 	/** Required `iss` value. */
-	issuer?: string
+	issuer?: string | undefined
 	/** Required `aud` value (matches a string `aud` or an entry of an array `aud`). */
-	audience?: string
+	audience?: string | undefined
 	/** Accepted header `alg` values. Default: all of HS256/HS384/HS512. */
-	algorithms?: JwtAlgorithm[]
+	algorithms?: readonly JwtAlgorithm[] | undefined
 }
 
 export type JwtVerifyErrorCode =
@@ -60,7 +63,7 @@ const HASHES: Record<JwtAlgorithm, string> = {
 	HS384: 'SHA-384',
 	HS512: 'SHA-512'
 }
-const ALGORITHMS = Object.keys(HASHES) as JwtAlgorithm[]
+const ALGORITHMS: readonly JwtAlgorithm[] = ['HS256', 'HS384', 'HS512']
 const BASE64URL = /^[A-Za-z0-9_-]*$/
 const KEY_CACHE_LIMIT = 100
 
@@ -69,11 +72,14 @@ const KEY_CACHE_LIMIT = 100
  * Claims derived from `options` (`exp`, `nbf`, `iss`, `aud`) override the same
  * claims in `payload`; payload claims are kept when the option is not given.
  */
-export async function jwtSign<Payload extends JWTPayload>(
+export async function jwtSign<Payload extends object = JWTPayload>(
 	payload: Payload,
 	secret: string,
 	options: JwtSignOptions = {}
 ): Promise<string> {
+	if (typeof secret !== 'string' || secret.length === 0) {
+		throw new TypeError('JWT secret must not be empty')
+	}
 	const {
 		expiresIn,
 		notBefore,
@@ -86,21 +92,21 @@ export async function jwtSign<Payload extends JWTPayload>(
 	}
 
 	const now = Math.floor(Date.now() / 1000)
-	const claims: JWTPayload = { ...payload, iat: now }
+	const claims: JWTPayload = { ...(payload as JWTPayload), iat: now }
 	if (expiresIn !== undefined) claims.exp = now + toSeconds(expiresIn)
 	if (notBefore !== undefined) claims.nbf = now + toSeconds(notBefore)
 	if (issuer !== undefined) claims.iss = issuer
 	if (audience !== undefined) claims.aud = audience
 
 	const data = `${encodeJson({ alg: algorithm, typ: 'JWT' })}.${encodeJson(claims)}`
-	const key = await getKey(secret, algorithm, 'sign')
+	const key = await getKey(secret, algorithm)
 	const signature = await getSubtleCrypto().sign('HMAC', key, utf8Encode(data))
 
 	return `${data}.${encodeBase64Url(signature)}`
 }
 
 /** Verifies a token. Returns `null` for any failure; use `jwtVerifyResult` for the reason. */
-export async function jwtVerify<Payload extends JWTPayload>(
+export async function jwtVerify<Payload extends object = JWTPayload>(
 	token: string,
 	secret: string,
 	options?: JwtVerifyOptions
@@ -116,16 +122,24 @@ export async function jwtVerify<Payload extends JWTPayload>(
 /**
  * Verifies signature, `exp`/`nbf` and optional `iss`/`aud`.
  * Token problems are returned as a failed `Result`; configuration problems
- * (no Web Crypto, empty secret) throw.
+ * (no Web Crypto, empty secret, invalid `leewaySec`) throw.
  */
-export async function jwtVerifyResult<Payload extends JWTPayload>(
+export async function jwtVerifyResult<Payload extends object = JWTPayload>(
 	token: string,
 	secret: string,
 	options: JwtVerifyOptions = {}
 ): Promise<Result<Payload, JwtVerifyError>> {
+	if (typeof secret !== 'string' || secret.length === 0) {
+		throw new TypeError('JWT secret must not be empty')
+	}
 	const { leewaySec = 0, issuer, audience, algorithms = ALGORITHMS } = options
+	if (!Number.isFinite(leewaySec) || leewaySec < 0) {
+		throw new TypeError(
+			`Expected a non-negative finite leewaySec, got ${leewaySec}`
+		)
+	}
 
-	const decoded = jwtDecode<Payload>(token)
+	const decoded = jwtDecode<JWTPayload>(token)
 	if (!decoded) return fail('malformed')
 
 	const { alg } = decoded.header
@@ -145,7 +159,7 @@ export async function jwtVerifyResult<Payload extends JWTPayload>(
 		return fail('malformed')
 	}
 
-	const key = await getKey(secret, alg as JwtAlgorithm, 'verify')
+	const key = await getKey(secret, alg as JwtAlgorithm)
 	const isValid = await getSubtleCrypto().verify(
 		'HMAC',
 		key,
@@ -173,11 +187,11 @@ export async function jwtVerifyResult<Payload extends JWTPayload>(
 		if (!matches) return fail('invalid_audience')
 	}
 
-	return { ok: true, data: payload, error: null }
+	return { ok: true, data: payload as unknown as Payload, error: null }
 }
 
 /** Decodes header and payload WITHOUT verifying the signature. Never trust the result for auth. */
-export function jwtDecode<Payload extends JWTPayload = JWTPayload>(
+export function jwtDecode<Payload extends object = JWTPayload>(
 	token: string
 ): { header: JwtHeader; payload: Payload } | null {
 	const parts = token.split('.')
@@ -191,7 +205,10 @@ export function jwtDecode<Payload extends JWTPayload = JWTPayload>(
 		if (!isRecord(header) || typeof header.alg !== 'string') return null
 		if (!isRecord(payload)) return null
 
-		return { header: header as JwtHeader, payload: payload as Payload }
+		return {
+			header: header as JwtHeader,
+			payload: payload as unknown as Payload
+		}
 	} catch {
 		return null
 	}
@@ -213,12 +230,8 @@ function toSeconds(value: number): number {
 // an app rotates through more than ~100 secrets.
 const keyCache = new Map<string, Promise<CryptoKey>>()
 
-function getKey(
-	secret: string,
-	algorithm: JwtAlgorithm,
-	usage: 'sign' | 'verify'
-): Promise<CryptoKey> {
-	const cacheKey = `${algorithm}:${usage}:${secret}`
+function getKey(secret: string, algorithm: JwtAlgorithm): Promise<CryptoKey> {
+	const cacheKey = `${algorithm}:${secret}`
 	const cached = keyCache.get(cacheKey)
 	if (cached) return cached
 
@@ -228,11 +241,13 @@ function getKey(
 		utf8Encode(secret),
 		{ name: 'HMAC', hash: HASHES[algorithm] },
 		false,
-		[usage]
+		['sign', 'verify']
 	)
 	keyCache.set(cacheKey, key)
 	// A rejected import must not stay cached, or every later call fails the same way.
-	key.catch(() => keyCache.delete(cacheKey))
+	key.catch(() => {
+		if (keyCache.get(cacheKey) === key) keyCache.delete(cacheKey)
+	})
 
 	return key
 }

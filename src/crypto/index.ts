@@ -22,5 +22,14 @@ export {
 	sha256Hex,
 	verifyHmacSignature
 } from './hash'
-export * from './sealer'
-export * from './webhook'
+export {
+	createSealer,
+	type Sealer,
+	SealerError,
+	type SealerErrorCode,
+	type SealerOptions
+} from './sealer'
+export {
+	type VerifySvixSignatureOptions,
+	verifySvixSignature
+} from './webhook'

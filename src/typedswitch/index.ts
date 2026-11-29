@@ -201,7 +201,7 @@ type MembersWith<T, K extends keyof T, V> = T extends unknown
 		? T
 		: [Extract<T[K], V>] extends [never]
 			? never
-			: T & Record<K, Extract<T[K], V>>
+			: T & Readonly<Record<K, Extract<T[K], V>>>
 	: never
 
 /**
@@ -212,7 +212,7 @@ type SingleMembersWith<T, K extends keyof T, V> = T extends unknown
 	? T[K] extends V
 		? T
 		: V extends T[K]
-			? T & Record<K, V>
+			? T & Readonly<Record<K, V>>
 			: never
 	: never
 
@@ -325,8 +325,9 @@ function throwUnhandledCase(
 
 function throwInvalidDiscriminant(
 	discriminantKey: string,
-	actualType: string
+	value: unknown
 ): never {
+	const actualType = value === null ? 'null' : typeof value
 	throw new Error(
 		`Invalid discriminant value for key "${discriminantKey}": expected string, number or boolean, received ${actualType}`
 	)
@@ -552,7 +553,7 @@ export function typedSwitch(
 			} else if (t === 'boolean') {
 				key = discriminantValue ? 'true' : 'false'
 			} else {
-				throwInvalidDiscriminant(keyOrCases, t)
+				throwInvalidDiscriminant(keyOrCases, discriminantValue)
 			}
 		}
 	} else {

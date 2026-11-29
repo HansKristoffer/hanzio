@@ -6,9 +6,9 @@ description: Typed persisted values over localStorage/sessionStorage or async st
 
 `createStorageItem` wraps one key in `localStorage` (or any `SyncStorageLike`) as a typed value. It never throws:
 
-- A missing, corrupt (bad JSON) or invalid (`parse` throws) value reads as `fallback`.
+- A missing, corrupt (bad JSON) or invalid (`parse` throws) value reads as `fallback`. `fallback` is returned by reference, so treat object/array fallbacks as immutable rather than mutating the result of `get()`.
 - When the storage throws (quota exceeded, Safari private mode, sandboxed iframes), the latest `set`/`remove` is kept in memory for that item, so reads stay consistent for the session.
-- Without an accessible `globalThis.localStorage` (SSR, Node, Bun, blocked access) it uses a shared in-memory store.
+- Without an accessible `globalThis.localStorage` (SSR, Node, Bun, blocked access) it uses a shared in-memory store. In SSR, pass a per-request `createMemoryStorage()` so requests do not share state.
 
 ```ts
 import { z } from 'zod'
@@ -52,7 +52,7 @@ import { createAsyncStorageItem } from 'hanzio/storage'
 
 const readIds = createAsyncStorageItem({
 	key: '@notification_read_session_ids',
-	fallback: [] as string[],
+	fallback: [],
 	storage: AsyncStorage,
 	parse: z.array(z.string()).parse
 })

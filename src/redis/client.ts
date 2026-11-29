@@ -3,29 +3,43 @@ import { type RedisSend, withCommandTimeout } from './lua-script'
 
 export type RedisRole = 'client' | 'subscriber'
 
-export type RedisErrorContext = {
-	role: RedisRole
-	stage: 'close' | 'subscribe' | 'resubscribe' | 'unsubscribe' | 'handler'
-	channel?: string
-}
+/** Where a failure happened. Narrow on `stage` to read the `channel`. */
+export type RedisErrorContext =
+	| {
+			readonly role: 'client'
+			readonly stage: 'close'
+			readonly channel?: undefined
+	  }
+	| {
+			readonly role: 'subscriber'
+			readonly stage: 'close'
+			readonly channel?: undefined
+	  }
+	| {
+			readonly role: 'subscriber'
+			readonly stage: 'subscribe' | 'resubscribe' | 'unsubscribe' | 'handler'
+			readonly channel: string
+	  }
 
 export type ManagedRedisOptions = {
 	/** Read when a connection is created, so a secret store can resolve it lazily. */
 	url: string | (() => string)
 	/** Every failure, for logging, metrics and error tracking. Defaults to `console.error`. */
-	onError?: (error: unknown, context: RedisErrorContext) => void
+	onError?: ((error: unknown, context: RedisErrorContext) => void) | undefined
 	/** Builds each connection. Defaults to `new Bun.RedisClient(url, options)`. */
-	createClient?: (url: string, options: RedisOptions) => RedisClient
+	createClient?:
+		| ((url: string, options: RedisOptions) => RedisClient)
+		| undefined
 	/**
 	 * Bounds `send()`: it rejects with `RedisUnavailableError` after this many
 	 * ms, connecting included. Unbounded when omitted.
 	 */
-	commandTimeoutMs?: number
+	commandTimeoutMs?: number | undefined
 	/**
 	 * Queue commands on the command connection while it is offline. Default
 	 * `true`. The subscriber connection always queues.
 	 */
-	offlineQueue?: boolean
+	offlineQueue?: boolean | undefined
 }
 
 export type RedisMessageHandler = (message: string, channel: string) => void
@@ -119,11 +133,29 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 	const url = () =>
 		typeof options.url === 'function' ? options.url() : options.url
 
+	type HandlerEntry = { handler: RedisMessageHandler }
+	const EMPTY_HANDLERS: readonly HandlerEntry[] = []
+
 	let client: RedisClient | null = null
 	let subscriber: RedisClient | null = null
-	const handlers = new Map<string, Set<{ handler: RedisMessageHandler }>>()
+	const handlers = new Map<string, Set<HandlerEntry>>()
+	const handlerSnapshots = new Map<string, readonly HandlerEntry[]>()
 	const listeners = new Map<string, RedisMessageHandler>()
-	const subscribing = new Map<string, Promise<unknown>>()
+	const subscribing = new Map<
+		string,
+		{ connection: RedisClient; promise: Promise<unknown> }
+	>()
+
+	function snapshotFor(channel: string) {
+		let snapshot = handlerSnapshots.get(channel)
+		if (!snapshot) {
+			const entries = handlers.get(channel)
+			if (!entries) return EMPTY_HANDLERS
+			snapshot = [...entries]
+			handlerSnapshots.set(channel, snapshot)
+		}
+		return snapshot
+	}
 
 	function listenerFor(channel: string) {
 		let listener = listeners.get(channel)
@@ -131,10 +163,23 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 			listener = (message, messageChannel) => {
 				if (messageChannel !== channel) return
 
-				// Iterate over a copy: a handler may unsubscribe while the message is being fanned out.
-				for (const entry of [...(handlers.get(channel) ?? [])]) {
+				// Snapshot is invalidated on subscribe/unsubscribe, so fan-out is safe
+				// if a handler unsubscribes mid-loop without allocating per message.
+				for (const entry of snapshotFor(channel)) {
 					try {
-						entry.handler(message, channel)
+						const result: unknown = entry.handler(message, channel)
+						if (
+							result &&
+							typeof (result as PromiseLike<unknown>).then === 'function'
+						) {
+							void (result as PromiseLike<unknown>).then(undefined, (error) => {
+								report(error, {
+									role: 'subscriber',
+									stage: 'handler',
+									channel
+								})
+							})
+						}
 					} catch (error) {
 						report(error, { role: 'subscriber', stage: 'handler', channel })
 					}
@@ -146,19 +191,49 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 	}
 
 	async function resubscribe(connection: RedisClient) {
-		for (const channel of handlers.keys()) {
-			try {
-				await connection.subscribe(channel, listenerFor(channel))
-			} catch (error) {
-				report(error, { role: 'subscriber', stage: 'resubscribe', channel })
-			}
-		}
+		await Promise.allSettled(
+			[...handlers.keys()].map(async (channel) => {
+				if (subscriber !== connection) return
+				if (!handlers.has(channel)) return
+				if (subscribing.get(channel)?.connection === connection) return
+				const listener = listenerFor(channel)
+				try {
+					await connection.subscribe(channel, listener)
+				} catch (error) {
+					if (subscriber !== connection) return
+					report(error, { role: 'subscriber', stage: 'resubscribe', channel })
+					return
+				}
+				if (subscriber !== connection) return
+				if (!handlers.has(channel)) {
+					try {
+						await connection.unsubscribe(channel, listener)
+					} catch (error) {
+						if (subscriber !== connection) return
+						report(error, {
+							role: 'subscriber',
+							stage: 'unsubscribe',
+							channel
+						})
+					}
+				}
+			})
+		)
 	}
 
-	function getSubscriber() {
+	function getSubscriber(resubscribeOnFirstConnect = false) {
 		if (subscriber) return subscriber
 		const connection = createClient(url(), CONNECTION_OPTIONS)
+		// A brand-new connection created by `subscribe()` starts disconnected and
+		// already queued its initial SUBSCRIBE commands, so skip the first onconnect.
+		let hasConnected =
+			resubscribeOnFirstConnect || connection.connected === true
 		connection.onconnect = () => {
+			if (subscriber !== connection) return
+			if (!hasConnected) {
+				hasConnected = true
+				return
+			}
 			void resubscribe(connection)
 		}
 		// close() detaches the connection first, so a deliberate close (which Bun
@@ -167,12 +242,20 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 			if (subscriber !== connection) return
 			subscriber = null
 			listeners.clear()
+			const inFlightOnClosed = new Set<string>()
+			for (const [channel, pending] of subscribing) {
+				if (pending.connection === connection) inFlightOnClosed.add(channel)
+			}
+			subscribing.clear()
 			report(error ?? new Error('Redis subscriber connection closed'), {
 				role: 'subscriber',
 				stage: 'close'
 			})
-			// A fresh connection resubscribes the remaining channels on connect.
-			if (handlers.size > 0) getSubscriber()
+			// A fresh connection resubscribes any already-established channels on connect.
+			const hasEstablishedChannel = [...handlers.keys()].some(
+				(channel) => !inFlightOnClosed.has(channel)
+			)
+			if (hasEstablishedChannel && !subscriber) getSubscriber(true)
 		}
 		subscriber = connection
 		return connection
@@ -185,7 +268,10 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 			if (client !== connection) return
 			// Drop the dead reference so the next call builds a fresh client.
 			client = null
-			if (error) report(error, { role: 'client', stage: 'close' })
+			report(error ?? new Error('Redis client connection closed'), {
+				role: 'client',
+				stage: 'close'
+			})
 		}
 		client = connection
 		return connection
@@ -200,37 +286,43 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 
 	async function subscribe(channel: string, handler: RedisMessageHandler) {
 		// A fresh object per call, so subscribing the same function twice counts twice.
-		const entry = { handler }
+		const entry: HandlerEntry = { handler }
 		let entries = handlers.get(channel)
 		if (!entries) {
 			entries = new Set()
 			handlers.set(channel, entries)
 		}
 		entries.add(entry)
+		handlerSnapshots.delete(channel)
 
 		// Callers that arrive while a SUBSCRIBE is in flight share its promise; only the first sends one.
 		let pending = subscribing.get(channel)
-		const first = !pending && entries.size === 1
-		if (first) {
-			pending = getSubscriber().subscribe(channel, listenerFor(channel))
-			subscribing.set(channel, pending)
-			// The awaiting caller below handles a rejection; this chain only clears the in-flight entry.
-			void pending
-				.catch(() => {})
-				.finally(() => {
-					if (subscribing.get(channel) === pending) subscribing.delete(channel)
-				})
-		}
+		const first = !pending && (entries.size === 1 || subscriber === null)
+		let connection: RedisClient | null = pending?.connection ?? null
 
 		try {
-			await pending
+			if (first) {
+				connection = getSubscriber()
+				const promise = connection.subscribe(channel, listenerFor(channel))
+				pending = { connection, promise }
+				subscribing.set(channel, pending)
+				// The awaiting caller below handles a rejection; this chain only clears the in-flight entry.
+				void promise
+					.catch(() => {})
+					.finally(() => {
+						if (subscribing.get(channel) === pending)
+							subscribing.delete(channel)
+					})
+			}
+			await pending?.promise
 		} catch (error) {
 			entries.delete(entry)
+			handlerSnapshots.delete(channel)
 			if (entries.size === 0 && handlers.get(channel) === entries) {
 				handlers.delete(channel)
 				listeners.delete(channel)
 			}
-			if (first)
+			if (first && (connection === null || subscriber === connection))
 				report(error, { role: 'subscriber', stage: 'subscribe', channel })
 			throw error
 		}
@@ -242,6 +334,7 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 
 			const current = handlers.get(channel)
 			if (!current?.delete(entry)) return
+			handlerSnapshots.delete(channel)
 
 			// Other handlers still listen to the channel, so it stays subscribed.
 			if (current.size > 0) return
@@ -249,13 +342,13 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 			handlers.delete(channel)
 			const listener = listeners.get(channel)
 			listeners.delete(channel)
-			const connection = subscriber
+			const activeConnection = subscriber
 			try {
-				if (listener) await connection?.unsubscribe(channel, listener)
+				if (listener) await activeConnection?.unsubscribe(channel, listener)
 			} catch (error) {
 				// close() rejects in-flight commands; once this connection is no
 				// longer current the channel is already gone.
-				if (subscriber !== connection) return
+				if (subscriber !== activeConnection) return
 				report(error, { role: 'subscriber', stage: 'unsubscribe', channel })
 			}
 		}
@@ -266,6 +359,7 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 		client = null
 		subscriber = null
 		handlers.clear()
+		handlerSnapshots.clear()
 		listeners.clear()
 		subscribing.clear()
 		for (const connection of connections) {

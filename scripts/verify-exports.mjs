@@ -56,7 +56,7 @@ const expectedExports = {
 	'hanzio/redis': ['createManagedRedis', 'createRedisConcurrencyLimit', 'createLuaScript', 'RedisUnavailableError'],
 	'hanzio/http': ['withSseKeepAlive', 'createSseKeepAliveTransform'],
 	'hanzio/cli': ['defineCli', 'defineCommand', 'CliError', 'CliUsageError'],
-	'hanzio/testing': ['ModuleMocker', 'createPrismaMock', 'connectionAuthContract', 'installWindowShim', 'noopLogger']
+	'hanzio/testing': ['ModuleMocker', 'createPrismaMock', 'connectionAuthContract', 'installWindowShim', 'noopLogger', 'mockCallArg', 'createTestStorage']
 }
 
 // Runs an ESM snippet from inside the temporary project and returns stdout.

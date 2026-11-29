@@ -125,7 +125,36 @@ describe('promise utilities', () => {
 			throw new Error('sync')
 		})
 		expect(result.ok).toBe(false)
-		expect(result.error?.message).toBe('sync')
+		expect(result.error).toBeInstanceOf(Error)
+		expect((result.error as Error).message).toBe('sync')
+	})
+
+	test('tryCatch types the error as unknown unless E is given', () => {
+		const _typeCheck = async () => {
+			const result = await tryCatch(Promise.resolve(1))
+			if (!result.ok) {
+				const error: unknown = result.error
+				// @ts-expect-error the default error type is unknown, not Error
+				result.error.message
+				void error
+			}
+			const typed = await tryCatch<number, TypeError>(Promise.resolve(1))
+			if (!typed.ok) {
+				const _message: string = typed.error.message
+			}
+		}
+		expect(typeof _typeCheck).toBe('function')
+	})
+
+	test('promiseTimeout rejects negative or non-finite ms with a RangeError', async () => {
+		await expect(promiseTimeout(-1)).rejects.toThrow(RangeError)
+		await expect(promiseTimeout(-1)).rejects.toThrow('got -1')
+		await expect(promiseTimeout(Number.NaN)).rejects.toThrow('got NaN')
+		await expect(
+			promiseTimeout(Number.POSITIVE_INFINITY, {
+				signal: new AbortController().signal
+			})
+		).rejects.toThrow('got Infinity')
 	})
 
 	test('isFailure is true even when the thrown value is null', async () => {
@@ -323,5 +352,287 @@ describe('promise utilities', () => {
 		await expect(
 			guard.run(() => Promise.reject(new Error('current')))
 		).rejects.toThrow('current')
+	})
+
+	test('createLatestGuard treats token 0 as stale before next()', () => {
+		const guard = createLatestGuard()
+		expect(guard.isCurrent(0)).toBe(false)
+		const first = guard.next()
+		expect(guard.isCurrent(0)).toBe(false)
+		expect(guard.isCurrent(first)).toBe(true)
+	})
+
+	test('pMap stops sibling workers on rejection, checks pre-aborted empty input, and validates concurrency', async () => {
+		await expect(pMap([1], (x) => x, { concurrency: 0 })).rejects.toThrow('0')
+		await expect(
+			pMap([1], (x) => x, { concurrency: Number.NaN })
+		).rejects.toThrow('NaN')
+
+		const aborted = AbortSignal.abort(new Error('already cancelled'))
+		await expect(pMap([], (x) => x, { signal: aborted })).rejects.toThrow(
+			'already cancelled'
+		)
+
+		const started: number[] = []
+		const gate = Promise.withResolvers<void>()
+		await expect(
+			pMap(
+				[0, 1, 2, 3, 4],
+				async (item) => {
+					started.push(item)
+					if (item === 0) throw new Error('boom')
+					if (item === 1) await gate.promise
+					return item
+				},
+				{ concurrency: 2 }
+			)
+		).rejects.toThrow('boom')
+		gate.resolve()
+		await promiseTimeout(5)
+		expect(started).toEqual([0, 1])
+	})
+
+	test('retry validates retries, short-circuits on abort in catch, and uses 0-based fn vs 1-based hooks', async () => {
+		await expect(retry(() => 'ok', { retries: Number.NaN })).rejects.toThrow(
+			'NaN'
+		)
+		await expect(retry(() => 'ok', { retries: -1 })).rejects.toThrow('-1')
+		await expect(retry(() => 'ok', { retries: 1.5 })).rejects.toThrow('1.5')
+
+		const fnAttempts: number[] = []
+		const shouldRetryAttempts: number[] = []
+		const delayAttempts: number[] = []
+		const onRetryAttempts: number[] = []
+		const result = await retry(
+			({ attempt }) => {
+				fnAttempts.push(attempt)
+				if (attempt < 2) throw new Error('flaky')
+				return 'ok'
+			},
+			{
+				retries: Number.POSITIVE_INFINITY,
+				shouldRetry: (_error, attempt) => {
+					shouldRetryAttempts.push(attempt)
+					return true
+				},
+				delayMs: (attempt) => {
+					delayAttempts.push(attempt)
+					return 0
+				},
+				onRetry: (_error, attempt) => {
+					onRetryAttempts.push(attempt)
+				}
+			}
+		)
+		expect(result).toBe('ok')
+		expect(fnAttempts).toEqual([0, 1, 2])
+		expect(shouldRetryAttempts).toEqual([1, 2])
+		expect(delayAttempts).toEqual([1, 2])
+		expect(onRetryAttempts).toEqual([1, 2])
+
+		const controller = new AbortController()
+		let hooksCalled = false
+		await expect(
+			retry(
+				() => {
+					controller.abort(new Error('aborted during fn'))
+					throw new Error('fn error')
+				},
+				{
+					retries: 3,
+					signal: controller.signal,
+					shouldRetry: () => {
+						hooksCalled = true
+						return true
+					},
+					delayMs: () => {
+						hooksCalled = true
+						return 0
+					},
+					onRetry: () => {
+						hooksCalled = true
+					}
+				}
+			)
+		).rejects.toThrow('aborted during fn')
+		expect(hooksCalled).toBe(false)
+	})
+
+	test('timeoutSignal validates ms, short-circuits pre-aborted signal, and cleans up in fallback', async () => {
+		expect(() => timeoutSignal(-1)).toThrow('-1')
+		expect(() => timeoutSignal(Number.NaN)).toThrow('NaN')
+		expect(() => timeoutSignal(Number.POSITIVE_INFINITY)).toThrow('Infinity')
+
+		const preAborted = AbortSignal.abort('done')
+		expect(timeoutSignal(1000, preAborted)).toBe(preAborted)
+
+		const original = AbortSignal.timeout
+		;(AbortSignal as { timeout?: unknown }).timeout = undefined
+		try {
+			const caller = new AbortController()
+			const removed: string[] = []
+			const origRemove = caller.signal.removeEventListener.bind(caller.signal)
+			caller.signal.removeEventListener = (
+				...args: Parameters<AbortSignal['removeEventListener']>
+			) => {
+				removed.push(args[0])
+				origRemove(...args)
+			}
+
+			const timedOut = timeoutSignal(5, caller.signal)
+			await promiseTimeout(15)
+			expect(timedOut.aborted).toBe(true)
+			expect((timedOut.reason as Error).name).toBe('TimeoutError')
+			expect(removed).toEqual(['abort'])
+
+			const early = new AbortController()
+			const combined = timeoutSignal(10_000, early.signal)
+			early.abort('early-stop')
+			expect(combined.aborted).toBe(true)
+			expect(combined.reason).toBe('early-stop')
+		} finally {
+			AbortSignal.timeout = original
+		}
+	})
+
+	test('withTimeout validates ms, handles pre-aborted signal without unhandled rejection, and accepts PromiseLike/sync factories', async () => {
+		const rejectedForInvalid = Promise.reject(new Error('late'))
+		await expect(withTimeout(rejectedForInvalid, Number.NaN)).rejects.toThrow(
+			'NaN'
+		)
+		await expect(
+			withTimeout(() => 'ok', Number.POSITIVE_INFINITY)
+		).rejects.toThrow('Infinity')
+		await expect(withTimeout(() => 'ok', -5)).rejects.toThrow('-5')
+
+		const preAborted = AbortSignal.abort(new Error('pre-aborted'))
+		let factoryCalled = false
+		await expect(
+			withTimeout(
+				() => {
+					factoryCalled = true
+					return 'ok'
+				},
+				50,
+				{ signal: preAborted }
+			)
+		).rejects.toThrow('pre-aborted')
+		expect(factoryCalled).toBe(false)
+
+		const rejectedForAbort = Promise.reject(new Error('ignored'))
+		await expect(
+			withTimeout(rejectedForAbort, 50, { signal: preAborted })
+		).rejects.toThrow('pre-aborted')
+
+		const makeThenable = <T>(value: T): PromiseLike<T> =>
+			Object.defineProperty({}, 'then', {
+				value: (onfulfilled?: (v: T) => unknown) =>
+					Promise.resolve(onfulfilled ? onfulfilled(value) : value)
+			}) as PromiseLike<T>
+
+		const thenable = makeThenable(7)
+		await expect(withTimeout(thenable, 50)).resolves.toBe(7)
+		await expect(withTimeout(() => 42, 50)).resolves.toBe(42)
+
+		const syncAbort = new AbortController()
+		await expect(
+			withTimeout(
+				() => {
+					syncAbort.abort(new Error('sync-abort'))
+					return new Promise<never>(() => {})
+				},
+				50,
+				{ signal: syncAbort.signal }
+			)
+		).rejects.toThrow('sync-abort')
+
+		const callerAbort = new AbortController()
+		const pending = withTimeout(new Promise<never>(() => {}), 10_000, {
+			signal: callerAbort.signal
+		})
+		callerAbort.abort(new Error('promise-aborted'))
+		await expect(pending).rejects.toThrow('promise-aborted')
+	})
+
+	test('exponentialBackoff returns 0 when baseMs is 0 even for huge attempts', () => {
+		expect(exponentialBackoff(2000, { baseMs: 0, jitter: false })).toBe(0)
+		expect(exponentialBackoff(2000, { baseMs: 0, jitter: 'partial' })).toBe(0)
+		expect(exponentialBackoff(2000, { baseMs: 0, jitter: true })).toBe(0)
+	})
+
+	test('tryCatch accepts PromiseLike and sync/async functions', async () => {
+		const thenable = Object.defineProperty({}, 'then', {
+			value: (onfulfilled?: (v: string) => unknown) =>
+				Promise.resolve(onfulfilled ? onfulfilled('thenable') : 'thenable')
+		}) as PromiseLike<string>
+		await expect(tryCatch(thenable)).resolves.toEqual({
+			ok: true,
+			data: 'thenable',
+			error: null
+		})
+		await expect(tryCatch(() => thenable)).resolves.toEqual({
+			ok: true,
+			data: 'thenable',
+			error: null
+		})
+		await expect(tryCatch(() => 99)).resolves.toEqual({
+			ok: true,
+			data: 99,
+			error: null
+		})
+	})
+
+	test('compile-time types for promise utilities', () => {
+		const _typeCheck = async () => {
+			const thenable: PromiseLike<number> = Promise.resolve(1)
+			const r1 = await tryCatch(thenable)
+			if (r1.ok) {
+				const n: number = r1.data
+				// @ts-expect-error tryCatch preserves inferred number data
+				const _s: string = r1.data
+				void n
+				void _s
+			}
+
+			const r2 = await tryCatch(() => 'hi')
+			if (r2.ok) {
+				const s: string = r2.data
+				// @ts-expect-error tryCatch preserves sync return type
+				const _n: number = r2.data
+				void s
+				void _n
+			}
+
+			const w1: number = await withTimeout(thenable, 10)
+			const w2: string = await withTimeout(() => 'ok', 10)
+			// @ts-expect-error withTimeout preserves PromiseLike result type
+			const _wBad: string = await withTimeout(thenable, 10)
+			void w1
+			void w2
+			void _wBad
+
+			const mapped: string[] = await pMap([1, 2], (n) => String(n), {
+				concurrency: undefined,
+				signal: undefined
+			})
+			// @ts-expect-error pMap preserves mapped element type
+			const _mappedBad: number[] = mapped
+			void _mappedBad
+
+			const retried: boolean = await retry(
+				({ attempt, signal }) => {
+					const a: number = attempt
+					const s: AbortSignal | undefined = signal
+					void a
+					void s
+					return true
+				},
+				{ retries: undefined, signal: undefined }
+			)
+			// @ts-expect-error retry preserves return type
+			const _retriedBad: string = retried
+			void _retriedBad
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

@@ -215,9 +215,11 @@ secret backup. Project, environment, folder, imports, and reference expansion
 use the same HTTP loading options as machine authentication.
 
 `organizationId` is required alongside `projectId` in all Infisical options,
-including explicit HTTP loaders. Missing, empty, or whitespace-containing IDs
-fail configuration validation, even when environment overrides supply every
-secret. Custom loaders do not require Infisical configuration.
+including explicit HTTP loaders. Missing, empty, or whitespace-containing IDs,
+an invalid `siteUrl`, a `secretPath` without a leading `/`, and an unknown
+`auth` fail with `CONFIGURATION` when the set or `infisicalLoader` is declared,
+even when environment overrides supply every secret. Custom loaders do not
+require Infisical configuration.
 With machine credentials (`auth: 'http'`, or `auto` with both credentials), the
 identity's existing organization and permissions apply; `organizationId` does
 not switch a machine identity into another organization. Use `auth: 'cli'` to
@@ -253,6 +255,10 @@ silently selecting development.
 `{ slug }`. It is resolved on the first load (`defineSecretSet` loads immediately); reload keeps that scope.
 An empty `SECRETS_ENV` is invalid. Unset it to use the default.
 
+Call `getSecretEnvironment()` from `hanzio/secrets` to read the resolved
+standard environment (`'dev' | 'staging' | 'prod'`) from `SECRETS_ENV` and
+`NODE_ENV` using the same rules.
+
 ## Overrides, isolation, and reload
 
 Genuine `process.env` overrides take precedence. By default, fetched values
@@ -283,8 +289,10 @@ leaving the mirror untouched; use an explicit custom loader with isolated sets
 when that distinction matters. Write tracking is shared across package copies
 within the same JavaScript realm, not across processes or worker threads.
 
-Reload refreshes keys without genuine local overrides. Concurrent reloads
-share one operation, using the first caller's timeout and signal. Failed,
+Reload refreshes keys without genuine local overrides. Concurrent `load()` and
+`reload()` calls share one operation, but each caller waits under its own
+timeout and signal: a caller that times out or is cancelled fails alone, and
+the shared load is cancelled only once every caller has given up. Failed,
 cancelled, or invalid refreshes preserve the previous cache. Validation and
 cancellation checks happen before values are committed. `secrets()`, `sources()`,
 and `parsed()` return copies.
@@ -324,8 +332,9 @@ await secrets.reload({ timeoutMs: 5_000, signal: anotherController.signal })
 ```
 
 A reload can override the original timeout/signal. Custom loaders should honor
-`context.signal`. A loader that ignores cancellation may continue its own work,
-but its late result cannot update the secret set.
+`context.signal`, which aborts when the last waiting caller gives up; it is the
+loader's only deadline. A loader that ignores cancellation may continue its own
+work, but its late result cannot update the secret set.
 
 ## Schema validation and typed values
 
@@ -421,8 +430,10 @@ The `loader` option replaces the default Infisical strategy:
 - `processEnvLoader` uses only genuine process environment values. Reload
   preserves unchanged overrides. It does not adopt another set's mirrored values.
 - `cloudflareWorkerEnvLoader(bindings)` reads a bindings object. Strings are
-  retained; numbers and booleans become strings; JSON objects are serialized.
-  Schema validation can turn them into typed values afterward.
+  retained; finite numbers and booleans become strings; plain JSON objects and
+  arrays are serialized. Resource bindings (KV, D1, R2, service bindings),
+  functions, `NaN`, `Infinity` and values without a JSON form read as missing.
+  Schema validation can turn the strings into typed values afterward.
 
 ## Cloudflare Workers
 
@@ -508,6 +519,15 @@ when building a staging configuration.
 - Infisical failures now use `SecretLoadError`; code inspecting raw API-wrapper
   errors must switch to `code`, `operation`, and `status`.
 - Custom loader context `environment` is now a string to accommodate custom slugs.
+- Concurrent `load()`/`reload()` calls no longer share the first caller's
+  timeout and signal; each caller's own apply. Custom loader context no longer
+  has `timeoutMs`: stop on `context.signal`, which is now always set.
+- `cloudflareWorkerEnvLoader` treats resource bindings and other non-plain
+  objects as missing instead of serializing them to `"{}"`, and skips `NaN`,
+  `Infinity`, BigInt, functions and symbols instead of stringifying them.
+- Whitespace in `projectId` or the environment slug, and a bad `siteUrl`,
+  `secretPath` or `auth`, now fail with `CONFIGURATION` when the set or
+  `infisicalLoader` is declared, not on the first remote load.
 
 ## Validation
 

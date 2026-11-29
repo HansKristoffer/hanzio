@@ -67,12 +67,40 @@ Run "hanzio-i18n <command> --help" for a command's options.
 		)
 	})
 
-	test('a missing config exits 1', () => {
+	test('a missing --config file exits 1 and names the path', () => {
 		expect(run('check', '--config', 'missing.mjs')).toEqual({
 			code: 1,
 			stdout: '',
-			stderr: 'No i18n config found: pass --config or add i18n.config.ts.\n'
+			stderr: 'Config file not found: <root>/missing.mjs\n'
 		})
+	})
+
+	test('no config in the directory exits 1', () => {
+		const empty = realpathSync(mkdtempSync(join(tmpdir(), 'hanzio-i18n-cli-')))
+		try {
+			const result = Bun.spawnSync([process.execPath, bin, 'check'], {
+				cwd: empty
+			})
+			expect(result.exitCode).toBe(1)
+			expect(result.stderr.toString()).toBe(
+				'No i18n config found: pass --config or add i18n.config.ts.\n'
+			)
+		} finally {
+			rmSync(empty, { recursive: true, force: true })
+		}
+	})
+
+	test('a malformed config exits 1 with a clean error', () => {
+		writeFileSync(
+			join(root, 'bad.config.mjs'),
+			'export default { catalogs: [] }'
+		)
+		const result = run('check', '--config', 'bad.config.mjs')
+		expect(result.code).toBe(1)
+		expect(result.stdout).toBe('')
+		expect(result.stderr).toContain(
+			'<root>/bad.config.mjs must default-export an i18n config with baseLocale, locales and catalogs'
+		)
 	})
 
 	test('generate', () => {

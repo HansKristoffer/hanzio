@@ -106,15 +106,26 @@ export const uiLocales = defineLocales({
 })
 export type UiLocale = LocaleOf<typeof uiLocales> // 'en' | 'da' | 'nb'
 
-uiLocales.match('da_DK') // 'da' (id, tag, language subtag, then aliases)
-uiLocales.match('no-NO') // 'nb'
-uiLocales.resolve(saved, navigator.language) // first match, else 'en'
+uiLocales.match('da_DK') // 'da'
+uiLocales.match('no-NO') // 'nb', through the alias
+uiLocales.resolve(saved, ...navigator.languages) // first match, else 'en'
 uiLocales.tag('da') // 'da-DK', for Intl
 uiLocales.name('nb') // 'Norsk bokmål', for pickers
 ```
 
 Ids name the catalog files (`da.json`, or a `da/` folder). A server enum such as `da_DK` matches
 too, and `tag(locale).replace('-', '_')` goes the other way.
+
+`match` ignores case and `_` vs `-`. It tries the whole tag, then drops
+subtags from the end (`zh-Hant-HK`, `zh-Hant`, `zh`), and at each step takes
+the first of:
+
+1. a locale id or tag,
+2. an alias,
+3. a shorter form of a declared id or tag, the first declared locale winning.
+
+So locales `en-US` and `pt-BR` match `en-GB`, `pt-PT` and `pt`. Add an alias
+(`{ pt: 'pt-PT' }`) to send a bare language somewhere else.
 
 `createLocaleSelector` switches the locale at once and rolls back when saving
 the choice fails:
@@ -131,9 +142,10 @@ const selectLocale = createLocaleSelector({
 ## vue-i18n
 
 `hanzio/i18n/vue` needs `vue-i18n`. `createVueI18n` calls `createI18n` in
-composition mode, starting in the persisted locale, then the browser language,
-then the default (also the fallback). `messages` needs a catalog for every
-locale in the registry. `setLocale` switches, persists and sets `<html lang>`.
+composition mode, starting in the persisted locale, then the first supported
+`navigator.languages` entry, then the default (also the fallback). `messages`
+needs a catalog for every locale in the registry. `setLocale` switches,
+persists and sets `<html lang>` to the locale's tag (`da-DK`).
 Other options go to `createI18n` unchanged.
 
 ```ts
@@ -175,10 +187,6 @@ import in `biome.json`:
 }
 ```
 
-The file that calls `createVueI18n` passes the import through, so allow it
-there with an `overrides` entry that turns the rule off for that file, or a
-`// biome-ignore lint/style/noRestrictedImports: <reason>` on the import.
-
 The stored value is the raw locale id. After sign-in, call `setLocale` with the
 user's saved locale so pre-auth screens match on the next visit.
 
@@ -216,8 +224,8 @@ await appI18n.setLocale('en') // switches and persists
 await appI18n.syncLocale(me?.locale) // follow the user's saved locale; unknown tags do nothing
 ```
 
-Other options go to `i18n.init`. Type `useTranslation()`'s `t` with
-`typedTranslate`.
+Pass `storageKey` and `storage` together, or neither. Other options go to
+`i18n.init`. Type `useTranslation()`'s `t` with `typedTranslate`.
 
 ## Catalog checks
 
@@ -233,7 +241,8 @@ hanzio-i18n generate  # writes each catalog's generatedTypes
 ```
 
 Both read `i18n.config.ts` (or `.mts`, `.js`, `.mjs`, or `--config <file>`)
-from the current directory; paths in it are relative to the config file.
+from the current directory; paths in it are relative to the config file, and
+a `--config` file that does not exist is an error naming its path.
 `defineI18nConfig` rejects a `baseLocale`, `disjointNamespaces` or
 `sameValues` catalog, or `identical.allowKeys` locale the config does not
 declare. A `.ts` config needs Bun or Node 22.18+. Its relative imports may leave out the
@@ -282,6 +291,11 @@ What `check` reports:
   NFC-normalized, likely mojibake (`Ã¦`).
 - Keys missing from or stale in a translation, and placeholder sets that
   differ from the base value.
+- `runtime: 'i18next'`: each locale's plural keys follow its own CLDR rules.
+  Polish may add `cars_few` and `cars_many`, Japanese may leave out
+  `cars_one`, and any locale may add `cars_zero`. A plural key needs
+  `_other`; a form the base lacks is checked against the base `_other`,
+  except for `{count}`.
 - Values that look like source code (`row.name`, `carTitle(car)`,
   `LABELS[key]`, `x ?? y`), in every locale. `rules.allowCodeShapes` lists the
   exceptions.

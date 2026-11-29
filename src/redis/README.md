@@ -62,8 +62,11 @@ redis.close() // on shutdown
   again. A failed `SUBSCRIBE` rejects and leaves nothing behind.
 - `onError` receives every failure: a connection that closed unexpectedly
   (`stage: 'close'`), a failed subscribe, resubscribe or unsubscribe, and a
-  handler that threw. It defaults to `console.error`. It is not throttled, so
-  throttle error tracking yourself if a Redis outage would flood it.
+  handler that threw or rejected. Every stage but `close` comes from the
+  subscriber and carries its `channel`, so checking `stage` narrows
+  `channel` to a string. It defaults to `console.error`. It is not
+  throttled, so throttle error tracking yourself if a Redis outage would flood
+  it.
 - `close()` closes both connections. Errors caused by the close itself, such as
   an in-flight unsubscribe rejected with "Connection closed", are not reported.
 - `createClient(url, options)` replaces `new Bun.RedisClient(url, options)`,
@@ -123,11 +126,16 @@ the function `onQueueDepth` returned, so the gauge stops reading the limiter.
 
 ## Lua scripts
 
-`createLuaScript(send, source)` sends a script by SHA (`EVALSHA`) and falls back
-to `EVAL` when Redis has forgotten it after a restart or `SCRIPT FLUSH`. `send`
-can be `redis.send`.
+`createLuaScript(send, source, parse?)` sends a script by SHA (`EVALSHA`) and
+falls back to `EVAL` when Redis has forgotten it after a restart or
+`SCRIPT FLUSH`. `send` can be `redis.send`, and `parse` turns the raw Redis
+reply into a typed value.
 
 ```ts
-const increment = createLuaScript(redis.send, `return redis.call('INCRBY', KEYS[1], ARGV[1])`)
-await increment(['counter'], ['2'])
+const increment = createLuaScript(
+	redis.send,
+	`return redis.call('INCRBY', KEYS[1], ARGV[1])`,
+	Number
+)
+await increment(['counter'], ['2']) // number
 ```

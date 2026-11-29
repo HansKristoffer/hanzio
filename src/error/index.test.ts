@@ -32,13 +32,20 @@ describe('toError', () => {
 		expect(wrapped.cause).toEqual({ message: 'shaped' })
 	})
 
-	test('prefixes messages and keeps the original as cause', () => {
+	test('prefixes messages without trailing colon when message is empty', () => {
 		const error = new Error('boom')
 		const wrapped = toError(error, 'Sync failed')
 		expect(wrapped).not.toBe(error)
 		expect(wrapped.message).toBe('Sync failed: boom')
 		expect(wrapped.cause).toBe(error)
 		expect(toError('raw', 'Load').message).toBe('Load: raw')
+
+		const emptyError = new Error('')
+		const wrappedEmpty = toError(emptyError, 'Sync failed')
+		expect(wrappedEmpty.message).toBe('Sync failed')
+		expect(wrappedEmpty.cause).toBe(emptyError)
+		expect(toError('', 'Load').message).toBe('Load')
+		expect(toError(Object.create(null), 'Load').message).toBe('Load')
 	})
 })
 

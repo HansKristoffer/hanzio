@@ -55,6 +55,67 @@ describe('debounce', () => {
 		advance(100)
 		expect(calls).toEqual([2])
 	})
+
+	test('flush without pending call does not clear leading cooldown timer', () => {
+		const calls: number[] = []
+		const fn = debounce((n: number) => calls.push(n), 100, { leading: true })
+		fn(1)
+		expect(calls).toEqual([1])
+		advance(20)
+		fn.flush()
+		advance(10)
+		fn(2)
+		// Still inside leading cooldown, so 2 waits for trailing edge.
+		expect(calls).toEqual([1])
+		advance(100)
+		expect(calls).toEqual([1, 2])
+	})
+
+	test('leading with maxWaitMs does not double-fire during a burst or break cooldown', () => {
+		const calls: number[] = []
+		const fn = debounce((n: number) => calls.push(n), 100, {
+			leading: true,
+			maxWaitMs: 250
+		})
+		for (let i = 1; i <= 7; i++) {
+			fn(i)
+			advance(50)
+		}
+		// 1 fires leading at t=0, 5 fires on maxWait at t=250; 6 at t=250 does not double-fire.
+		expect(calls).toEqual([1, 5])
+		advance(100)
+		expect(calls).toEqual([1, 5, 7])
+
+		// Short maxWaitMs on a single leading call keeps the waitMs cooldown intact.
+		const shortCalls: number[] = []
+		const shortFn = debounce((n: number) => shortCalls.push(n), 100, {
+			leading: true,
+			maxWaitMs: 50
+		})
+		shortFn(1)
+		advance(60)
+		shortFn(2)
+		expect(shortCalls).toEqual([1])
+		advance(50)
+		expect(shortCalls).toEqual([1, 2])
+	})
+
+	test('validates waitMs and maxWaitMs and accepts explicit undefined options', () => {
+		expect(() => debounce(() => {}, -1)).toThrow('waitMs')
+		expect(() => debounce(() => {}, Number.NaN)).toThrow('waitMs')
+		expect(() => debounce(() => {}, Number.POSITIVE_INFINITY)).toThrow('waitMs')
+		expect(() => debounce(() => {}, 10, { maxWaitMs: -5 })).toThrow('maxWaitMs')
+		expect(() => debounce(() => {}, 10, { maxWaitMs: Number.NaN })).toThrow(
+			'maxWaitMs'
+		)
+		expect(() => keyedDebounce(() => {}, -1)).toThrow('waitMs')
+
+		const fn = debounce(() => {}, 0, {
+			leading: undefined,
+			maxWaitMs: undefined
+		})
+		expect(fn.pending()).toBe(false)
+	})
 })
 
 test('keyedDebounce debounces each key independently', () => {
@@ -115,9 +176,19 @@ describe('throttle', () => {
 		fn(4)
 		expect(calls).toEqual([1, 3, 4])
 	})
+
+	test('validates intervalMs and accepts explicit undefined trailing', () => {
+		expect(() => throttle(() => {}, -1)).toThrow('intervalMs')
+		expect(() => throttle(() => {}, Number.NaN)).toThrow('intervalMs')
+		expect(() => throttle(() => {}, Number.POSITIVE_INFINITY)).toThrow(
+			'intervalMs'
+		)
+		const fn = throttle(() => {}, 0, { trailing: undefined })
+		fn.cancel()
+	})
 })
 
-test('once calls fn a single time and caches the result', () => {
+test('once calls fn a single time, caches undefined and retries after a throw', () => {
 	let calls = 0
 	const init = once((n: number) => {
 		calls++
@@ -126,6 +197,26 @@ test('once calls fn a single time and caches the result', () => {
 	expect(init(2)).toBe(4)
 	expect(init(5)).toBe(4)
 	expect(calls).toBe(1)
+
+	let flakyCalls = 0
+	const flaky = once((value: string) => {
+		flakyCalls++
+		if (flakyCalls === 1) throw new Error('first failed')
+		return value
+	})
+	expect(() => flaky('a')).toThrow('first failed')
+	expect(flaky('b')).toBe('b')
+	expect(flaky('c')).toBe('b')
+	expect(flakyCalls).toBe(2)
+
+	let undefCalls = 0
+	const returnsUndefined = once(() => {
+		undefCalls++
+		return undefined
+	})
+	expect(returnsUndefined()).toBeUndefined()
+	expect(returnsUndefined()).toBeUndefined()
+	expect(undefCalls).toBe(1)
 })
 
 describe('createHeartbeat', () => {
@@ -183,8 +274,9 @@ describe('createHeartbeat', () => {
 		expect(sent).toEqual([true, false])
 	})
 
-	test('uses injected timers', () => {
+	test('uses typed injected timers', () => {
 		const scheduled: (() => void)[] = []
+		const cleared: number[] = []
 		const sent: string[] = []
 		const heartbeat = createHeartbeat({
 			intervalMs: 10,
@@ -193,10 +285,91 @@ describe('createHeartbeat', () => {
 			onStop: () => sent.push('stop'),
 			now: () => 0,
 			setTimeout: (callback) => scheduled.push(callback),
-			clearTimeout: () => {}
+			clearTimeout: (timer) => {
+				const _typedTimer: number = timer
+				cleared.push(_typedTimer)
+			}
 		})
 		heartbeat.activity()
 		scheduled.at(-1)?.()
 		expect(sent).toEqual(['send', 'stop'])
+		expect(cleared).toEqual([1])
+	})
+
+	test('re-entrant stop inside send does not leak an idle timer', () => {
+		const scheduled: (() => void)[] = []
+		const events: string[] = []
+		const heartbeat = createHeartbeat({
+			intervalMs: 10,
+			idleMs: 20,
+			send: () => {
+				events.push('send')
+				heartbeat.stop()
+			},
+			onStop: () => events.push('stop'),
+			now: () => 0,
+			setTimeout: (callback) => scheduled.push(callback),
+			clearTimeout: () => {}
+		})
+		heartbeat.activity()
+		expect(events).toEqual(['send', 'stop'])
+		expect(scheduled).toHaveLength(0)
+	})
+
+	test('throwing initial send restores inactive state and avoids leaking timers', () => {
+		const scheduled: (() => void)[] = []
+		const events: string[] = []
+		let shouldThrow = true
+		const heartbeat = createHeartbeat({
+			intervalMs: 100,
+			idleMs: 20,
+			send: () => {
+				if (shouldThrow) throw new Error('boom')
+				events.push('send')
+			},
+			onStop: () => events.push('stop'),
+			now: () => 0,
+			setTimeout: (callback) => scheduled.push(callback),
+			clearTimeout: () => {}
+		})
+
+		expect(() => heartbeat.activity()).toThrow('boom')
+		expect(scheduled).toHaveLength(0)
+		// Not active, so stop does not fire onStop.
+		heartbeat.stop()
+		expect(events).toEqual([])
+
+		// Subsequent activity retries send immediately (even within intervalMs).
+		shouldThrow = false
+		heartbeat.activity()
+		expect(events).toEqual(['send'])
+		expect(scheduled).toHaveLength(1)
+	})
+
+	test('validates intervalMs and idleMs and accepts explicit undefined options', () => {
+		expect(() =>
+			createHeartbeat({ intervalMs: -1, idleMs: 10, send: () => {} })
+		).toThrow('intervalMs')
+		expect(() =>
+			createHeartbeat({
+				intervalMs: 10,
+				idleMs: Number.POSITIVE_INFINITY,
+				send: () => {}
+			})
+		).toThrow('idleMs')
+		expect(() =>
+			createHeartbeat({ intervalMs: Number.NaN, idleMs: 10, send: () => {} })
+		).toThrow('intervalMs')
+
+		const hb = createHeartbeat({
+			intervalMs: 0,
+			idleMs: 0,
+			send: () => {},
+			onStop: undefined,
+			now: undefined,
+			setTimeout: undefined,
+			clearTimeout: undefined
+		})
+		hb.stop()
 	})
 })

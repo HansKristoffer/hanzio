@@ -39,51 +39,82 @@ type ShimWindow = {
 
 const noop = () => {}
 
+const BASE_KEYS = new Set<PropertyKey>([
+	'location',
+	'addEventListener',
+	'removeEventListener',
+	'localStorage'
+])
+
 function locationOf(href: string): ShimLocation {
-	const { origin, protocol, host, hostname, port, pathname, search, hash } =
-		new URL(href)
+	const url = new URL(href)
 	return {
-		href,
-		origin,
-		protocol,
-		host,
-		hostname,
-		port,
-		pathname,
-		search,
-		hash
+		href: url.href,
+		origin: url.origin,
+		protocol: url.protocol,
+		host: url.host,
+		hostname: url.hostname,
+		port: url.port,
+		pathname: url.pathname,
+		search: url.search,
+		hash: url.hash
 	}
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+function isObject(value: unknown): value is Record<PropertyKey, unknown> {
 	return typeof value === 'object' && value !== null
+}
+
+function clearExtraProperties(target: Record<PropertyKey, unknown>) {
+	for (const key of Reflect.ownKeys(target)) {
+		if (!BASE_KEYS.has(key)) delete target[key]
+	}
 }
 
 /**
  * Installs a minimal `globalThis.window` for unit tests of browser-facing code
  * that only probes `window` (`location`, `localStorage`, event listeners), and
- * returns a `reset` to call in `afterEach`.
+ * returns a `reset` to call in `afterEach` (with `.restore()` to put the
+ * original `globalThis.window` back).
  *
  * Tests may assign a partial `window`. The shim keeps its own shape and copies
- * `location`, `localStorage` and the listener functions from the assigned
- * object, because libraries such as axios and PostHog read those at import
- * time. It installs no `document`: Vue and PrismJS treat one as a full DOM.
+ * `location`, `localStorage`, the listener functions and any extra own
+ * properties from the assigned object, because libraries such as axios and
+ * PostHog read those at import time. Assign `undefined` or `null` to simulate
+ * server rendering; `window` reads as that value until `reset`. It installs no
+ * `document`: Vue and PrismJS treat one as a full DOM.
  *
  * @example
  * // test-setup.ts, preloaded through bunfig.toml
  * const resetWindow = installWindowShim()
  * afterEach(resetWindow)
  */
-export function installWindowShim(href = 'http://localhost/'): () => void {
-	const shim: ShimWindow = {
+export function installWindowShim(
+	href = 'http://localhost/'
+): (() => void) & { restore: () => void } {
+	const previousDescriptor = Object.getOwnPropertyDescriptor(
+		globalThis,
+		'window'
+	)
+	const shim: ShimWindow & Record<PropertyKey, unknown> = {
 		location: locationOf(href),
 		addEventListener: noop,
 		removeEventListener: noop,
 		localStorage: createTestStorage()
 	}
 
+	// Set when a test assigns `undefined` or `null` to simulate server rendering.
+	let missing: { value: null | undefined } | undefined
+
 	const assign = (value: unknown) => {
+		if (value === undefined || value === null) {
+			missing = { value }
+			return
+		}
 		if (!isObject(value)) return
+		missing = undefined
+		if (value === shim) return
+		clearExtraProperties(shim)
 		if (value.localStorage) shim.localStorage = value.localStorage as Storage
 		shim.location =
 			isObject(value.location) && typeof value.location.href === 'string'
@@ -97,23 +128,43 @@ export function installWindowShim(href = 'http://localhost/'): () => void {
 			typeof value.removeEventListener === 'function'
 				? (value.removeEventListener as ShimWindow['removeEventListener'])
 				: noop
+		for (const key of Reflect.ownKeys(value)) {
+			if (BASE_KEYS.has(key)) continue
+			const descriptor = Object.getOwnPropertyDescriptor(value, key)
+			if (descriptor) {
+				Object.defineProperty(shim, key, { ...descriptor, configurable: true })
+			}
+		}
 	}
 
 	const install = () => {
 		Object.defineProperty(globalThis, 'window', {
 			configurable: true,
 			enumerable: true,
-			get: () => shim,
+			get: () => (missing ? missing.value : shim),
 			set: assign
 		})
 	}
 
 	install()
-	return () => {
+	const reset = () => {
+		missing = undefined
+		clearExtraProperties(shim)
 		shim.location = locationOf(href)
 		shim.addEventListener = noop
 		shim.removeEventListener = noop
 		shim.localStorage = createTestStorage()
 		install()
 	}
+
+	const restore = () => {
+		clearExtraProperties(shim)
+		if (previousDescriptor) {
+			Object.defineProperty(globalThis, 'window', previousDescriptor)
+		} else {
+			delete (globalThis as { window?: unknown }).window
+		}
+	}
+
+	return Object.assign(reset, { restore })
 }

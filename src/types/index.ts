@@ -9,6 +9,11 @@ export type ElementOf<T extends readonly unknown[]> = T[number]
 export type NonEmptyArray<T> = [T, ...T[]]
 
 /** Flattens intersections into one object type so hovers stay readable. */
-export type Simplify<T> = { [K in keyof T]: T[K] } & {}
+export type Simplify<T> = T extends
+	| null
+	| undefined
+	| ((...args: never[]) => unknown)
+	? T
+	: { [K in keyof T]: T[K] } & {}
 
 export type Nullable<T> = T | null | undefined

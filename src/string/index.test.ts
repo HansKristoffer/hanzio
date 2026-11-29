@@ -2,11 +2,12 @@ import { describe, expect, test } from 'bun:test'
 import {
 	escapeHtml,
 	escapeRegExp,
-	fileExtension,
 	extractNumber,
+	fileExtension,
 	foldForSearch,
 	generateId,
 	initials,
+	type JsonArray,
 	matchesSearch,
 	normalizeWhitespace,
 	safeJsonParse,
@@ -40,6 +41,11 @@ describe('string utilities', () => {
 		expect(extractNumber('1,23456')).toBe(1)
 		expect(extractNumber('2024-01-05')).toBe(2024)
 		expect(extractNumber('Balance: -1,000')).toBe(-1000)
+		// Newlines and tabs are not thousands separators.
+		expect(extractNumber('1\n234')).toBe(1)
+		expect(extractNumber('1\t234')).toBe(1)
+		expect(extractNumber('1\u00a0234.56')).toBe(1234.56)
+		expect(extractNumber('12.5', { decimalSeparator: undefined })).toBe(12.5)
 	})
 
 	test('generateId creates stable ids for primitive values', () => {
@@ -64,7 +70,35 @@ describe('string utilities', () => {
 		expect(await sha256Id({ b: 1, a: 2 }, 64)).toBe(
 			await sha256Id({ a: 2, b: 1 }, 64)
 		)
-		expect(await sha256Id('abc', 64)).toHaveLength(64)
+		const full = await sha256Id('abc', 64)
+		expect(full).toHaveLength(64)
+		expect(await sha256Id('abc', 15)).toBe(full.slice(0, 15))
+		expect(await sha256Id('abc', 1)).toBe(full.slice(0, 1))
+	})
+
+	test('sha256Id rejects out-of-range or non-integer lengths', async () => {
+		await expect(sha256Id('abc', 0)).rejects.toThrow('got 0')
+		await expect(sha256Id('abc', -1)).rejects.toThrow('got -1')
+		await expect(sha256Id('abc', 65)).rejects.toThrow('got 65')
+		await expect(sha256Id('abc', 1.5)).rejects.toThrow('got 1.5')
+		await expect(sha256Id('abc', Number.NaN)).rejects.toThrow('got NaN')
+	})
+
+	test('generateId and sha256Id accept readonly tuples and objects while keeping JsonArray mutable', async () => {
+		const readonlyInput = { a: [1, 'x'] as const, b: true } as const
+		expect(generateId(readonlyInput)).toBe(generateId({ a: [1, 'x'], b: true }))
+		expect(await sha256Id(readonlyInput)).toBe(
+			await sha256Id({ a: [1, 'x'], b: true })
+		)
+		const mutableArray: JsonArray = []
+		mutableArray.push('ok')
+		expect(mutableArray).toEqual(['ok'])
+	})
+
+	test('generateId and sha256Id sort object keys by code unit, not locale', async () => {
+		// Uppercase sorts before lowercase in code-unit order.
+		expect(generateId({ a: 1, B: 2 })).toBe(generateId('{"B":2,"a":1}'))
+		expect(await sha256Id({ a: 1, B: 2 })).toBe(await sha256Id('{"B":2,"a":1}'))
 	})
 
 	test('generateId keeps array order significant', () => {
@@ -79,10 +113,32 @@ describe('string utilities', () => {
 		expect(slugify("Don't: a_b;c·d")).toBe('dont-a-b-c-d')
 	})
 
-	test('slugify transliterates letters that do not decompose', () => {
+	test('slugify transliterates every undecomposed letter in both cases', () => {
 		expect(slugify('Æble Øl Straße Łódź þorn')).toBe(
 			'aeble-ol-strasse-lodz-thorn'
 		)
+		const pairs: readonly [string, string][] = [
+			['æ', 'ae'],
+			['Æ', 'AE'],
+			['ø', 'o'],
+			['Ø', 'O'],
+			['œ', 'oe'],
+			['Œ', 'OE'],
+			['ß', 'ss'],
+			['ẞ', 'SS'],
+			['đ', 'd'],
+			['Đ', 'D'],
+			['ł', 'l'],
+			['Ł', 'L'],
+			['þ', 'th'],
+			['Þ', 'TH'],
+			['ð', 'd'],
+			['Ð', 'D']
+		]
+		for (const [char, expected] of pairs) {
+			expect(slugify(char, { lowercase: false })).toBe(expected)
+			expect(foldForSearch(char)).toBe(expected.toLowerCase())
+		}
 	})
 
 	test('slugify supports separator, lowercase and maxLength', () => {
@@ -95,6 +151,22 @@ describe('string utilities', () => {
 			'hello__big'
 		)
 		expect(slugify('Hello', { maxLength: 3 })).toBe('hel')
+		expect(slugify('Hello World', { maxLength: 0 })).toBe('')
+		expect(slugify('Hello World', { maxLength: -3 })).toBe('')
+		expect(slugify('Hello World', { maxLength: Number.NaN })).toBe('')
+		expect(
+			slugify('Hello World', { maxLength: Number.NEGATIVE_INFINITY })
+		).toBe('')
+		expect(
+			slugify('Hello World', { maxLength: Number.POSITIVE_INFINITY })
+		).toBe('hello-world')
+		expect(
+			slugify('Hello World', {
+				separator: undefined,
+				lowercase: undefined,
+				maxLength: undefined
+			})
+		).toBe('hello-world')
 	})
 })
 
@@ -110,12 +182,31 @@ describe('stableStringify', () => {
 		expect(stableStringify(10n)).toBe('"10n"')
 		expect(stableStringify(undefined)).toBe('undefined')
 	})
+
+	test('fast-paths primitives and handles single-key and __proto__ objects', () => {
+		expect(stableStringify(null)).toBe('null')
+		expect(stableStringify(true)).toBe('true')
+		expect(stableStringify(false)).toBe('false')
+		expect(stableStringify(42)).toBe('42')
+		expect(stableStringify(-0)).toBe('0')
+		expect(stableStringify(Number.NaN)).toBe('null')
+		expect(stableStringify(Number.POSITIVE_INFINITY)).toBe('null')
+		expect(stableStringify('a"b')).toBe('"a\\"b"')
+		expect(stableStringify(Symbol('x'))).toBe('undefined')
+		expect(stableStringify(() => {})).toBe('undefined')
+		expect(stableStringify({})).toBe('{}')
+		expect(stableStringify({ a: { z: 1, a: 2 } })).toBe('{"a":{"a":2,"z":1}}')
+
+		const withProto = JSON.parse('{"b":2,"__proto__":1,"a":0}') as unknown
+		expect(stableStringify(withProto)).toBe('{"__proto__":1,"a":0,"b":2}')
+	})
 })
 
 describe('truncate', () => {
 	test('returns text unchanged when it fits', () => {
 		expect(truncate('hello', 5)).toBe('hello')
 		expect(truncate('', 0)).toBe('')
+		expect(truncate('hello', Number.POSITIVE_INFINITY)).toBe('hello')
 	})
 
 	test('keeps the result within maxLength, ellipsis included', () => {
@@ -123,6 +214,12 @@ describe('truncate', () => {
 		expect(truncate('hello world', 6)).toBe('hello…')
 		expect(truncate('hello world', 7, { ellipsis: '...' })).toBe('hell...')
 		expect(truncate('hello world', 5, { ellipsis: '' })).toBe('hello')
+		expect(
+			truncate('hello world', 6, {
+				ellipsis: undefined,
+				wordBoundary: undefined
+			})
+		).toBe('hello…')
 	})
 
 	test('trims whitespace before the ellipsis', () => {
@@ -133,9 +230,11 @@ describe('truncate', () => {
 		expect(truncate('👨‍👩‍👧👍🏽abc', 3)).toBe('👨‍👩‍👧👍🏽…')
 		expect(truncate('e\u0301e\u0301e\u0301', 2)).toBe('e\u0301…')
 		expect(truncate('😀😀😀', 2)).toBe('😀…')
+		// Fits by grapheme count even though UTF-16 length exceeds maxLength.
+		expect(truncate('👨‍👩‍👧👍🏽', 2)).toBe('👨‍👩‍👧👍🏽')
 	})
 
-	test('wordBoundary cuts at the last space', () => {
+	test('wordBoundary cuts at the last space and handles leading whitespace', () => {
 		expect(truncate('hello world again', 14, { wordBoundary: true })).toBe(
 			'hello world…'
 		)
@@ -147,11 +246,22 @@ describe('truncate', () => {
 		expect(truncate('supercalifragilistic', 6, { wordBoundary: true })).toBe(
 			'super…'
 		)
+		// Leading whitespace alone before a long word falls back to a hard cut.
+		expect(truncate('   supercalifragilistic', 8, { wordBoundary: true })).toBe(
+			'   supe…'
+		)
+		expect(truncate('  hello world again', 16, { wordBoundary: true })).toBe(
+			'  hello world…'
+		)
 	})
 
-	test('maxLength smaller than the ellipsis', () => {
+	test('maxLength smaller than the ellipsis or non-positive/non-finite', () => {
 		expect(truncate('hello', 2, { ellipsis: '...' })).toBe('..')
 		expect(truncate('hello', 0)).toBe('')
+		expect(truncate('hello', -1, { ellipsis: '...' })).toBe('')
+		expect(truncate('hello', Number.NaN)).toBe('')
+		expect(truncate('hello', Number.NEGATIVE_INFINITY)).toBe('')
+		expect(truncate('a'.repeat(50_000), 5)).toBe('aaaa…')
 	})
 })
 
@@ -259,6 +369,15 @@ describe('initials', () => {
 		expect(initials('Ada Lovelace', { max: 1 })).toBe('A')
 		expect(initials('Ada', { max: 1 })).toBe('A')
 		expect(initials('Ada', { max: 0 })).toBe('')
+		expect(initials('Ada', { max: -1 })).toBe('')
+		expect(initials('Ada Lovelace', { max: -2 })).toBe('')
+		expect(initials('Ada', { max: Number.NaN })).toBe('')
+		expect(initials('Ada', { max: Number.NEGATIVE_INFINITY })).toBe('')
+		expect(initials('Ada', { max: Number.POSITIVE_INFINITY })).toBe('ADA')
+		expect(initials('Ada Lovelace', { max: Number.POSITIVE_INFINITY })).toBe(
+			'AL'
+		)
+		expect(initials('Ada Lovelace', { max: undefined })).toBe('AL')
 	})
 })
 
@@ -301,6 +420,27 @@ describe('stripEmoji', () => {
 		expect(stripEmoji('Team 🇩🇰 here')).toBe('Team here')
 	})
 
+	test('drops subdivision flags and keycaps without leftovers', () => {
+		const scotland =
+			'\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}'
+		expect(stripEmoji(`Go ${scotland} team`)).toBe('Go team')
+		expect(stripEmoji('Press 1\u{FE0F}\u{20E3} now')).toBe('Press now')
+		expect(stripEmoji('Press #\u{20E3} now')).toBe('Press now')
+		expect(stripEmoji('Pride \u{1F3F3}\u{FE0F}\u{200D}\u{1F308} parade')).toBe(
+			'Pride parade'
+		)
+	})
+
+	test('keeps zero-width joiners that shape Arabic and Indic text', () => {
+		const malayalam = 'അവന\u{0D4D}\u{200D}'
+		const devanagari = 'क\u{094D}\u{200D}ष'
+		const arabic = '\u{0647}\u{200D}'
+		for (const text of [malayalam, devanagari, arabic]) {
+			expect(stripEmoji(text)).toBe(text)
+			expect(stripEmoji(`${text} 👋`)).toBe(text)
+		}
+	})
+
 	test('keeps digits, # and * that carry the Emoji property but are plain text', () => {
 		const text = 'Order #42 total 1,234 - dial *9 or (415) 555-1212.'
 		expect(stripEmoji(text)).toBe(text)
@@ -338,7 +478,18 @@ describe('toJsonValue', () => {
 		})
 	})
 
-	test('maps top-level undefined to null', () => {
+	test('maps top-level undefined to null and fast-paths primitives', () => {
 		expect(toJsonValue(undefined)).toBeNull()
+		expect(toJsonValue(null)).toBeNull()
+		expect(toJsonValue('hello')).toBe('hello')
+		expect(toJsonValue(true)).toBe(true)
+		expect(toJsonValue(false)).toBe(false)
+		expect(toJsonValue(42)).toBe(42)
+		expect(Object.is(toJsonValue(-0), 0)).toBe(true)
+		expect(toJsonValue(Number.NaN)).toBeNull()
+		expect(toJsonValue(Number.POSITIVE_INFINITY)).toBeNull()
+		expect(toJsonValue(Number.NEGATIVE_INFINITY)).toBeNull()
+		expect(toJsonValue(() => {})).toBeNull()
+		expect(() => toJsonValue(10n)).toThrow(TypeError)
 	})
 })

@@ -14,7 +14,7 @@ import {
 	zJsonValue,
 	zSingleOrArray
 } from '.'
-import type { JsonValue } from '../string'
+import type { JsonObject, JsonValue } from '../string'
 
 describe('zod utilities', () => {
 	test('createZId creates a branded non-empty string schema', () => {
@@ -64,6 +64,28 @@ describe('createZId prefix', () => {
 		expect(() => UserId.parse('org_1')).toThrow('User ID must start with')
 		expect(() => UserId.parse('')).toThrow('User ID is required')
 	})
+
+	test('skips startsWith check when prefix is omitted or empty', () => {
+		const withoutPrefix = z.toJSONSchema(createZId('User'))
+		const emptyPrefix = z.toJSONSchema(createZId('User', { prefix: '' }))
+		const withPrefix = z.toJSONSchema(createZId('User', { prefix: 'usr_' }))
+
+		expect(withoutPrefix.pattern).toBeUndefined()
+		expect(emptyPrefix.pattern).toBeUndefined()
+		expect(withPrefix.pattern).toBeDefined()
+	})
+
+	test('returns a non-deferred branded ZodString for generic TypeName', () => {
+		function makeSchema<T extends string>(name: T) {
+			return createZId(name)
+		}
+		const schema = makeSchema('Invoice')
+		expectTypeOf(schema).toEqualTypeOf<
+			z.core.$ZodBranded<z.ZodString, 'Invoice'>
+		>()
+		expectTypeOf(schema.parse('inv_1')).toEqualTypeOf<Id<'Invoice'>>()
+		expect(schema.parse('inv_1') as string).toBe('inv_1')
+	})
 })
 
 describe('id helpers', () => {
@@ -93,6 +115,12 @@ describe('id helpers', () => {
 		const bad = safeParseId('User', undefined)
 		expect(bad.ok).toBe(false)
 		expect(bad.error).toBeInstanceOf(z.ZodError)
+
+		const empty = safeParseId('User', '')
+		expect(empty.ok).toBe(false)
+		if (!empty.ok) {
+			expect(empty.error.issues[0]?.message).toBe('User ID is required')
+		}
 	})
 
 	test('ids of different types are not interchangeable', () => {
@@ -133,6 +161,29 @@ describe('zJsonValue', () => {
 
 		const schema: z.ZodType<PrismaJsonValue> = zJsonValue
 		expect(schema.parse([1, { a: null }])).toEqual([1, { a: null }])
+	})
+
+	test('infers JsonValue / JsonObject as input, not unknown', () => {
+		expectTypeOf<z.input<typeof zJsonValue>>().toEqualTypeOf<JsonValue>()
+		expectTypeOf<z.output<typeof zJsonValue>>().toEqualTypeOf<JsonValue>()
+		expectTypeOf<z.input<typeof zJsonObject>>().toEqualTypeOf<JsonObject>()
+		expectTypeOf<z.output<typeof zJsonObject>>().toEqualTypeOf<JsonObject>()
+
+		const Settings = z.object({ meta: zJsonObject, value: zJsonValue })
+		expectTypeOf<z.input<typeof Settings>>().toEqualTypeOf<{
+			meta: JsonObject
+			value: JsonValue
+		}>()
+
+		const _typeCheck = () => {
+			const input: z.input<typeof Settings> = {
+				meta: {},
+				// @ts-expect-error functions are not JSON
+				value: () => 1
+			}
+			return input
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 
 	test('zJsonObject accepts objects only', () => {

@@ -1,10 +1,12 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import { z } from 'zod'
 import {
+	type AsyncStorageItem,
 	type AsyncStorageLike,
 	createAsyncStorageItem,
 	createMemoryStorage,
 	createStorageItem,
+	type StorageItem,
 	type SyncStorageLike
 } from '.'
 
@@ -152,6 +154,73 @@ describe('createStorageItem', () => {
 		fire('k', storage)
 		expect(seen).toEqual([7, 7])
 	})
+
+	test('ignores non-functional localStorage stubs (e.g. Node 25+)', () => {
+		Object.defineProperty(globalThis, 'localStorage', {
+			configurable: true,
+			value: {}
+		})
+		try {
+			const item = createStorageItem({ key: 'stub-test', fallback: 'init' })
+			expect(item.get()).toBe('init')
+			item.set('saved')
+			expect(item.get()).toBe('saved')
+		} finally {
+			delete (globalThis as { localStorage?: unknown }).localStorage
+		}
+	})
+
+	test('resolves localStorage lazily on access rather than creation', () => {
+		let getterCalls = 0
+		Object.defineProperty(globalThis, 'localStorage', {
+			configurable: true,
+			get: () => {
+				getterCalls++
+				return undefined
+			}
+		})
+		try {
+			const item = createStorageItem({ key: 'lazy-k', fallback: 0 })
+			expect(getterCalls).toBe(0)
+
+			const storage = createMemoryStorage()
+			Object.defineProperty(globalThis, 'localStorage', {
+				configurable: true,
+				get: () => storage
+			})
+			item.set(42)
+			expect(storage.getItem('lazy-k')).toBe('42')
+			expect(item.get()).toBe(42)
+
+			const seen: number[] = []
+			const stop = item.subscribe((v) => seen.push(v))
+			storage.setItem('lazy-k', '99')
+			;(globalThis as unknown as EventTarget).dispatchEvent(
+				Object.assign(new Event('storage'), {
+					key: 'lazy-k',
+					storageArea: storage
+				})
+			)
+			stop()
+			expect(seen).toEqual([99])
+		} finally {
+			delete (globalThis as { localStorage?: unknown }).localStorage
+		}
+	})
+
+	test('set(undefined) removes the key instead of writing "undefined"', () => {
+		const storage = createMemoryStorage()
+		const item = createStorageItem<string | undefined>({
+			key: 'draft',
+			fallback: undefined,
+			storage
+		})
+		item.set('hello')
+		expect(storage.getItem('draft')).toBe('"hello"')
+		item.set(undefined)
+		expect(storage.getItem('draft')).toBeNull()
+		expect(item.get()).toBeUndefined()
+	})
 })
 
 describe('createAsyncStorageItem', () => {
@@ -168,7 +237,7 @@ describe('createAsyncStorageItem', () => {
 		const storage = asyncMemory()
 		const item = createAsyncStorageItem({
 			key: 'read-ids',
-			fallback: [] as string[],
+			fallback: [],
 			storage,
 			parse: z.array(z.string()).parse
 		})
@@ -197,5 +266,150 @@ describe('createAsyncStorageItem', () => {
 		expect(await item.get()).toBe('x')
 		await item.remove()
 		expect(await item.get()).toBe('none')
+	})
+
+	test('set(undefined) removes the key instead of writing "undefined"', async () => {
+		const storage = asyncMemory()
+		const item = createAsyncStorageItem<string | undefined>({
+			key: 'draft',
+			fallback: undefined,
+			storage
+		})
+		await item.set('hello')
+		expect(await storage.getItem('draft')).toBe('"hello"')
+		await item.set(undefined)
+		expect(await storage.getItem('draft')).toBeNull()
+		expect(await item.get()).toBeUndefined()
+	})
+
+	test('out-of-order concurrent writes never corrupt mirror', async () => {
+		const backing = createMemoryStorage()
+		const pending: Array<() => void> = []
+		let mode: 'defer-fail' | 'defer-ok' | 'ok' | 'fail' = 'defer-fail'
+
+		const storage: AsyncStorageLike = {
+			getItem: async (key) => backing.getItem(key),
+			setItem: (key, value) => {
+				if (mode === 'defer-fail') {
+					return new Promise((_, reject) => {
+						pending.push(() => reject(new Error('slow fail')))
+					})
+				}
+				if (mode === 'defer-ok') {
+					return new Promise((resolve) => {
+						pending.push(() => {
+							backing.setItem(key, value)
+							resolve()
+						})
+					})
+				}
+				if (mode === 'fail') return Promise.reject(new Error('fast fail'))
+				backing.setItem(key, value)
+				return Promise.resolve()
+			},
+			removeItem: async (key) => backing.removeItem(key)
+		}
+
+		const item = createAsyncStorageItem({
+			key: 'race',
+			fallback: 'init',
+			storage
+		})
+
+		// 1. Slow failing set('a') settles after fast succeeding set('b')
+		mode = 'defer-fail'
+		const slowFail = item.set('a')
+		mode = 'ok'
+		await item.set('b')
+		pending.shift()?.()
+		await slowFail
+		expect(await item.get()).toBe('b')
+
+		// 2. Slow succeeding set('c') settles after fast failing set('d')
+		mode = 'defer-ok'
+		const slowOk = item.set('c')
+		mode = 'fail'
+		await item.set('d')
+		pending.shift()?.()
+		await slowOk
+		expect(await item.get()).toBe('d')
+
+		// 3. Slow failing set('e') settles after fast remove()
+		mode = 'defer-fail'
+		const slowFail2 = item.set('e')
+		await item.remove()
+		pending.shift()?.()
+		await slowFail2
+		expect(await item.get()).toBe('init')
+	})
+})
+
+describe('types', () => {
+	test('infers T from parse without widening literal/empty/null fallbacks', () => {
+		const storage = createMemoryStorage()
+		const asyncStorage: AsyncStorageLike = {
+			getItem: async (k) => storage.getItem(k),
+			setItem: async (k, v) => storage.setItem(k, v),
+			removeItem: async (k) => storage.removeItem(k)
+		}
+
+		const theme = createStorageItem({
+			key: 'theme',
+			fallback: 'light',
+			parse: z.enum(['light', 'dark']).parse,
+			storage
+		})
+		expectTypeOf(theme).toEqualTypeOf<StorageItem<'light' | 'dark'>>()
+
+		const ids = createStorageItem({
+			key: 'ids',
+			fallback: [],
+			parse: z.array(z.string()).parse,
+			storage
+		})
+		expectTypeOf(ids).toEqualTypeOf<StorageItem<string[]>>()
+
+		const token = createStorageItem({
+			key: 'token',
+			fallback: null,
+			parse: z.string().nullable().parse,
+			storage
+		})
+		expectTypeOf(token).toEqualTypeOf<StorageItem<string | null>>()
+
+		const asyncTheme = createAsyncStorageItem({
+			key: 'async-theme',
+			fallback: 'dark',
+			parse: z.enum(['light', 'dark']).parse,
+			storage: asyncStorage
+		})
+		expectTypeOf(asyncTheme).toEqualTypeOf<AsyncStorageItem<'light' | 'dark'>>()
+
+		// Explicit undefined optional properties compile under exactOptionalPropertyTypes
+		const explicit = createStorageItem({
+			key: 'explicit',
+			fallback: 1,
+			parse: undefined,
+			serialize: undefined,
+			deserialize: undefined,
+			storage: undefined
+		})
+		expectTypeOf(explicit).toEqualTypeOf<StorageItem<number>>()
+
+		const parse = z.enum(['light', 'dark']).parse
+		const badSync = { key: 't', fallback: 'blue', parse } as const
+		const badAsync = {
+			key: 't',
+			fallback: 'blue',
+			parse,
+			storage: asyncStorage
+		} as const
+		const _typeCheck = () => {
+			// @ts-expect-error fallback must satisfy parsed union type
+			createStorageItem(badSync)
+			// @ts-expect-error fallback must satisfy parsed union type
+			createAsyncStorageItem(badAsync)
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

@@ -1,38 +1,58 @@
 import { z } from 'zod'
 import { isRecord } from '../guard'
+import { unwrapSchema } from './introspect'
+import { defOf, type Schema } from './zodToTypeString'
 
-type ObjectConfig<V> =
-	V extends Record<string, unknown>
-		? PropertyConfig<V, Record<string, any>>
-		: never
+type ObjectInput<Raw> =
+	NonNullable<Raw> extends readonly unknown[]
+		? Record<string, unknown>
+		: NonNullable<Raw> extends object
+			? NonNullable<Raw>
+			: Record<string, unknown>
+
+type NestedInput<U, K extends PropertyKey> = K extends keyof U
+	? NonNullable<U[K]> extends readonly (infer E)[]
+		? ObjectInput<E>
+		: ObjectInput<U[K]>
+	: Record<string, unknown>
+
+type ObjectConfig<V, U> =
+	V extends Record<string, unknown> ? PropertyConfig<V, U> : never
 
 // Nested objects (and arrays of objects) take a config for the nested JSON value
-type NestedConfig<V> = V extends readonly (infer E)[]
-	? ObjectConfig<E>
-	: ObjectConfig<V>
+type NestedConfig<V, U> = V extends readonly (infer E)[]
+	? ObjectConfig<NonNullable<E>, U>
+	: ObjectConfig<V, U>
 
 type PropertyConfig<T, U> = {
-	[K in keyof T]?: ((jsonObject: U) => T[K]) | NestedConfig<NonNullable<T[K]>>
+	[K in keyof T]?:
+		| ((jsonObject: U) => T[K])
+		| NestedConfig<NonNullable<T[K]>, NestedInput<U, K>>
+		| undefined
 }
 
-// `any` on purpose: an interface-typed JSON object is assignable to Record<string, any> but not to Record<string, unknown>.
-export function jsonToZodSchemaMapper<
-	T extends z.ZodType,
-	U extends Record<string, any>
->(
+export function jsonToZodSchemaMapper<T extends Schema, U extends object>(
 	jsonObject: U,
 	zodSchema: T,
-	config: PropertyConfig<z.infer<T>, U>
-): z.infer<T> {
-	return zodSchema.parse(mapObject(jsonObject, zodSchema, config))
+	config: PropertyConfig<NonNullable<z.input<T>>, U>
+): z.output<T> {
+	return z.parse(
+		zodSchema,
+		mapObject(
+			jsonObject as Record<string, unknown>,
+			zodSchema,
+			config as Record<string, unknown>
+		)
+	)
 }
 
 function mapObject(
 	jsonObject: Record<string, unknown>,
-	schema: z.core.$ZodType,
+	schema: Schema,
 	config: Record<string, unknown>
 ): Record<string, unknown> {
-	const shape = schema instanceof z.ZodObject ? schema.shape : {}
+	const unwrapped = defOf(unwrapSchema(schema))
+	const shape = unwrapped.type === 'object' ? unwrapped.shape : {}
 	const result: Record<string, unknown> = {}
 
 	for (const [key, fieldSchema] of Object.entries(shape)) {
@@ -44,12 +64,18 @@ function mapObject(
 
 		const nested = (fieldConfig ?? {}) as Record<string, unknown>
 		const value = jsonObject[key]
-		const inner = unwrap(fieldSchema)
-		const element = inner instanceof z.ZodArray && unwrap(inner.element)
+		const inner = unwrapSchema(fieldSchema)
+		const innerDef = defOf(inner)
+		const element =
+			innerDef.type === 'array' ? unwrapSchema(innerDef.element) : undefined
 
-		if (inner instanceof z.ZodObject && isRecord(value)) {
+		if (innerDef.type === 'object' && isRecord(value)) {
 			result[key] = mapObject(value, inner, nested)
-		} else if (element instanceof z.ZodObject && Array.isArray(value)) {
+		} else if (
+			element &&
+			defOf(element).type === 'object' &&
+			Array.isArray(value)
+		) {
 			result[key] = value.map((item) =>
 				isRecord(item) ? mapObject(item, element, nested) : item
 			)
@@ -59,10 +85,4 @@ function mapObject(
 	}
 
 	return result
-}
-
-function unwrap(schema: z.core.$ZodType): z.core.$ZodType {
-	return schema instanceof z.ZodOptional || schema instanceof z.ZodNullable
-		? unwrap(schema.unwrap())
-		: schema
 }

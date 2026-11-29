@@ -14,7 +14,7 @@ export const countryNames = {
 	AT: 'Austria',
 	AU: 'Australia',
 	AW: 'Aruba',
-	AX: 'Aland Islands',
+	AX: 'Åland Islands',
 	AZ: 'Azerbaijan',
 	BA: 'Bosnia and Herzegovina',
 	BB: 'Barbados',
@@ -25,7 +25,7 @@ export const countryNames = {
 	BH: 'Bahrain',
 	BI: 'Burundi',
 	BJ: 'Benin',
-	BL: 'Saint Barthelemy',
+	BL: 'Saint Barthélemy',
 	BM: 'Bermuda',
 	BN: 'Brunei Darussalam',
 	BO: 'Bolivia',
@@ -39,7 +39,7 @@ export const countryNames = {
 	BZ: 'Belize',
 	CA: 'Canada',
 	CC: 'Cocos (Keeling) Islands',
-	CD: 'Congo, (Kinshasa)',
+	CD: 'Congo (Kinshasa)',
 	CF: 'Central African Republic',
 	CG: 'Congo (Brazzaville)',
 	CH: 'Switzerland',
@@ -95,7 +95,7 @@ export const countryNames = {
 	GW: 'Guinea-Bissau',
 	GY: 'Guyana',
 	HK: 'Hong Kong, SAR China',
-	HM: 'Heard and Mcdonald Islands',
+	HM: 'Heard and McDonald Islands',
 	HN: 'Honduras',
 	HR: 'Croatia',
 	HT: 'Haiti',
@@ -143,7 +143,7 @@ export const countryNames = {
 	MF: 'Saint-Martin (French part)',
 	MG: 'Madagascar',
 	MH: 'Marshall Islands',
-	MK: 'Macedonia, Republic of',
+	MK: 'North Macedonia',
 	ML: 'Mali',
 	MM: 'Myanmar',
 	MN: 'Mongolia',
@@ -187,7 +187,7 @@ export const countryNames = {
 	PW: 'Palau',
 	PY: 'Paraguay',
 	QA: 'Qatar',
-	RE: 'Reunion',
+	RE: 'Réunion',
 	RO: 'Romania',
 	RS: 'Serbia',
 	RU: 'Russian Federation',
@@ -208,11 +208,11 @@ export const countryNames = {
 	SO: 'Somalia',
 	SR: 'Suriname',
 	SS: 'South Sudan',
-	ST: 'Sao Tome and Principe',
+	ST: 'São Tomé and Príncipe',
 	SV: 'El Salvador',
 	SX: 'Sint Maarten (Dutch part)',
 	SY: 'Syria',
-	SZ: 'Swaziland',
+	SZ: 'Eswatini',
 	TC: 'Turks and Caicos Islands',
 	TD: 'Chad',
 	TF: 'French Southern Territories',
@@ -268,8 +268,8 @@ export function isCountryCode(value: unknown): value is CountryCode {
  * the two letters.
  */
 export function countryFlag(code: CountryCode): string {
-	const regionalIndicators = [...code].map(
-		(letter) => 0x1f1a5 + letter.charCodeAt(0)
+	return String.fromCodePoint(
+		0x1f1a5 + code.charCodeAt(0),
+		0x1f1a5 + code.charCodeAt(1)
 	)
-	return String.fromCodePoint(...regionalIndicators)
 }

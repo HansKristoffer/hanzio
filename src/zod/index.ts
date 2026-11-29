@@ -25,13 +25,13 @@ export type GenericId<TypeName extends string> = string & z.$brand<TypeName>
 
 export function createZId<TypeName extends string>(
 	typeName: TypeName,
-	{ prefix = '' }: { prefix?: string } = {}
-) {
-	return z
-		.string()
-		.min(1, `${typeName} ID is required`)
-		.startsWith(prefix, `${typeName} ID must start with "${prefix}"`)
-		.brand<TypeName>()
+	{ prefix = '' }: { prefix?: string | undefined } = {}
+): z.core.$ZodBranded<z.ZodString, TypeName> {
+	const base = z.string().min(1, `${typeName} ID is required`)
+	const schema = prefix
+		? base.startsWith(prefix, `${typeName} ID must start with "${prefix}"`)
+		: base
+	return schema.brand<TypeName>() as z.core.$ZodBranded<z.ZodString, TypeName>
 }
 
 /** Branded string id: `Id<'User'>` is not assignable to `Id<'Organization'>`. */
@@ -47,18 +47,20 @@ export function parseId<TypeName extends string>(
 	typeName: TypeName,
 	value: unknown
 ): Id<TypeName> {
-	return createZId(typeName).parse(value) as Id<TypeName>
+	if (typeof value === 'string' && value.length > 0) {
+		return value as Id<TypeName>
+	}
+	return createZId(typeName).parse(value)
 }
 
 export function safeParseId<TypeName extends string>(
 	typeName: TypeName,
 	value: unknown
 ): Result<Id<TypeName>, z.ZodError> {
-	// `.brand()` output stays deferred for a generic TypeName
-	return toResult(createZId(typeName).safeParse(value)) as Result<
-		Id<TypeName>,
-		z.ZodError
-	>
+	if (typeof value === 'string' && value.length > 0) {
+		return ok(value as Id<TypeName>)
+	}
+	return toResult(createZId(typeName).safeParse(value))
 }
 
 /**
@@ -81,21 +83,20 @@ export function createIdHelpers<TypeNames extends string>() {
 }
 
 /** Any JSON value (no `undefined`, `NaN` or `Infinity`). */
-export const zJsonValue: z.ZodType<JsonValue> = z.lazy(() =>
-	z.union([
-		z.string(),
-		z.number(),
-		z.boolean(),
-		z.null(),
-		z.array(zJsonValue),
-		zJsonObject
-	])
-)
+export const zJsonValue: z.ZodType<JsonValue, JsonValue> =
+	/* @__PURE__ */ z.lazy(() =>
+		z.union([
+			z.string(),
+			z.number(),
+			z.boolean(),
+			z.null(),
+			z.array(zJsonValue),
+			zJsonObject
+		])
+	)
 
-export const zJsonObject: z.ZodType<JsonObject> = z.record(
-	z.string(),
-	zJsonValue
-)
+export const zJsonObject: z.ZodType<JsonObject, JsonObject> =
+	/* @__PURE__ */ z.record(/* @__PURE__ */ z.string(), zJsonValue)
 
 /** An E.164 phone number: `+`, then 7 to 15 digits with no leading zero. */
 export const E164_REGEX = /^\+[1-9]\d{6,14}$/
@@ -107,15 +108,18 @@ export const E164_REGEX = /^\+[1-9]\d{6,14}$/
  * Deliberately not `union([regex, literal('')])`: that serializes the empty
  * literal as `enum: [""]`, which Gemini function declarations reject.
  */
-export const zOptionalE164 = z
-	.string()
-	.refine(
-		(value) => value === '' || E164_REGEX.test(value),
-		'Phone number must be in E.164 format (e.g. +14155551234)'
-	)
-	.describe('E.164 phone number (e.g. +14155551234); empty string clears it')
-	.nullable()
-	.transform((value) => value || null)
+export const zOptionalE164 = /* @__PURE__ */ (() =>
+	z
+		.string()
+		.refine(
+			(value) => value === '' || E164_REGEX.test(value),
+			'Phone number must be in E.164 format (e.g. +14155551234)'
+		)
+		.nullable()
+		.transform((value) => value || null)
+		.describe(
+			'E.164 phone number (e.g. +14155551234); empty string clears it'
+		))()
 
 /** `JSON.parse` + `schema.safeParse` without throwing. */
 export function parseJson<S extends z.ZodType>(

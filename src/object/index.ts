@@ -1,15 +1,40 @@
-/** `Object.keys` typed as the object's string keys. */
-export function typedKeys<T extends object>(object: T): (keyof T & string)[] {
-	return Object.keys(object) as (keyof T & string)[]
+type ObjectKey<T> = (keyof T & string) | `${keyof T & number}`
+
+type ObjectValue<T> = T[keyof T & (string | number)]
+
+type ObjectEntry<T> =
+	| { [K in keyof T & string]: [K, T[K]] }[keyof T & string]
+	| { [K in keyof T & number]: [`${K}`, T[K]] }[keyof T & number]
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
+	? Omit<T, K>
+	: never
+
+function setOwnProperty(
+	target: object,
+	key: PropertyKey,
+	value: unknown
+): void {
+	if (key === '__proto__') {
+		Object.defineProperty(target, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true
+		})
+	} else {
+		;(target as Record<PropertyKey, unknown>)[key] = value
+	}
+}
+
+/** `Object.keys` typed as the object's string and stringified numeric keys. */
+export function typedKeys<T extends object>(object: T): ObjectKey<T>[] {
+	return Object.keys(object) as ObjectKey<T>[]
 }
 
 /** `Object.entries` typed as `[key, value]` pairs per key. */
-export function typedEntries<T extends object>(
-	object: T
-): { [K in keyof T & string]: [K, T[K]] }[keyof T & string][] {
-	return Object.entries(object) as {
-		[K in keyof T & string]: [K, T[K]]
-	}[keyof T & string][]
+export function typedEntries<T extends object>(object: T): ObjectEntry<T>[] {
+	return Object.entries(object) as ObjectEntry<T>[]
 }
 
 /** `Object.fromEntries` typed as `Record<K, V>`. */
@@ -27,13 +52,27 @@ export function recordFromKeys<const K extends PropertyKey, V>(
 	return typedFromEntries(keys.map((key) => [key, fn(key)] as const))
 }
 
+// Same keys as `T` (numeric ones stringified, like `Object.keys`), keeping
+// `?` but dropping `readonly`, with every value replaced by `R`.
+type MappedValues<T, R> = {
+	-readonly [K in keyof T as K extends string
+		? K
+		: K extends number
+			? `${K}`
+			: never]: R
+}
+
+/** Maps each own enumerable value; optional keys stay optional. */
 export function mapValues<T extends object, R>(
 	object: T,
-	fn: (value: T[keyof T & string], key: keyof T & string) => R
-): Record<keyof T & string, R> {
-	return typedFromEntries(
-		typedEntries(object).map(([key, value]) => [key, fn(value, key)] as const)
-	)
+	fn: (value: ObjectValue<T>, key: ObjectKey<T>) => R
+): MappedValues<T, R> {
+	const result: Record<string, R> = {}
+	for (const key of Object.keys(object)) {
+		const value = object[key as keyof T] as ObjectValue<T>
+		setOwnProperty(result, key, fn(value, key as ObjectKey<T>))
+	}
+	return result as MappedValues<T, R>
 }
 
 export function pick<T extends object, const K extends keyof T>(
@@ -42,7 +81,9 @@ export function pick<T extends object, const K extends keyof T>(
 ): Pick<T, K> {
 	const result = {} as Pick<T, K>
 	for (const key of keys) {
-		if (key in object) result[key] = object[key]
+		if (Object.hasOwn(object, key)) {
+			setOwnProperty(result, key, object[key])
+		}
 	}
 	return result
 }
@@ -50,25 +91,45 @@ export function pick<T extends object, const K extends keyof T>(
 export function omit<T extends object, const K extends keyof T>(
 	object: T,
 	keys: readonly K[]
-): Omit<T, K> {
+): DistributiveOmit<T, K> {
 	const result = { ...object }
 	for (const key of keys) delete result[key]
-	return result
+	return result as unknown as DistributiveOmit<T, K>
 }
 
 type Path = string | readonly (string | number)[]
 
-const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const ARRAY_INDEX_PATTERN = /^(?:0|[1-9]\d{0,8})$/
+
+function isUnsafeKey(key: string): boolean {
+	return key === '__proto__' || key === 'constructor' || key === 'prototype'
+}
+
+function isArrayIndex(segment: string | number): boolean {
+	return typeof segment === 'number'
+		? Number.isInteger(segment) && segment >= 0 && segment < 1_000_000_000
+		: ARRAY_INDEX_PATTERN.test(segment)
+}
 
 function toPath(path: Path): readonly (string | number)[] {
 	if (typeof path !== 'string') return path
 	return path === '' ? [] : path.split('.')
 }
 
+function assertSafePath(keys: readonly (string | number)[]): void {
+	for (const key of keys) {
+		if (isUnsafeKey(String(key))) {
+			throw new Error(`Unsafe path segment: ${key}`)
+		}
+	}
+}
+
 /** Reads a nested value by dot path (`a.b.0.c`) or segment array; undefined when missing. */
 export function getAtPath(object: unknown, path: Path): unknown {
+	const keys = toPath(path)
+	assertSafePath(keys)
 	let current = object
-	for (const key of toPath(path)) {
+	for (const key of keys) {
 		if (current === null || typeof current !== 'object') return undefined
 		current = (current as Record<PropertyKey, unknown>)[key]
 	}
@@ -79,18 +140,14 @@ export function getAtPath(object: unknown, path: Path): unknown {
 export function setAtPath(object: object, path: Path, value: unknown): void {
 	const keys = toPath(path)
 	if (keys.length === 0) throw new Error('Path must not be empty')
-	for (const key of keys) {
-		if (UNSAFE_KEYS.has(String(key))) {
-			throw new Error(`Unsafe path segment: ${key}`)
-		}
-	}
+	assertSafePath(keys)
 
 	let current = object as Record<PropertyKey, unknown>
 	for (let index = 0; index < keys.length - 1; index++) {
 		const key = keys[index]!
-		let next = current[key]
+		let next = Object.hasOwn(current, key) ? current[key] : undefined
 		if (next === null || typeof next !== 'object') {
-			next = /^\d+$/.test(String(keys[index + 1])) ? [] : {}
+			next = isArrayIndex(keys[index + 1]!) ? [] : {}
 			current[key] = next
 		}
 		current = next as Record<PropertyKey, unknown>

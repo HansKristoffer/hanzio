@@ -5,15 +5,15 @@ A type-safe, exhaustive switch expression for TypeScript. Handle discriminated u
 ## Installation
 
 ```bash
-npm install typedswitch
+npm install hanzio
 ```
 
 ```bash
-pnpm add typedswitch
+pnpm add hanzio
 ```
 
 ```bash
-bun add typedswitch
+bun add hanzio
 ```
 
 ## Features
@@ -35,7 +35,7 @@ bun add typedswitch
 Switch on a string, number, boolean or enum value directly:
 
 ```typescript
-import { typedSwitch } from 'typedswitch'
+import { typedSwitch } from 'hanzio'
 
 type Status = 'success' | 'error' | 'pending'
 
@@ -155,7 +155,7 @@ handler receives the union of the grouped members, and exhaustiveness checking,
 default handlers and return type inference keep working:
 
 ```typescript
-import { typedSwitch, typedSwitchGroup } from 'typedswitch'
+import { typedSwitch, typedSwitchGroup } from 'hanzio'
 
 const description = typedSwitch(event, 'type', {
   ...typedSwitchGroup(event, 'type', ['click', 'scroll'], (e) => e.type), // e: click or scroll event
@@ -338,7 +338,7 @@ Object discriminants must be strings, numbers, or booleans. Missing or other dis
 For regular `switch` statements, put `assertNever` in the `default` branch. It fails to compile if a case is missing, and throws at runtime if an unexpected value gets through:
 
 ```typescript
-import { assertNever } from 'typedswitch'
+import { assertNever } from 'hanzio'
 
 function label(status: Status) {
   switch (status) {

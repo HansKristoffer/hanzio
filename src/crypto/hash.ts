@@ -6,8 +6,7 @@ import {
 	encodeBase64,
 	encodeBase64Url,
 	hexToBytes,
-	toBytes,
-	utf8Encode
+	toBytes
 } from './encoding'
 
 export type HmacAlgorithm = 'SHA-256' | 'SHA-384' | 'SHA-512'
@@ -15,14 +14,14 @@ export type SignatureEncoding = 'hex' | 'base64' | 'base64url'
 
 export type HmacSignOptions = {
 	/** Default: `'SHA-256'` */
-	algorithm?: HmacAlgorithm
+	algorithm?: HmacAlgorithm | undefined
 	/** Default: `'hex'` */
-	encoding?: SignatureEncoding
+	encoding?: SignatureEncoding | undefined
 }
 
 export type HmacVerifyOptions = HmacSignOptions & {
 	/** Required prefix stripped before decoding, e.g. `'sha256='`. Missing prefix → `false`. */
-	prefix?: string
+	prefix?: string | undefined
 }
 
 const HMAC_ALGORITHMS: readonly string[] = ['SHA-256', 'SHA-384', 'SHA-512']
@@ -42,11 +41,11 @@ const DECODERS: Record<
  * longer input, so timing reveals at most the lengths, never where they differ.
  */
 export function safeEqual(
-	a: string | Uint8Array,
-	b: string | Uint8Array
+	a: string | BytesLike,
+	b: string | BytesLike
 ): boolean {
-	const left = typeof a === 'string' ? utf8Encode(a) : a
-	const right = typeof b === 'string' ? utf8Encode(b) : b
+	const left = toBytes(a)
+	const right = toBytes(b)
 	const length = Math.max(left.length, right.length)
 	let diff = left.length ^ right.length
 	for (let index = 0; index < length; index += 1) {
@@ -58,7 +57,9 @@ export function safeEqual(
 /** Cryptographically secure random bytes. */
 export function randomBytes(byteLength: number): Uint8Array<ArrayBuffer> {
 	if (!Number.isSafeInteger(byteLength) || byteLength < 0) {
-		throw new RangeError('byteLength must be a non-negative integer')
+		throw new RangeError(
+			`byteLength must be a non-negative integer, got ${byteLength}`
+		)
 	}
 	const cryptoApi = globalThis.crypto
 	if (!cryptoApi?.getRandomValues) {
@@ -77,12 +78,16 @@ export function randomBytes(byteLength: number): Uint8Array<ArrayBuffer> {
 /** Random base64url token. 32 bytes → 43 characters, 256 bits of entropy. */
 export function randomToken(byteLength = 32): string {
 	if (!Number.isSafeInteger(byteLength) || byteLength < 1) {
-		throw new RangeError('byteLength must be a positive integer')
+		throw new RangeError(
+			`byteLength must be a positive integer, got ${byteLength}`
+		)
 	}
 	return encodeBase64Url(randomBytes(byteLength))
 }
 
-export async function sha256(data: string | BytesLike): Promise<Uint8Array> {
+export async function sha256(
+	data: string | BytesLike
+): Promise<Uint8Array<ArrayBuffer>> {
 	return new Uint8Array(
 		await getSubtleCrypto().digest('SHA-256', toBytes(data))
 	)

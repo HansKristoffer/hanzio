@@ -42,4 +42,44 @@ describe('linearRegressionTrend', () => {
 		expect(linearRegression([7, 7])).toMatchObject({ slope: 0, r2: 1 })
 		expect(linearRegression([1])).toBeNull()
 	})
+
+	test('handles constant floating-point series without r2 loss', () => {
+		const res = linearRegression([0.1, 0.1, 0.1])
+		expect(res).toEqual({
+			slope: 0,
+			intercept: 0.1,
+			r2: 1,
+			fitted: [0.1, 0.1, 0.1]
+		})
+	})
+
+	test('stays accurate with large y offsets and rejects overflowing slopes', () => {
+		const offset = 1e12
+		const shifted = linearRegression([
+			offset,
+			offset + 1,
+			offset + 2,
+			offset + 3
+		])!
+		expect(shifted.slope).toBeCloseTo(1, 10)
+		expect(shifted.intercept).toBeCloseTo(offset, 4)
+		expect(shifted.r2).toBe(1)
+
+		expect(linearRegression([1e308, -1e308])).toBeNull()
+		expect(linearRegression([1e308, 1e308, 1e307])).toBeNull()
+	})
+
+	test('accepts readonly arrays and tuples and rejects invalid element types', () => {
+		const tuple = [1, 3, 5] as const
+		expect(linearRegression(tuple)?.slope).toBeCloseTo(2, 10)
+		expect(linearRegressionTrend(tuple)).toHaveLength(3)
+
+		const assertTypeErrors = () => {
+			// @ts-expect-error string elements are not allowed
+			linearRegression(['1', '2'])
+			// @ts-expect-error string elements are not allowed
+			linearRegressionTrend(['1', '2'])
+		}
+		expect(assertTypeErrors).toBeDefined()
+	})
 })

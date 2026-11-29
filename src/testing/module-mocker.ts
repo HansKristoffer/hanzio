@@ -16,7 +16,11 @@ function resolveFrom(baseDir: string) {
 			try {
 				return Bun.resolveSync(`./${specifier}`, baseDir)
 			} catch {
-				throw error
+				const detail = error instanceof Error ? `: ${error.message}` : ''
+				throw new Error(
+					`Could not resolve "${specifier}" from "${baseDir}"${detail}`,
+					{ cause: error }
+				)
 			}
 		}
 	}
@@ -49,16 +53,20 @@ function resolveFrom(baseDir: string) {
 export class ModuleMocker {
 	private restorers: (() => void)[] = []
 
+	private readonly baseDir: string | undefined
+
 	private readonly resolve: (specifier: string) => string
 
 	constructor(
 		baseDirOrResolve: string | ((specifier: string) => string) = (specifier) =>
 			specifier
 	) {
-		this.resolve =
-			typeof baseDirOrResolve === 'string'
-				? resolveFrom(baseDirOrResolve)
-				: baseDirOrResolve
+		if (typeof baseDirOrResolve === 'string') {
+			this.baseDir = baseDirOrResolve
+			this.resolve = resolveFrom(baseDirOrResolve)
+		} else {
+			this.resolve = baseDirOrResolve
+		}
 	}
 
 	/**
@@ -73,14 +81,16 @@ export class ModuleMocker {
 		const resolved = this.resolve(specifier)
 		const original = { ...(await import(resolved)) } as ModuleExports
 		const overrides = renderMocks()
-		const unknown = Object.keys(overrides).filter((key) => !(key in original))
+		const unknown = Object.keys(overrides).filter(
+			(key) => !Object.hasOwn(original, key)
+		)
 		if (unknown.length > 0) {
 			throw new Error(
 				`${specifier} has no export ${unknown.map((key) => `"${key}"`).join(', ')} (has: ${Object.keys(original).join(', ')})`
 			)
 		}
 		const merged = { ...original, ...overrides }
-		mock.module(resolved, () => merged)
+		await mock.module(resolved, () => merged)
 		this.restorers.push(() => {
 			mock.module(resolved, () => original)
 		})
@@ -90,25 +100,43 @@ export class ModuleMocker {
 	 * Registers `factory` as the whole module without importing the real one.
 	 * There is no original to put back, so `clear()` does not undo it.
 	 */
-	async replace(
+	async replace<TModule extends object = ModuleExports>(
 		specifier: string,
-		factory: () => ModuleExports
+		factory: () => Partial<TModule>
 	): Promise<void> {
 		const { mock } = await import('bun:test')
 		const resolved = this.resolve(specifier)
-		try {
-			Bun.resolveSync(resolved, import.meta.dir)
-		} catch {
-			throw new Error(
-				`${specifier} does not resolve${resolved === specifier ? '' : ` (as ${resolved})`}`
-			)
+		const alreadyResolved = this.baseDir !== undefined && !isAbsolute(specifier)
+		if (!alreadyResolved) {
+			try {
+				Bun.resolveSync(resolved, this.baseDir ?? process.cwd())
+			} catch {
+				throw new Error(
+					`${specifier} does not resolve${resolved === specifier ? '' : ` (as ${resolved})`}`
+				)
+			}
 		}
-		mock.module(resolved, factory)
+		await mock.module(resolved, factory)
 	}
 
 	clear(): void {
-		// Newest first, so a module mocked twice ends on its real exports.
-		for (const restore of this.restorers.toReversed()) restore()
+		const restorers = this.restorers
 		this.restorers = []
+		const errors: unknown[] = []
+		// Newest first, so a module mocked twice ends on its real exports.
+		for (const restore of restorers.toReversed()) {
+			try {
+				restore()
+			} catch (error) {
+				errors.push(error)
+			}
+		}
+		if (errors.length === 1) throw errors[0]
+		if (errors.length > 1) {
+			throw new AggregateError(
+				errors,
+				`Failed to restore ${errors.length} mocked modules`
+			)
+		}
 	}
 }

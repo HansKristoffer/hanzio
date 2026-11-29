@@ -9,7 +9,8 @@ description: Discover and crawl XML sitemaps for URL discovery; uses the local p
 - A document whose root element is `<sitemapindex>` is treated as a list of child sitemaps. A document whose root element is `<urlset>` is treated as a list of pages.
 - `<loc>` values are XML-entity decoded, and CDATA is supported.
 - Gzipped sitemaps (`.xml.gz`) are decompressed with `DecompressionStream`.
-- Every request has its own timeout (`AbortSignal.timeout`).
+- Every request has its own timeout (`AbortSignal.timeout`), and reaching `maxUrls` cancels in-flight fetches.
+- Only `http:` and `https:` sitemap URLs discovered from `robots.txt` or `<sitemapindex>` are fetched. When crawling untrusted domains, restrict hosts via `filterIndexes` or a custom `fetch` wrapper to prevent SSRF to internal networks.
 
 Requires runtime `fetch`, `AbortSignal.timeout` and `DecompressionStream` (Node 18+, Bun, modern browsers), or pass your own `fetch`.
 

@@ -39,14 +39,14 @@ subpath export:
 
 | Import | Contents |
 | --- | --- |
-| `hanzio/zod` | Branded IDs, JSON schemas, schema introspection and defaults, schema-to-type rendering, min/max filters |
+| `hanzio/zod` | Branded IDs, JSON schemas, schema introspection and defaults, schema-to-type rendering, min/max filters ([docs](src/zod/README.md)) |
 | `hanzio/api-wrapper` | Typed HTTP clients ([docs](src/api-wrapper/README.md)) |
 | `hanzio/api-wrapper/testing` | `createMockFetch` / `jsonResponse` for testing API clients |
 | `hanzio/api-wrapper/connection-auth` | One shared token exchange per connection for API clients; needs `node:crypto` ([docs](src/api-wrapper/README.md#sharing-a-login-across-clients)) |
 | `hanzio/jwt` | HS256/384/512 JWTs via Web Crypto ([docs](src/jwt/README.md)) |
 | `hanzio/sitemap` | Sitemap discovery and crawling ([docs](src/sitemap/README.md)) |
 | `hanzio/p-queue` | Promise queue ([docs](src/p-queue/README.md)) |
-| `hanzio/cool-console-log` | Colored terminal logging |
+| `hanzio/cool-console-log` | Colored terminal logging ([docs](src/cool-console-log/README.md)) |
 | `hanzio/format` | Cached `Intl` formatters: numbers, currency, bytes, durations, dates, relative time ([docs](src/format/README.md)) |
 | `hanzio/format/phone` | Phone numbers as people read them; needs `libphonenumber-js` ([docs](src/format/README.md#phone-numbers)) |
 | `hanzio/crypto` | Web Crypto helpers: constant-time compare, HMAC/webhook verification, sealing, tokens ([docs](src/crypto/README.md)) |
@@ -68,6 +68,112 @@ subpath export:
 
 `scripts/verify-exports.mjs` imports every entry above from the packed tarball
 in CI, so this table and `package.json#exports` can't drift apart.
+
+## Migrating to 5.0
+
+Root entry (`hanzio`):
+
+- `keyBy` returns `Partial<Record<K, T>>`, like `groupBy` and `countBy`.
+  Handle `undefined` at lookups.
+- `groupBy`, `countBy` and `keyBy` reject property keys whose values aren't
+  strings, numbers or symbols (`groupBy(rows, 'meta')`). Use the callback
+  form. Drop the third type argument from explicit calls such as
+  `groupBy<Row, 'type', 'a' | 'b'>(…)`.
+- `tryCatch` types the error as `unknown` by default instead of `Error`. Pass
+  `tryCatch<T, MyError>(…)` or narrow with `instanceof` before reading
+  `error.message`.
+- `isFunction` narrows to `(...args: never[]) => unknown` instead of `any`.
+  Unions keep their exact function member.
+- `mapValues` keeps the input's shape: optional keys stay optional and numeric
+  keys appear as strings.
+- `generateId` and `sha256Id` sort object keys by code unit instead of
+  `localeCompare`. Ids of objects with mixed-case or non-ASCII keys change, so
+  regenerate any you stored.
+- `stripEmoji` removes whole emoji sequences (keycaps, subdivision flags) and
+  keeps zero-width joiners in non-emoji text such as Arabic and Indic scripts.
+- `promiseTimeout` rejects with a `RangeError` when `ms` is negative or not
+  finite.
+- `clamp` throws a `RangeError` when `min > max` instead of returning `max`.
+- `addPeriod`, `getPeriod` and `getPreviousReportPeriod` throw a `RangeError`
+  for an invalid `Date`, a non-integer `n`/`offset`, or an unknown period
+  type.
+- `parseColor` only accepts valid CSS numbers and either all-comma or
+  all-space syntax. Strings like `rgb(0xff, 0, 0)` or `rgb(1 / 2 / 3)` return
+  `undefined`, so `toHex`, `contrastRatio`, `mixColors` and `shade` throw on
+  them.
+- `getHeatmapCellStyle` returns `{ backgroundColor?: string }` instead of
+  `Record<string, string>`.
+- `cacheFunction` with a store typed `CacheStore | undefined` types `peek()`
+  as possibly a `Promise`. With `refreshInBackground`, an in-memory entry older
+  than its lifetime is never served, even before the sweep removes it.
+- State machines: a self-transition action (`retry` from `failed` to
+  `failed`) now runs the global, state and action validators instead of
+  passing unchecked. `StateKey` only accepts a property typed with the whole
+  state union.
+
+Subpaths:
+
+- `hanzio/zod`: `z.input` of `zJsonValue` and `zJsonObject` is `JsonValue` /
+  `JsonObject` instead of `unknown`. `jsonToZodSchemaMapper` config functions
+  return each field's schema input, not its parsed output.
+- `hanzio/format`:
+  - `formatRelativeTime` picks the unit from the rounded amount: 59.6 seconds
+    ago is `1 minute ago`, not `60 seconds ago`. Update snapshots.
+  - `formatBytes` returns `''` for `NaN` and `Infinity`, moves up a unit when
+    rounding reaches the base (`1 KB`, not `1,024 B`), and honours `decimals`
+    for plain bytes.
+  - `formatDate` throws on an unknown preset name, `formatDuration` on a
+    `maxUnits` below 1 or not an integer, and `formatCappedCount` on a negative
+    or non-finite `max`.
+  - `formatPhone` returns text around a number trimmed and unchanged instead of
+    extracting the number from it.
+- `hanzio/iso`: `languageFromE164PhoneNumber` returns `LanguageCode | null` and
+  `null` unless the number has 7 to 15 digits. Country and currency names are
+  updated (`Eswatini`, `North Macedonia`, `Réunion`, `Åland Islands`,
+  `Saint Barthélemy`, `São Tomé and Príncipe`, `Congo (Kinshasa)`,
+  `Heard and McDonald Islands`, `Caribbean Guilder`).
+- `hanzio/crypto` exports only its documented API. Internal sealer helpers
+  (`sealerKeyInputs`, `formatEnvelope`, `parseEnvelope`, `jsonToSeal`,
+  `Envelope`) are gone.
+- `hanzio/http`: `withSseKeepAlive` keeps existing `Cache-Control` directives
+  and no longer sets `Connection: keep-alive`, which HTTP/2 and HTTP/3 forbid.
+- `hanzio/cool-console-log`: colored `warn` and `error` go to `console.warn` /
+  `console.error`, plain mode no longer passes a trailing `''`,
+  `FORCE_COLOR=0` turns color off on a TTY, and `logBanner` is silent in
+  production unless `devOnly: false`.
+- `hanzio/i18n`:
+  - `generateCatalogTypes` sorts keys by code unit. Run `hanzio-i18n generate`
+    once, or `check` reports the types as stale.
+  - `createVueI18n` sets `<html lang>` to the locale's tag (`da-DK`), not the
+    catalog id, and tries `navigator.languages` before `navigator.language`.
+  - `defineLocales().match` falls back through shorter tags and declared
+    regional locales: with `en-US` declared, `en-GB` now matches it.
+  - `initI18next` needs `storageKey` and `storage` together.
+  - `check` with `runtime: 'i18next'` follows each locale's CLDR plural forms,
+    and reports base plural keys without an `_other` form.
+- `hanzio/secrets`:
+  - Concurrent `load()` / `reload()` callers share one load but each waits
+    under its own `timeoutMs` and `signal`. Loaders get a required
+    `context.signal` and no `context.timeoutMs`.
+  - `cloudflareWorkerEnvLoader` reads KV, D1, R2 and other non-JSON bindings
+    as missing instead of `"{}"`.
+  - Infisical `siteUrl`, `secretPath` and `auth` are checked when the set is
+    declared, and `projectId` or `environment` with whitespace is rejected.
+- `hanzio/redis`: `RedisErrorContext` is a union, so `stage: 'handler'`
+  narrows `channel` to `string`. Code that builds contexts must match it.
+- `hanzio/testing`: sync Prisma mocks (`$on`, `$use`, `$extends`) are typed as
+  sync. Setting `globalThis.window = undefined` under `installWindowShim` now
+  simulates SSR until `reset()`.
+- `hanzio/cli`:
+  - With a `json` flag, `--json` prints usage errors as `{"error": "…"}` and
+    `onError` sees `io.json: true`.
+  - A missing command's `error.message` is `Missing command`; the help is in
+    `error.help`.
+  - Clashing flags throw: aliases with a leading dash, the same short or long
+    name twice, alias `h`, or a `version` flag when `config.version` is set.
+  - Field names convert to kebab case by word: `apiURL` is `--api-url`.
+  - A numeric positional accepts negative numbers like `-5`.
+  - The context type comes only from `context`.
 
 ## Migrating to 4.0
 
@@ -182,7 +288,9 @@ toArray(undefined) // []
 ```
 
 `groupBy`, `keyBy` and `countBy` index items by a property or callback and
-preserve literal key unions when possible.
+preserve literal key unions when possible. All three return partial records,
+so a lookup can be `undefined`. The property form only accepts keys whose
+values are strings, numbers or symbols.
 
 ```ts
 import { countBy, groupBy, keyBy } from 'hanzio'
@@ -193,7 +301,7 @@ const items = [
 ] as const
 
 const byType = groupBy(items, 'type') // Partial<Record<'fruit' | 'veg', …[]>>
-const byName = keyBy(items, 'name')
+const byName = keyBy(items, 'name') // Partial<Record<'apple' | 'carrot', …>>
 const counts = countBy(items, 'type') // { fruit: 1, veg: 1 }
 ```
 
@@ -236,7 +344,8 @@ extractNumber('2024-01-05') // 2024
 ```
 
 `generateId` creates a short, stable, non-cryptographic hash key from JSON-like
-input (object key order doesn't matter). Use `sha256Id` when collisions matter.
+input (object key order doesn't matter; keys are sorted by code unit, so ids
+don't depend on the host locale). Use `sha256Id` when collisions matter.
 
 ```ts
 import { generateId, sha256Id } from 'hanzio'
@@ -322,7 +431,8 @@ toJsonValue({ ok: true, error: undefined }) // { ok: true }
 ### Promise
 
 `tryCatch` converts a promise, or a function that may throw synchronously, into
-a `Result<T, E>`. `isSuccess`, `isFailure` and `unwrapResult` consume it.
+a `Result<T, E>`. The error is `unknown` unless you pass `E`, since anything
+can be thrown. `isSuccess`, `isFailure` and `unwrapResult` consume it.
 
 ```ts
 import { tryCatch, unwrapResult } from 'hanzio'
@@ -466,9 +576,21 @@ dedupe, for when you're not wrapping a single function.
 ```ts
 import { createCache } from 'hanzio'
 
-const tokens = createCache({ defaultTtlMs: 50 * 60_000, maxEntries: 100 })
+const tokens = createCache<string>({ defaultTtlMs: 50 * 60_000, maxEntries: 100 })
 const token = await tokens.getOrSet('auth', () => login())
 tokens.delete('auth')
+```
+
+For token-style entries, `ttlMs` can be computed from the value and
+`staleMarginMs` refreshes the entry early (`get` still returns the old value
+until it really expires).
+
+```ts
+const tokens = createCache<{ accessToken: string; expiresIn: number }>()
+const token = await tokens.getOrSet('shopify', fetchAccessToken, {
+	ttlMs: (token) => token.expiresIn * 1000,
+	staleMarginMs: 60_000
+})
 ```
 
 #### External stores (e.g. Redis)
@@ -512,18 +634,6 @@ Store failures never break the cached function: on a failed `get` or `set`
 the wrapped function falls back to calling `fn` directly, and the optional
 `onStoreError` callback is invoked.
 
-For token-style entries, `ttlMs` can be computed from the value and
-`staleMarginMs` refreshes the entry early (`get` still returns the old value
-until it really expires).
-
-```ts
-const tokens = createCache()
-const token = await tokens.getOrSet('shopify', fetchAccessToken, {
-	ttlMs: (token) => token.expiresIn * 1000,
-	staleMarginMs: 60_000
-})
-```
-
 ### State Machine
 
 `createStateMachine` defines typed states, actions, validation, and action
@@ -548,7 +658,7 @@ const postMachine = createStateMachine<
 		publish: (post) => post.status === 'draft' || 'Already published'
 	},
 	applyTransition: true,
-	onTransition: async (post, from, to) => savePost(post)
+	onTransition: async (post, from, to) => savePost({ ...post, status: to })
 })
 
 const machine = postMachine.for({ status: 'draft' }, 'status')
@@ -560,7 +670,9 @@ machine.getCurrentStatus() // 'published'
 Without `stateTransitions`, each state may move to the targets of its actions
 in `stateActionMap`. Pass `stateTransitions` to allow direct transitions that
 no action takes. Validators run in order: `globalValidator`,
-`validators[toState]`, then `actionValidators[action]`.
+`validators[toState]`, then `actionValidators[action]`. Actions run in order:
+`actions[action]`, `onTransition`, then `applyTransition` (so `onTransition`
+failures leave `item[stateKey]` untouched).
 `new SimpleStateMachine(config, item, stateKey)` still works for one-off use.
 
 `sourcesFor(to)` lists the states that may move to `to`, and
@@ -659,14 +771,16 @@ const previousMonth = getPreviousReportPeriod('MONTHLY', new Date('2026-04-15'))
 addPeriod(new Date(2026, 0, 31), 'MONTHLY', 1) // Feb 28 2026
 ```
 
-`formatPeriodLabel` formats a date range for display.
+`formatPeriodLabel` formats a date range for display. Pass `{ timeZone: 'UTC' }`
+for date-only ISO strings (`'YYYY-MM-DD'`), which JavaScript parses as UTC
+midnight.
 
 ```ts
 import { formatPeriodLabel } from 'hanzio'
 
-formatPeriodLabel('2026-01-01', '2026-03-31')
+formatPeriodLabel('2026-01-01', '2026-03-31', { timeZone: 'UTC' })
 // "January 2026 — March 2026"
-formatPeriodLabel('2026-01-01', '2026-03-31', { collapse: true })
+formatPeriodLabel('2026-01-01', '2026-03-31', { collapse: true, timeZone: 'UTC' })
 // "January – March 2026"
 formatPeriodLabel(start, end, { locale: 'da-DK', includeDay: true, timeZone: 'UTC' })
 ```
@@ -721,6 +835,7 @@ import { clamp, linearRegression, normalize } from 'hanzio'
 const fit = linearRegression([1, 3, 5])
 // { slope: 2, intercept: 1, r2: 1, fitted: [1, 3, 5] }
 clamp(12, 0, 10) // 10
+clamp(1, 10, 0) // throws RangeError: min is greater than max
 normalize(15, 10, 20) // 0.5
 ```
 

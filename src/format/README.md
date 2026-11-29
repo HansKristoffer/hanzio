@@ -11,8 +11,7 @@ import { formatRelativeTime, formatBytes } from 'hanzio/format'
 ## Cached formatters
 
 Creating an `Intl` formatter is slow; these return one shared instance per
-(locale, options), keyed on a stable JSON of the options (key order does not
-matter). Each cache holds the 100 most recently used formatters.
+(locale, options), keyed on the options (key order does not matter). Each cache holds the 100 most recently used formatters.
 
 ```ts
 getNumberFormat('en-US', { style: 'currency', currency: 'EUR' }).format(5) // '€5.00'
@@ -40,10 +39,13 @@ formatCompactNumber(1234, 'en-US') // '1.2K'
 
 Unit labels (B, KB, MB, GB, TB, PB) are not localized; the number is. 1 KB is
 1024 B by default (`binary: false` for 1000). Whole numbers up to KB, one
-decimal from MB up, unless `decimals` is set. `locale` defaults to `'en-US'`.
+decimal from MB up, unless `decimals` is set. A value that would round up to
+1024 of a unit prints as 1 of the next one. `locale` defaults to `'en-US'`, and
+non-finite input returns `''`.
 
 ```ts
 formatBytes(3.45 * 1024 * 1024) // '3.5 MB'
+formatBytes(1023.9) // '1 KB', not '1,024 B'
 ```
 
 ### `formatPrice(amount, currency, locale)`
@@ -67,7 +69,8 @@ formatClockDuration(3_909_000) // '1:05:09' ('5:09' under an hour)
 
 Truncates, never rounds up. Shows up to `maxUnits` (default 2) adjacent units
 starting at the largest non-zero one, so 1 day 0 h 5 min reads `'1 day'`.
-`style` is `'short'` by default.
+`style` is `'short'` by default. A `maxUnits` that is not a whole number of at
+least 1 throws a `RangeError`.
 
 ```ts
 formatDuration(3_930_000, 'en-US') // '1 hr, 5 min'
@@ -89,7 +92,8 @@ formatDateTime(date, 'en-GB') // '5 Mar 2026, 07:04' (newer ICU: '5 Mar 2026 at 
 ```
 
 Presets: `'DD/MM/YYYY'`, `'DD/MM/YYYY HH:mm'`, `'HH:mm'`, `'ddd'`, `'D MMM'`,
-`'D MMM YYYY'`, `'dddd, MMMM D'`, `'MMMM YYYY'`.
+`'D MMM YYYY'`, `'dddd, MMMM D'`, `'MMMM YYYY'`. Any other string throws a
+`RangeError` (`Unknown date preset: "YYYY-MM-DD"`).
 
 For any other layout, pass `Intl.DateTimeFormat` options instead of a preset:
 
@@ -123,7 +127,8 @@ fmt.formatCompactTime(message.createdAt)
 
 ### `formatRelativeTime(date, locale, { now?, numeric?, style?, withSuffix? })`
 
-Picks seconds, minutes, hours, days (< 30), months (30-day) or years.
+Picks seconds, minutes, hours, days (< 30), months (30-day) or years, judged
+on the rounded amount: 59.6 seconds is "1 minute ago", never "60 seconds ago".
 `numeric` defaults to `'auto'` ("yesterday"). `withSuffix: false` returns the
 bare amount ("5 minutes") for use next to a label that already says when.
 Unparseable input returns `''`.
@@ -164,7 +169,7 @@ formatList(['a', 'b', 'c'], 'en-US') // 'a, b, and c'
 
 ```ts
 formatCappedCount(150) // '99+' (a negative number or NaN gives '0')
-formatCappedCount(12, 9) // '9+'
+formatCappedCount(12, 9) // '9+' (a negative or non-finite max throws a RangeError)
 pluralize(1234, { one: '{count} item', other: '{count} items' }, 'en-US') // '1,234 items'
 ```
 
@@ -186,11 +191,13 @@ import { formatPhone } from 'hanzio/format/phone'
 formatPhone('+4520304050', 'DK') // '20 30 40 50'
 formatPhone('+4520304050') // '+45 20 30 40 50'
 formatPhone('+4512345678', 'DK') // '+45 12345678' (not a valid DK number)
-formatPhone('extension 4021') // 'extension 4021'
+formatPhone('+18005551234', 'US') // '(800) 555-1234'
+formatPhone('Call +4520304050 (office)') // 'Call +4520304050 (office)'
 ```
 
-Nothing is lost: an unparseable value comes back trimmed, and the national form
-is used only for a valid number. Empty input returns `''`. Keep the raw E.164
+Nothing is lost: an unparseable value, including a number with other text
+around it, comes back trimmed, and the national form is used only for a valid
+number. Empty input returns `''`. Keep the raw E.164
 value for `tel:` links.
 
 ## Runtime support
