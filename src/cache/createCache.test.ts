@@ -110,16 +110,116 @@ describe('createCache', () => {
 		).toThrow('Infinity')
 
 		const cache = createCache()
-		expect(() => cache.set('a', 1, { ttlMs: -10 })).toThrow('-10')
-		expect(() => cache.set('a', 1, { ttlMs: Number.NaN })).toThrow('NaN')
 		expect(() => cache.set('a', 1, { staleMarginMs: -2 })).toThrow('-2')
 		await expect(
-			cache.getOrSet('a', async () => 1, { ttlMs: -3 })
-		).rejects.toThrow('-3')
-		await expect(
-			cache.getOrSet('a', async () => 1, { ttlMs: () => Number.NaN })
+			cache.getOrSet('a', async () => 1, { staleMarginMs: Number.NaN })
 		).rejects.toThrow('NaN')
 		expect(cache.has('a')).toBe(false)
+	})
+
+	test('a negative or NaN per-call ttlMs means already expired', async () => {
+		const cache = createCache()
+		cache.set('a', 1)
+		cache.set('a', 2, { ttlMs: -10 })
+		expect(cache.get('a')).toBeUndefined()
+		cache.set('b', 1, { ttlMs: Number.NaN })
+		cache.set('c', 1, { ttlMs: () => -1 })
+		expect(cache.has('b')).toBe(false)
+		expect(cache.has('c')).toBe(false)
+		expect(cache.size).toBe(0)
+
+		// getOrSet still hands back the computed value, it just isn't cached.
+		let calls = 0
+		const fn = async () => ++calls
+		expect(await cache.getOrSet('d', fn, { ttlMs: -3 })).toBe(1)
+		expect(await cache.getOrSet('d', fn, { ttlMs: () => Number.NaN })).toBe(2)
+		expect(cache.has('d')).toBe(false)
+		expect(cache.size).toBe(0)
+	})
+
+	test('an already expired getOrSet refresh drops the stale value', async () => {
+		let time = 0
+		const cache = createCache({ now: () => time, staleMarginMs: 20 })
+		cache.set('k', 'old', { ttlMs: 100 })
+		time = 90
+		expect(await cache.getOrSet('k', async () => 'new', { ttlMs: -1 })).toBe(
+			'new'
+		)
+		expect(cache.get('k')).toBeUndefined()
+	})
+
+	test('expiresAt sets an absolute expiry from a Date, epoch ms or the value', async () => {
+		let time = 1_000
+		const cache = createCache({ now: () => time, defaultTtlMs: 10 })
+		cache.set('date', 1, { expiresAt: new Date(1_500) })
+		cache.set('ms', 2, { expiresAt: 2_000 })
+		const token = await cache.getOrSet(
+			'token',
+			async () => ({ accessToken: 't', expiresAt: 3_000 }),
+			{ expiresAt: (value) => value.expiresAt, staleMarginMs: 100 }
+		)
+		expect(token.accessToken).toBe('t')
+
+		// expiresAt replaces defaultTtlMs.
+		time = 1_499
+		expect(cache.keys().sort()).toEqual(['date', 'ms', 'token'])
+		time = 1_500
+		expect(cache.has('date')).toBe(false)
+		time = 1_999
+		expect(cache.get<number>('ms')).toBe(2)
+		time = 2_000
+		expect(cache.has('ms')).toBe(false)
+
+		// staleMarginMs counts back from expiresAt.
+		time = 2_900
+		let calls = 0
+		await cache.getOrSet(
+			'token',
+			async () => {
+				calls++
+				return { accessToken: 'u', expiresAt: 9_000 }
+			},
+			{ expiresAt: (value) => value.expiresAt, staleMarginMs: 100 }
+		)
+		expect(calls).toBe(1)
+	})
+
+	test('an expiresAt in the past or an invalid Date stores nothing', async () => {
+		const cache = createCache({ now: () => 1_000 })
+		cache.set('a', 1)
+		cache.set('a', 2, { expiresAt: 999 })
+		cache.set('b', 1, { expiresAt: new Date(Number.NaN) })
+		expect(cache.size).toBe(0)
+		expect(
+			await cache.getOrSet('c', async () => 'v', { expiresAt: new Date(0) })
+		).toBe('v')
+		expect(cache.has('c')).toBe(false)
+	})
+
+	test('ttlMs and expiresAt together throw', async () => {
+		const cache = createCache()
+		expect(() => cache.set('a', 1, { ttlMs: 10, expiresAt: 10 })).toThrow(
+			'ttlMs or expiresAt'
+		)
+		await expect(
+			cache.getOrSet('a', async () => 1, { ttlMs: 10, expiresAt: 10 })
+		).rejects.toThrow('ttlMs or expiresAt')
+		expect(cache.has('a')).toBe(false)
+	})
+
+	test('keys lists live entries only', async () => {
+		let time = 0
+		const cache = createCache({ now: () => time })
+		cache.set('a', 1, { ttlMs: 10 })
+		cache.set('b', 2)
+		const gate = Promise.withResolvers<number>()
+		const pending = cache.getOrSet('pending', () => gate.promise)
+		expect(cache.keys()).toEqual(['a', 'b'])
+		time = 10
+		expect(cache.keys()).toEqual(['b'])
+		gate.resolve(3)
+		await pending
+		expect(cache.keys()).toEqual(['b', 'pending'])
 	})
 
 	test('concurrent getOrSet waiters observe ttlMs(value) errors and filled entries identically', async () => {

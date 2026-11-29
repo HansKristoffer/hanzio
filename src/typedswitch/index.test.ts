@@ -798,6 +798,86 @@ describe('typedSwitch object mode type inference', () => {
 	})
 })
 
+describe('typedSwitch objects with an index signature', () => {
+	// What Zod's `z.looseObject` infers: known keys plus `[key: string]: unknown`.
+	type LooseRow = { kind: 'a' | 'b'; id: string; [key: string]: unknown }
+	type LooseClick = { type: 'click'; x: number; [key: string]: unknown }
+	type LooseScroll = { type: 'scroll'; offset: number; [key: string]: unknown }
+	type LooseEvent = LooseClick | LooseScroll
+
+	test('switches on a known key of a loose object', () => {
+		const row = asType<LooseRow>({ kind: 'b', id: 'r1', extra: true })
+
+		const result = typedSwitch(row, 'kind', {
+			a: (r) => {
+				expectTypeOf(r.kind).toEqualTypeOf<'a'>()
+				return `a:${r.id}`
+			},
+			b: (r) => {
+				expectTypeOf(r.kind).toEqualTypeOf<'b'>()
+				return `b:${r.id}`
+			}
+		})
+
+		expectTypeOf(result).toEqualTypeOf<string>()
+		expect(result).toBe('b:r1')
+	})
+
+	test('narrows a union of loose objects by its discriminant', () => {
+		const event = asType<LooseEvent>({ type: 'scroll', offset: 4, extra: 1 })
+
+		const result = typedSwitch(event, 'type', {
+			click: (e) => {
+				expectTypeOf(e).toEqualTypeOf<LooseClick>()
+				return e.x
+			},
+			scroll: (e) => {
+				expectTypeOf(e).toEqualTypeOf<LooseScroll>()
+				return e.offset
+			}
+		})
+		const partial = typedSwitch(event, 'type', { click: (e) => e.x }, (e) => {
+			expectTypeOf(e).toEqualTypeOf<LooseScroll>()
+			return -e.offset
+		})
+		const grouped = typedSwitch(event, 'type', {
+			...typedSwitchGroup(event, 'type', ['click', 'scroll'], (e) => {
+				expectTypeOf(e).toEqualTypeOf<LooseEvent>()
+				return e.type
+			})
+		})
+
+		expectTypeOf(result).toEqualTypeOf<number>()
+		expect(result).toBe(4)
+		expect(partial).toBe(-4)
+		expect(grouped).toBe('scroll')
+	})
+
+	test('an index signature of discriminants still allows any key', () => {
+		const flags = asType<Record<string, 'on' | 'off'>>({ dark: 'on' })
+
+		const result = typedSwitch(flags, 'dark', {
+			on: () => true,
+			off: () => false
+		})
+
+		expect(result).toBe(true)
+	})
+
+	test('keys only the index signature covers are still rejected', () => {
+		function assertTypeErrors() {
+			const row = asType<LooseRow>({ kind: 'a', id: 'r1' })
+
+			// @ts-expect-error "extra" exists only through the index signature
+			typedSwitch(row, 'extra', {})
+			// @ts-expect-error "c" is not a value of the "kind" discriminant
+			typedSwitch(row, 'kind', { a: () => 1, c: () => 2 })
+		}
+
+		expect(assertTypeErrors).toBeDefined()
+	})
+})
+
 describe('typedSwitch exhaustiveness type checking', () => {
 	test('string mode: all cases required when no default provided', () => {
 		type Status = 'a' | 'b' | 'c'

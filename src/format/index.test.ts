@@ -58,6 +58,27 @@ describe('cached formatters', () => {
 		// Consecutive identical call hits MRU fast path
 		expect(getNumberFormat('en-US')).toBe(plain)
 	})
+
+	test('date formatters follow a time zone change at runtime', () => {
+		// `bun test` runs in UTC without setting TZ, so restore the zone it had.
+		const originalTz = new Intl.DateTimeFormat().resolvedOptions().timeZone
+		const date = new Date('2026-01-31T20:00:00Z')
+		try {
+			process.env.TZ = 'UTC'
+			expect(formatDate(date, 'HH:mm', 'en-GB')).toBe('20:00')
+			expect(formatDateTime(date, 'en-GB')).toBe('31 Jan 2026, 20:00')
+			process.env.TZ = 'Asia/Tokyo'
+			expect(formatDate(date, 'HH:mm', 'en-GB')).toBe('05:00')
+			expect(formatDateTime(date, 'en-GB')).toBe('1 Feb 2026, 05:00')
+			expect(formatDateRange(date, date, 'en-GB')).toBe('1 Feb 2026')
+			// An explicit timeZone ignores the default.
+			expect(
+				formatDate(date, { hour: '2-digit', timeZone: 'UTC' }, 'en-GB')
+			).toBe('20')
+		} finally {
+			process.env.TZ = originalTz
+		}
+	})
 })
 
 describe('numbers', () => {
@@ -127,6 +148,22 @@ describe('formatBytes', () => {
 		expect(formatBytes(512.25)).toBe('512 B')
 		expect(formatBytes(512.25, { decimals: 1 })).toBe('512.3 B')
 	})
+
+	test('fixed keeps trailing zeros, grouping: false drops separators', () => {
+		const toFixedStyle = { fixed: true, grouping: false } as const
+		expect(formatBytes(1023, toFixedStyle)).toBe('1023 B')
+		expect(formatBytes(12_900, toFixedStyle)).toBe('13 KB')
+		expect(formatBytes(2 * 1024 ** 2, toFixedStyle)).toBe('2.0 MB')
+		expect(formatBytes(2 * 1024 ** 2, { fixed: true })).toBe('2.0 MB')
+		expect(formatBytes(1024, { decimals: 2, fixed: true })).toBe('1.00 KB')
+		expect(formatBytes(1023.96, { decimals: 1, fixed: true })).toBe('1.0 KB')
+		expect(formatBytes(1024 ** 6, { grouping: false })).toBe('1024 PB')
+		// The default keeps the locale's grouping ('auto'), which skips 4 digits in es-ES.
+		expect(formatBytes(1023, { locale: 'es-ES' })).toBe('1023 B')
+		expect(withLocale('da-DK').formatBytes(2 * 1024 ** 2, toFixedStyle)).toBe(
+			'2,0 MB'
+		)
+	})
 })
 
 describe('durations', () => {
@@ -151,6 +188,13 @@ describe('durations', () => {
 			'1:05:09'
 		)
 		expect(formatClockDuration(DAY + HOUR)).toBe('25:00:00')
+		expect(formatClockDuration(-5 * SECOND)).toBe('0:00')
+	})
+
+	test('formatClockDuration returns empty for non-finite input', () => {
+		expect(formatClockDuration(Number.NaN)).toBe('')
+		expect(formatClockDuration(Number.POSITIVE_INFINITY)).toBe('')
+		expect(formatClockDuration(Number.NEGATIVE_INFINITY)).toBe('')
 	})
 
 	test('formatDuration styles', () => {

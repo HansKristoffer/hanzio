@@ -21,8 +21,11 @@ import {
 ```ts
 export const redis = createManagedRedis({
 	url: () => getSecret('REDIS_URL'),
-	onError: (error, { role, stage, channel }) =>
+	onError: (error, { role, stage, channel }) => {
+		// A connection Bun closed for good; close() on shutdown is not reported.
+		if (stage === 'close') redisClosedTotal.inc({ role })
 		captureException(error, 'redis', { role, stage, channel })
+	}
 })
 
 await redis.getClient().set('key', 'value')
@@ -47,15 +50,23 @@ redis.close() // on shutdown
   export const redis = createManagedRedis({
   	url: () => getSecret('REDIS_URL'),
   	offlineQueue: false,
-  	commandTimeoutMs: 500
+  	commandTimeoutMs: 500,
+  	failFastMs: 3_000
   })
 
   // Rejects with RedisUnavailableError after 500ms, connecting included.
   const cached = await redis.send('GET', [`session:${id}`])
   ```
 
-  `offlineQueue` applies to the command connection only; the subscriber keeps
-  its queue. `commandTimeoutMs` bounds `send` only, not calls on `getClient()`.
+  `send` waits for the connection inside that budget, so the first command
+  after startup or a reconnect does not fail at once, and a command that timed
+  out before the connection opened is never sent. With `failFastMs`, one
+  timeout makes the following sends reject at once for that long, so a request
+  pays the timeout once per outage, while a background `PING` ends the wait as
+  soon as Redis answers. `offlineQueue` applies to the
+  command connection only; the subscriber keeps its queue. `commandTimeoutMs`
+  bounds `send` only: a call on `getClient()` fails at once while the
+  connection is closed.
 - `subscribe` shares one Redis `SUBSCRIBE` per channel, however many handlers
   listen. The channel is unsubscribed when its last handler leaves. After a
   reconnect, or a replaced subscriber connection, every channel is subscribed

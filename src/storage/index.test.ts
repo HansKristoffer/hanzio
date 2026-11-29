@@ -6,6 +6,7 @@ import {
 	createAsyncStorageItem,
 	createMemoryStorage,
 	createStorageItem,
+	rawStringCodec,
 	type StorageItem,
 	type SyncStorageLike
 } from '.'
@@ -220,6 +221,112 @@ describe('createStorageItem', () => {
 		item.set(undefined)
 		expect(storage.getItem('draft')).toBeNull()
 		expect(item.get()).toBeUndefined()
+	})
+})
+
+describe('createStorageItem storage option', () => {
+	test('works with only getItem and setItem; remove stores the fallback', () => {
+		const map = new Map<string, string>()
+		const storage = {
+			getItem: (key: string) => map.get(key) ?? null,
+			setItem: (key: string, value: string) => {
+				map.set(key, value)
+			}
+		}
+		const item = createStorageItem({ key: 'ids', fallback: [0], storage })
+		item.set([1, 2])
+		expect(map.get('ids')).toBe('[1,2]')
+		item.remove()
+		expect(map.get('ids')).toBe('[0]')
+		expect(item.get()).toEqual([0])
+
+		// A value that serializes to nothing also stores the fallback.
+		const draft = createStorageItem<string | undefined>({
+			key: 'draft',
+			fallback: undefined,
+			storage
+		})
+		draft.set('x')
+		draft.set(undefined)
+		expect(draft.get()).toBeUndefined()
+		expect(map.get('draft')).toBe('"x"')
+	})
+
+	test('storage: null keeps the value in memory for this item only', () => {
+		const a = createStorageItem({ key: 'k', fallback: 0, storage: null })
+		const b = createStorageItem({ key: 'k', fallback: 0, storage: null })
+		a.set(5)
+		expect(a.get()).toBe(5)
+		expect(b.get()).toBe(0)
+		a.remove()
+		expect(a.get()).toBe(0)
+		expect(a.subscribe(() => {})).toBeInstanceOf(Function)
+	})
+
+	test('a storage function is read on each access; throwing means no storage', () => {
+		const storage = createMemoryStorage()
+		let available = false
+		let reads = 0
+		const item = createStorageItem({
+			key: 'k',
+			fallback: 'none',
+			storage: () => {
+				reads += 1
+				if (!available) throw new Error('SecurityError')
+				return storage
+			}
+		})
+		expect(reads).toBe(0)
+		expect(item.get()).toBe('none')
+		item.set('memory')
+		expect(item.get()).toBe('memory')
+		expect(storage.getItem('k')).toBeNull()
+
+		available = true
+		item.set('stored')
+		expect(storage.getItem('k')).toBe('"stored"')
+		expect(item.get()).toBe('stored')
+		expect(reads).toBeGreaterThan(0)
+
+		const missing = createStorageItem({
+			key: 'k',
+			fallback: 'none',
+			// e.g. `() => sessionStorage` outside a browser: a ReferenceError.
+			storage: () => null
+		})
+		missing.set('memory')
+		expect(missing.get()).toBe('memory')
+	})
+
+	test('rawStringCodec stores strings as they are', () => {
+		const storage = createMemoryStorage()
+		storage.setItem('theme', 'dark')
+		const theme = createStorageItem({
+			key: 'theme',
+			fallback: 'light',
+			storage,
+			...rawStringCodec,
+			parse: (raw: unknown) => (raw === 'dark' ? 'dark' : 'light')
+		})
+		expectTypeOf(theme).toEqualTypeOf<StorageItem<'light' | 'dark'>>()
+		expect(theme.get()).toBe('dark')
+		theme.set('light')
+		expect(storage.getItem('theme')).toBe('light')
+
+		storage.setItem('locale', 'not json {')
+		const locale = createStorageItem({
+			key: 'locale',
+			fallback: 'en',
+			storage,
+			...rawStringCodec
+		})
+		expect(locale.get()).toBe('not json {')
+
+		const _typeCheck = () => {
+			// @ts-expect-error rawStringCodec only serializes strings
+			createStorageItem({ key: 'n', fallback: 1, ...rawStringCodec })
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })
 

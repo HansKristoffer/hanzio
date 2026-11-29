@@ -164,8 +164,10 @@ export function slugify(value: string, options: SlugifyOptions = {}): string {
 
 /**
  * JSON.stringify with sorted object keys, so `{ a, b }` and `{ b, a }` produce
- * the same string. Also encodes values JSON drops or rejects: `bigint`,
- * `Map` and `Set`. Use it for cache and dedupe keys.
+ * the same string. Use it for cache and dedupe keys. Unlike JSON, a `Map` is
+ * `{"$map":[…entries]}`, a `Set` is `{"$set":[…values]}` (both in insertion
+ * order), a `bigint` is `"10n"`, and top-level `undefined`, functions and
+ * symbols return the string `'undefined'`.
  */
 export function stableStringify(value: unknown): string {
 	if (value === null) return 'null'
@@ -208,9 +210,10 @@ export function stableStringify(value: unknown): string {
 
 /**
  * Cuts text to at most `maxLength` user-visible characters, ellipsis included.
- * Never splits an emoji or accented letter, and drops whitespace before the
- * ellipsis. With `wordBoundary`, cuts at the last space unless that would leave
- * nothing.
+ * With `countEllipsis: false`, keeps up to `maxLength` characters of text and
+ * appends the ellipsis after them. Never splits an emoji or accented letter,
+ * and drops whitespace before the ellipsis. With `wordBoundary`, cuts at the
+ * last space unless that would leave nothing.
  */
 export function truncate(
 	text: string,
@@ -218,6 +221,7 @@ export function truncate(
 	options: {
 		ellipsis?: string | undefined
 		wordBoundary?: boolean | undefined
+		countEllipsis?: boolean | undefined
 	} = {}
 ): string {
 	if (!(maxLength > 0)) return ''
@@ -225,13 +229,16 @@ export function truncate(
 	const limit = Math.floor(maxLength)
 	if (limit <= 0) return ''
 
-	const { ellipsis = '…', wordBoundary = false } = options
+	const { ellipsis = '…', wordBoundary = false, countEllipsis = true } = options
 	const characters = takeGraphemes(text, limit + 1)
 	if (characters.length <= limit) return text
 
-	const ellipsisCharacters = takeGraphemes(ellipsis, limit + 1)
-	const room = limit - ellipsisCharacters.length
-	if (room <= 0) return ellipsisCharacters.slice(0, limit).join('')
+	let room = limit
+	if (countEllipsis) {
+		const ellipsisCharacters = takeGraphemes(ellipsis, limit + 1)
+		room -= ellipsisCharacters.length
+		if (room <= 0) return ellipsisCharacters.slice(0, limit).join('')
+	}
 
 	let cut = characters.slice(0, room).join('')
 	if (wordBoundary && !/^\s/.test(characters[room] ?? '')) {
@@ -409,8 +416,13 @@ function safeDecodeURIComponent(value: string): string {
 
 const HTML_ESCAPE_PATTERN = /[&<>"']/g
 
-/** Escapes `& < > " '` for HTML or XML text and attribute values. */
-export function escapeHtml(text: string): string {
+/**
+ * Escapes `& < > " '` for HTML or XML text and attribute values. `null` and
+ * `undefined` render as `''`, like a missing value in a template; anything
+ * else goes through `String()`.
+ */
+export function escapeHtml(value: unknown): string {
+	const text = value == null ? '' : String(value)
 	return text.replace(HTML_ESCAPE_PATTERN, (char) => {
 		switch (char) {
 			case '&':

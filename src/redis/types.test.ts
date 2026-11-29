@@ -112,6 +112,7 @@ describe('redis types', () => {
 				onError: undefined,
 				createClient: undefined,
 				commandTimeoutMs: undefined,
+				failFastMs: undefined,
 				offlineQueue: undefined
 			}
 			const redis = createManagedRedis(options)

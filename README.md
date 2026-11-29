@@ -51,7 +51,7 @@ subpath export:
 | `hanzio/format` | Cached `Intl` formatters: numbers, currency, bytes, durations, dates, relative time ([docs](src/format/README.md)) |
 | `hanzio/format/phone` | Phone numbers as people read them; needs `libphonenumber-js` ([docs](src/format/README.md#phone-numbers)) |
 | `hanzio/crypto` | Web Crypto helpers: constant-time compare, HMAC/webhook verification, sealing, tokens ([docs](src/crypto/README.md)) |
-| `hanzio/crypto/node` | Synchronous sealing on `node:crypto`, same envelope as `hanzio/crypto` ([docs](src/crypto/README.md#synchronous-sealing-hanziocryptonode)) |
+| `hanzio/crypto/node` | Synchronous SHA-256, HMAC and sealing on `node:crypto`, same output as `hanzio/crypto` ([docs](src/crypto/README.md#synchronous-helpers-hanziocryptonode)) |
 | `hanzio/storage` | Typed localStorage/AsyncStorage items that never throw ([docs](src/storage/README.md)) |
 | `hanzio/i18n` | Typed `{placeholder}` interpolation, translators, `TypedTranslate` and locale registries ([docs](src/i18n/README.md)) |
 | `hanzio/i18n/vue` | vue-i18n setup with locale persistence and a typed composer ([docs](src/i18n/README.md#vue-i18n)) |
@@ -92,8 +92,8 @@ Root entry (`hanzio`):
   regenerate any you stored.
 - `stripEmoji` removes whole emoji sequences (keycaps, subdivision flags) and
   keeps zero-width joiners in non-emoji text such as Arabic and Indic scripts.
-- `promiseTimeout` rejects with a `RangeError` when `ms` is negative or not
-  finite.
+- `promiseTimeout` rejects with a `RangeError` when `ms` is NaN or infinite.
+  A negative `ms` resolves right away.
 - `clamp` throws a `RangeError` when `min > max` instead of returning `max`.
 - `addPeriod`, `getPeriod` and `getPreviousReportPeriod` throw a `RangeError`
   for an invalid `Date`, a non-integer `n`/`offset`, or an unknown period
@@ -265,9 +265,13 @@ const diff = findArrayDifferenceByKey(
 // diff.new: [id 2], diff.update: [id 1], diff.unchanged: [id 3], diff.delete: []
 ```
 
-`getUniqueValues` keeps the first unique value, comparing with
-`stableStringify` (object key order doesn't matter). `getUniqueValuesByKey`
-keeps the first item per key name or key function.
+`getUniqueValues` keeps the first unique value. Primitives compare with
+`===` (with `NaN` equal to itself), but objects, arrays, `Map`s and `Set`s
+compare by value through `stableStringify`, not by reference: key order and
+class don't matter, properties JSON drops (`undefined`, functions) are
+ignored, and `Map`/`Set` entry order does matter. For reference identity use
+`[...new Set(array)]`. `getUniqueValuesByKey` keeps the first item per key
+name or key function.
 
 ```ts
 import { getUniqueValues, getUniqueValuesByKey } from 'hanzio'
@@ -304,6 +308,22 @@ const items = [
 const byType = groupBy(items, 'type') // Partial<Record<'fruit' | 'veg', …[]>>
 const byName = keyBy(items, 'name') // Partial<Record<'apple' | 'carrot', …>>
 const counts = countBy(items, 'type') // { fruit: 1, veg: 1 }
+```
+
+The results are plain objects, so they behave like objects: integer-like keys
+(`'2'`, `'10'`) come first in ascending order, `null` becomes the key
+`'null'`, and looking up a key with no group, such as `byId['constructor']`,
+reads the inherited `Object.prototype` property. When keys are ids or user
+data, use `groupByMap` and `countByMap`. They return a `Map` in first-seen
+order, accept any key including `null` and `undefined`, and their values are
+never `undefined` when you iterate.
+
+```ts
+import { countByMap, groupByMap } from 'hanzio'
+
+const byParent = groupByMap(comments, 'parentId') // Map<string | null, Comment[]>
+for (const [parentId, replies] of byParent) {}
+const votes = countByMap(ballots, (ballot) => ballot.choice).get('yes') ?? 0
 ```
 
 `sumBy`, `sortBy` and `range` cover common list maths. `sortBy` is stable,
@@ -355,13 +375,20 @@ const id = generateId({ page: 1, filters: ['active'] })
 const strongId = await sha256Id({ page: 1 }, 24)
 ```
 
-`stableStringify` is `JSON.stringify` with sorted keys plus `Map`, `Set` and
-`bigint` support. Use it for cache and dedupe keys.
+`stableStringify` is `JSON.stringify` with sorted object keys, for cache and
+dedupe keys. It differs from `JSON.stringify` in four places: a `Map` becomes
+`{"$map":[[key,value],…]}` and a `Set` becomes `{"$set":[…]}`, both in
+insertion order (JSON gives `{}`); a `bigint` becomes the string `"10n"`
+(JSON throws); and top-level `undefined`, functions and symbols return the
+string `'undefined'` (JSON returns `undefined`). Everything else follows JSON,
+so `undefined` properties are dropped and `NaN` becomes `null`.
 
 ```ts
 import { stableStringify } from 'hanzio'
 
 stableStringify({ b: 1, a: 2 }) === stableStringify({ a: 2, b: 1 }) // true
+stableStringify(new Map([['a', 1]])) // '{"$map":[["a",1]]}'
+stableStringify(undefined) // 'undefined'
 ```
 
 `slugify` normalizes text for URL slugs.
@@ -374,14 +401,17 @@ slugify('Hello World', { separator: '_', maxLength: 8 }) // "hello_wo"
 ```
 
 `truncate` cuts to a length that includes the ellipsis, never splits emoji,
-and can stop at a word boundary. `normalizeWhitespace` collapses whitespace
-runs (including non-breaking spaces).
+and can stop at a word boundary. Pass `countEllipsis: false` to keep
+`maxLength` characters of text and add the ellipsis after them.
+`normalizeWhitespace` collapses whitespace runs (including non-breaking
+spaces).
 
 ```ts
 import { normalizeWhitespace, truncate } from 'hanzio'
 
 truncate('Hello wonderful world', 12) // "Hello wonde…"
 truncate('Hello wonderful world', 12, { wordBoundary: true }) // "Hello…"
+truncate('Hello wonderful world', 12, { countEllipsis: false }) // "Hello wonder…"
 normalizeWhitespace('  a \n\t b  ') // "a b"
 ```
 
@@ -407,9 +437,10 @@ if (parsed.ok) parsed.data
 new RegExp(`\\b${escapeRegExp(term)}\\b`, 'i')
 ```
 
-`escapeHtml` escapes text for HTML. `stripEmoji` removes emoji from text that
-is spoken, tidying the spaces they leave. `fileExtension` reads a lowercased
-extension, or `undefined`.
+`escapeHtml` escapes any value for HTML: `null` and `undefined` become `''`,
+everything else goes through `String()`. `stripEmoji` removes emoji from text
+that is spoken, tidying the spaces they leave. `fileExtension` reads a
+lowercased extension, or `undefined`.
 
 ```ts
 import { escapeHtml, fileExtension, stripEmoji } from 'hanzio'
@@ -456,21 +487,28 @@ const data = await retry(() => fetchReport(), {
 })
 ```
 
-`withTimeout` rejects with `PromiseTimeoutError` after a deadline. Pass a
-function to receive a signal that aborts on timeout.
+`promiseTimeout` and `withTimeout` are easy to mix up. `promiseTimeout` is a
+sleep: it resolves after the delay, or right away when the delay is negative,
+so `deadline - Date.now()` needs no clamp. `withTimeout` is a deadline: it
+settles like your work, or rejects with `PromiseTimeoutError` if the work takes
+too long. Pass it a function to receive a signal that aborts on timeout.
 
 ```ts
-import { withTimeout } from 'hanzio'
+import { promiseTimeout, withTimeout } from 'hanzio'
 
+await promiseTimeout(250, { signal })
 const res = await withTimeout((signal) => fetch(url, { signal }), 5_000)
 ```
 
-`pMap` maps with bounded concurrency and keeps input order.
+`pMap` maps with bounded concurrency and keeps input order. The first failure
+stops it from starting more items. Pass `stopOnError: false` to run every item
+and reject at the end with an `AggregateError` of all failures.
 
 ```ts
 import { pMap } from 'hanzio'
 
 const users = await pMap(ids, (id) => fetchUser(id), { concurrency: 4 })
+await pMap(webhooks, (hook) => deliver(hook), { stopOnError: false })
 ```
 
 `createTaskPool` bounds work that arrives over time, such as pages a crawler
@@ -486,15 +524,13 @@ for await (const page of discoverPages(signal)) void pool.run(() => scrape(page,
 await pool.drain()
 ```
 
-`promiseTimeout` resolves after a delay (and rejects early if its signal
-aborts). `backgroundPromise` runs async work and reports success or failure
-through hooks (a synchronous throw from the factory also reaches `onError`);
+`backgroundPromise` runs async work and reports success or failure through
+hooks (a synchronous throw from the factory also reaches `onError`);
 `backgroundPromiseSync` schedules it in a microtask.
 
 ```ts
-import { backgroundPromise, promiseTimeout } from 'hanzio'
+import { backgroundPromise } from 'hanzio'
 
-await promiseTimeout(250, { signal })
 backgroundPromise(() => syncAnalytics(), {
 	onError: (error) => console.error(error)
 })
@@ -531,7 +567,9 @@ const result = await raceAbort(sdkCallWithoutSignalSupport(), signal)
 ```
 
 `createLatestGuard` ignores results from outdated async calls (e.g. a search
-box where an old request resolves after a newer one).
+box where an old request resolves after a newer one). `next()` starts a new
+generation and returns its token; `current()` reads the latest token without
+advancing it.
 
 ```ts
 import { createLatestGuard } from 'hanzio'
@@ -580,16 +618,20 @@ import { createCache } from 'hanzio'
 const tokens = createCache<string>({ defaultTtlMs: 50 * 60_000, maxEntries: 100 })
 const token = await tokens.getOrSet('auth', () => login())
 tokens.delete('auth')
+tokens.keys() // keys of entries that haven't expired
 ```
 
-For token-style entries, `ttlMs` can be computed from the value and
+For token-style entries, compute the expiry from the value: `ttlMs` for a
+relative lifetime, or `expiresAt` for an absolute one (a `Date` or epoch ms).
 `staleMarginMs` refreshes the entry early (`get` still returns the old value
-until it really expires).
+until it really expires). An expiry that is already past (a zero, negative or
+NaN `ttlMs`, or a past `expiresAt`) caches nothing, and `getOrSet` still
+returns the value.
 
 ```ts
-const tokens = createCache<{ accessToken: string; expiresIn: number }>()
+const tokens = createCache<{ accessToken: string; expiresAt: string }>()
 const token = await tokens.getOrSet('shopify', fetchAccessToken, {
-	ttlMs: (token) => token.expiresIn * 1000,
+	expiresAt: (token) => new Date(token.expiresAt),
 	staleMarginMs: 60_000
 })
 ```
@@ -828,16 +870,19 @@ parseRetryAfter(response.headers.get('retry-after')) // ms | undefined
 
 `linearRegression` fits a least-squares line and returns `slope`,
 `intercept`, `r2` and `fitted` values; `linearRegressionTrend` returns just the
-fitted values. `clamp`, `lerp` and `normalize` cover common scaling.
+fitted values. `clamp`, `lerp` and `normalize` cover common scaling. `sum`
+adds up numbers (or any iterable of them) and, like `sumBy`, counts
+`null`/`undefined` as 0.
 
 ```ts
-import { clamp, linearRegression, normalize } from 'hanzio'
+import { clamp, linearRegression, normalize, sum } from 'hanzio'
 
 const fit = linearRegression([1, 3, 5])
 // { slope: 2, intercept: 1, r2: 1, fitted: [1, 3, 5] }
 clamp(12, 0, 10) // 10
 clamp(1, 10, 0) // throws RangeError: min is greater than max
 normalize(15, 10, 20) // 0.5
+sum([1, 2, null]) // 3
 ```
 
 ### Color
@@ -878,9 +923,11 @@ const avatarColor = pickFromPalette(user.id, AVATAR_COLORS)
 
 ### Errors and assertions
 
-`getErrorMessage` and `toError` normalize `unknown` catch values. `must` and
-`invariant` replace "if missing, throw" blocks and non-null assertions; they
-throw `InvariantError`, or your own error when you pass a function.
+`getErrorMessage` and `toError` normalize `unknown` catch values. `toError`
+keeps the original value as `cause`; pass `cause: false` when the error goes
+to a tracker and that value is large or private. `must` and `invariant`
+replace "if missing, throw" blocks and non-null assertions; they throw
+`InvariantError`, or your own error when you pass a function.
 
 ```ts
 import { getErrorMessage, invariant, must, toError } from 'hanzio'
@@ -889,6 +936,7 @@ try {
 	await sync()
 } catch (error) {
 	log.error(getErrorMessage(error, 'Sync failed'))
+	posthog.captureException(toError(error, { prefix: 'sync', cause: false }))
 	throw toError(error, 'sync')
 }
 
@@ -936,10 +984,12 @@ import {
 	recordFromKeys,
 	setAtPath,
 	typedEntries,
-	typedKeys
+	typedKeys,
+	typedKeysNonEmpty
 } from 'hanzio'
 
 for (const key of typedKeys(config)) config[key]
+const role = z.enum(typedKeysNonEmpty(ROLE_LABELS)) // needs [K, ...K[]]
 for (const [key, value] of typedEntries(config)) {}
 const enabled = recordFromKeys(FEATURES, (feature) => false) // Record<Feature, boolean>
 const publicUser = omit(user, ['passwordHash'])

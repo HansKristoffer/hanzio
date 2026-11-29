@@ -8,7 +8,8 @@ import {
 	setAtPath,
 	typedEntries,
 	typedFromEntries,
-	typedKeys
+	typedKeys,
+	typedKeysNonEmpty
 } from '.'
 
 describe('typed object helpers', () => {
@@ -43,6 +44,38 @@ describe('typed object helpers', () => {
 		const brandedEntries: [UserId, number][] = typedEntries(branded)
 		expect(brandedKeys).toEqual(['u1' as UserId])
 		expect(brandedEntries).toEqual([['u1' as UserId, 1]])
+	})
+
+	test('typedKeysNonEmpty returns a non-empty tuple for objects with a required key', () => {
+		const roles = { admin: 'Admin', member: 'Member' } as const
+		const keys: ['admin' | 'member', ...('admin' | 'member')[]] =
+			typedKeysNonEmpty(roles)
+		expect(keys).toEqual(['admin', 'member'])
+		const first: 'admin' | 'member' = keys[0]
+		expect(first).toBe('admin')
+
+		const mixed: { id: number; note?: string } = { id: 1 }
+		const mixedKeys: ['id' | 'note', ...('id' | 'note')[]] =
+			typedKeysNonEmpty(mixed)
+		expect(mixedKeys).toEqual(['id'])
+
+		// typedKeys keeps returning a plain array, so it can be reassigned to [].
+		let plain = typedKeys(roles)
+		plain = []
+		expect(plain).toEqual([])
+
+		expect(() =>
+			typedKeysNonEmpty(Object.create({ inherited: 1 }) as { inherited: 1 })
+		).toThrow('at least one own enumerable key')
+
+		function _rejectsPossiblyEmptyObjects() {
+			// @ts-expect-error a Record<string, …> may be empty
+			typedKeysNonEmpty({} as Record<string, number>)
+			// @ts-expect-error every key is optional
+			typedKeysNonEmpty({} as { a?: number })
+			// @ts-expect-error no keys
+			typedKeysNonEmpty({})
+		}
 	})
 
 	test('typedFromEntries and recordFromKeys build records', () => {

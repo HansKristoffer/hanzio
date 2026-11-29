@@ -146,10 +146,20 @@ describe('promise utilities', () => {
 		expect(typeof _typeCheck).toBe('function')
 	})
 
-	test('promiseTimeout rejects negative or non-finite ms with a RangeError', async () => {
-		await expect(promiseTimeout(-1)).rejects.toThrow(RangeError)
-		await expect(promiseTimeout(-1)).rejects.toThrow('got -1')
+	test('promiseTimeout resolves right away for a deadline already past', async () => {
+		const deadline = Date.now() - 1000
+		await expect(promiseTimeout(deadline - Date.now())).resolves.toBeUndefined()
+		await expect(
+			promiseTimeout(-1, { signal: new AbortController().signal })
+		).resolves.toBeUndefined()
+	})
+
+	test('promiseTimeout rejects non-finite ms with a RangeError', async () => {
+		await expect(promiseTimeout(Number.NaN)).rejects.toThrow(RangeError)
 		await expect(promiseTimeout(Number.NaN)).rejects.toThrow('got NaN')
+		await expect(promiseTimeout(Number.NEGATIVE_INFINITY)).rejects.toThrow(
+			'got -Infinity'
+		)
 		await expect(
 			promiseTimeout(Number.POSITIVE_INFINITY, {
 				signal: new AbortController().signal
@@ -354,6 +364,18 @@ describe('promise utilities', () => {
 		).rejects.toThrow('current')
 	})
 
+	test('createLatestGuard current() reads the token without advancing it', () => {
+		const guard = createLatestGuard()
+		expect(guard.current()).toBe(0)
+		const token = guard.next()
+		expect(guard.current()).toBe(token)
+		expect(guard.current()).toBe(token)
+		expect(guard.isCurrent(token)).toBe(true)
+		guard.invalidate()
+		expect(guard.isCurrent(token)).toBe(false)
+		expect(guard.current()).not.toBe(token)
+	})
+
 	test('createLatestGuard treats token 0 as stale before next()', () => {
 		const guard = createLatestGuard()
 		expect(guard.isCurrent(0)).toBe(false)
@@ -390,6 +412,48 @@ describe('promise utilities', () => {
 		gate.resolve()
 		await promiseTimeout(5)
 		expect(started).toEqual([0, 1])
+	})
+
+	test('pMap with stopOnError: false runs every item and rejects with an AggregateError', async () => {
+		const started: number[] = []
+		const error = await pMap(
+			[0, 1, 2, 3, 4],
+			async (item) => {
+				started.push(item)
+				await promiseTimeout(item === 3 ? 0 : 2)
+				if (item === 1 || item === 3) throw new Error(`boom ${item}`)
+				return item
+			},
+			{ concurrency: 2, stopOnError: false }
+		).catch((reason: unknown) => reason)
+
+		expect(started).toEqual([0, 1, 2, 3, 4])
+		expect(error).toBeInstanceOf(AggregateError)
+		expect((error as AggregateError).message).toBe('2 of 5 items failed')
+		expect(
+			(error as AggregateError).errors.map((e: Error) => e.message)
+		).toEqual(['boom 1', 'boom 3'])
+
+		await expect(
+			pMap([1, 2], async (n) => n * 2, { stopOnError: false })
+		).resolves.toEqual([2, 4])
+	})
+
+	test('pMap with stopOnError: false still stops on abort', async () => {
+		const controller = new AbortController()
+		const started: number[] = []
+		await expect(
+			pMap(
+				[0, 1, 2, 3],
+				async (item) => {
+					started.push(item)
+					if (item === 0) controller.abort(new Error('cancelled'))
+					throw new Error(`boom ${item}`)
+				},
+				{ concurrency: 1, stopOnError: false, signal: controller.signal }
+			)
+		).rejects.toThrow('cancelled')
+		expect(started).toEqual([0])
 	})
 
 	test('retry validates retries, short-circuits on abort in catch, and uses 0-based fn vs 1-based hooks', async () => {
@@ -613,7 +677,8 @@ describe('promise utilities', () => {
 
 			const mapped: string[] = await pMap([1, 2], (n) => String(n), {
 				concurrency: undefined,
-				signal: undefined
+				signal: undefined,
+				stopOnError: false
 			})
 			// @ts-expect-error pMap preserves mapped element type
 			const _mappedBad: number[] = mapped

@@ -174,7 +174,9 @@ export function getRetryDelay(params: {
 
 	const delayMs =
 		typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay
-	return Math.min(delayMs, maxDelay)
+	// A user function can return a negative or NaN delay; retry right away
+	// instead of letting the sleep reject.
+	return Number.isNaN(delayMs) ? 0 : Math.min(Math.max(0, delayMs), maxDelay)
 }
 
 type MakeRequestArgs<TValidated> = {

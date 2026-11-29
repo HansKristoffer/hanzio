@@ -32,6 +32,34 @@ export function typedKeys<T extends object>(object: T): ObjectKey<T>[] {
 	return Object.keys(object) as ObjectKey<T>[]
 }
 
+// String and numeric keys a value of `T` always has, so `Object.keys` can't
+// be empty. Index-signature and optional keys don't count.
+type RequiredObjectKey<T> = {
+	// biome-ignore lint/complexity/noBannedTypes: Empty-object assignability detects optional and index signature keys.
+	[K in keyof T]-?: {} extends Pick<T, K> ? never : K
+}[keyof T] &
+	(string | number)
+
+/**
+ * `typedKeys` as a non-empty tuple, for APIs such as `z.enum` that need one.
+ * Only accepts objects with at least one required key, and throws when the
+ * object has no own enumerable keys at runtime.
+ */
+export function typedKeysNonEmpty<T extends object>(
+	object: T &
+		([RequiredObjectKey<T>] extends [never]
+			? { 'typedKeysNonEmpty needs an object with a required key': never }
+			: unknown)
+): [ObjectKey<T>, ...ObjectKey<T>[]] {
+	const keys = Object.keys(object)
+	if (keys.length === 0) {
+		throw new Error(
+			'typedKeysNonEmpty expects an object with at least one own enumerable key, got none'
+		)
+	}
+	return keys as [ObjectKey<T>, ...ObjectKey<T>[]]
+}
+
 /** `Object.entries` typed as `[key, value]` pairs per key. */
 export function typedEntries<T extends object>(object: T): ObjectEntry<T>[] {
 	return Object.entries(object) as ObjectEntry<T>[]

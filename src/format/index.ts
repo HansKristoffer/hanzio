@@ -29,16 +29,19 @@ function optionsKey(options: object | undefined): string {
 }
 
 // ponytail: one LRU per formatter kind, 100 entries each; raise if an app
-// really cycles through more (locale, options) pairs than that.
+// really cycles through more (locale, options) pairs than that. `scope` adds
+// state outside the arguments that the formatter bakes in at creation.
 function memoize<O extends object, F>(
-	create: (locale: string, options?: O) => F
+	create: (locale: string, options?: O) => F,
+	scope?: (options?: O) => string
 ): (locale: string, options?: O) => F {
 	const cache = new Map<string, F>()
 	let lastKey: string | undefined
 	let lastValue: F | undefined
 	return (locale, options) => {
 		const optsKey = optionsKey(options)
-		const key = optsKey ? `${locale}\0${optsKey}` : locale
+		let key = optsKey ? `${locale}\0${optsKey}` : locale
+		if (scope) key += `\0@${scope(options)}`
 		if (key === lastKey) return lastValue as F
 		let formatter = cache.get(key)
 		if (formatter !== undefined) {
@@ -63,10 +66,30 @@ export const getNumberFormat = /* @__PURE__ */ memoize(
 		new Intl.NumberFormat(locale, options)
 )
 
-/** Cached `Intl.DateTimeFormat`, one instance per (locale, options). */
+let janRef: Date | undefined
+let julRef: Date | undefined
+
+// A formatter without `timeZone` keeps the default zone it was created in, and
+// that default changes when a server or test sets `process.env.TZ` at runtime.
+// The zone's winter and summer offsets name it closely enough to tell cached
+// formatters apart, for a few nanoseconds instead of a `resolvedOptions()`.
+function defaultZoneKey(options?: Intl.DateTimeFormatOptions): string {
+	if (options?.timeZone !== undefined) return ''
+	if (!janRef) {
+		janRef = new Date(1767225600000) // 2026-01-01T00:00:00Z
+		julRef = new Date(1782864000000) // 2026-07-01T00:00:00Z
+	}
+	return `${janRef.getTimezoneOffset()},${julRef!.getTimezoneOffset()}`
+}
+
+/**
+ * Cached `Intl.DateTimeFormat`, one instance per (locale, options), and per
+ * default time zone when `options` has no `timeZone`.
+ */
 export const getDateTimeFormat = /* @__PURE__ */ memoize(
 	(locale, options?: Intl.DateTimeFormatOptions) =>
-		new Intl.DateTimeFormat(locale, options)
+		new Intl.DateTimeFormat(locale, options),
+	defaultZoneKey
 )
 
 /** Cached `Intl.RelativeTimeFormat`, one instance per (locale, options). */
@@ -172,6 +195,10 @@ export type FormatBytesOptions = {
 	locale?: string | undefined
 	/** Fraction digits (trailing zeros dropped). Default 0 for KB, 1 above. */
 	decimals?: number | undefined
+	/** Keep trailing zeros, like `toFixed`: `"2.0 MB"`. Default `false`. */
+	fixed?: boolean | undefined
+	/** `false` drops the thousands separator: `"1023 B"`, not `"1,023 B"`. */
+	grouping?: boolean | undefined
 	/** 1 KB = 1024 B when true (default), 1000 B when false. */
 	binary?: boolean | undefined
 }
@@ -187,7 +214,13 @@ export function formatBytes(
 	options: FormatBytesOptions = {}
 ): string {
 	if (!Number.isFinite(bytes)) return ''
-	const { locale = 'en-US', decimals, binary = true } = options
+	const {
+		locale = 'en-US',
+		decimals,
+		fixed = false,
+		grouping = true,
+		binary = true
+	} = options
 	const base = binary ? 1024 : 1000
 	const last = BYTE_UNITS.length - 1
 	let exponent = 0
@@ -201,9 +234,15 @@ export function formatBytes(
 		Math.round((Math.abs(bytes) / base ** exponent) * rounding) / rounding
 	if (rounded >= base && exponent < last) exponent++
 	const scaled = bytes === 0 ? 0 : bytes / base ** exponent
-	const value = formatNumber(scaled, locale, {
-		maximumFractionDigits: digitsAt(exponent)
-	})
+	const digits = digitsAt(exponent)
+	// Only non-default keys, so the default output (and cache key) is unchanged:
+	// `useGrouping: true` would differ from the locale's own 'auto' in es-ES.
+	const numberOptions: Intl.NumberFormatOptions = {
+		maximumFractionDigits: digits
+	}
+	if (fixed) numberOptions.minimumFractionDigits = digits
+	if (!grouping) numberOptions.useGrouping = false
+	const value = formatNumber(scaled, locale, numberOptions)
 	return `${value} ${BYTE_UNITS[exponent]}`
 }
 
@@ -234,8 +273,13 @@ export function splitDuration(ms: number): DurationParts {
 	}
 }
 
-/** Stopwatch style: `"1:05:09"` from an hour up, `"5:09"` below. */
+/**
+ * Stopwatch style: `"1:05:09"` from an hour up, `"5:09"` below. Negative input
+ * is `"0:00"`; NaN and Infinity return `''`, like the other formatters, so a
+ * broken timer shows up as missing (`|| EM_DASH`) instead of a real zero.
+ */
 export function formatClockDuration(ms: number): string {
+	if (!Number.isFinite(ms)) return ''
 	const { days, hours, minutes, seconds } = splitDuration(ms)
 	const totalHours = days * 24 + hours
 	const pad = (n: number) => String(n).padStart(2, '0')

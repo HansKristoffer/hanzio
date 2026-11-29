@@ -300,8 +300,11 @@ What `check` reports:
   `LABELS[key]`, `x ?? y`), in every locale. `rules.allowCodeShapes` lists the
   exceptions.
 - Translations of two or more words identical to the base value: an untranslated
-  label or sentence. Single words, brands, acronyms, paths and URLs, and
-  `rules.identical.allowKeys` are allowed.
+  label or sentence. Single words, values led by a brand or acronym, values
+  made only of `rules.identical.sharedWords`, and `rules.identical.allowKeys`
+  are allowed. So are values with a link, path or email, and values with a
+  letter outside ASCII (usually a name in an English base); see below to
+  check those too.
 - With `rules.wrongLanguage`: base values written in that language (two marker
   words, or one plus one of its `letters`).
 - With `rules.bannedWords`: `everywhere` words in any catalog, `translations`
@@ -311,14 +314,47 @@ What `check` reports:
 - `sourceRoots`: keys no source file references. Any dotted path in a file
   counts, and `` `prefix.${x}` `` keeps a whole family; `dynamicKeyPrefixes`
   keeps families built from data.
-- `generatedTypes` files that do not match the base catalog.
+- `generatedTypes` files that do not match the base catalog. The message
+  says to run `hanzio-i18n generate`; when a package script wraps the bin,
+  set `generateCommand: 'bun i18n:generate'` to name it there and in the
+  generated file's header.
 - `disjointNamespaces`: catalogs merged into one runtime that share a
   top-level key.
 - `sameValues`: a key two catalogs of a group both have, with different text
   in a locale. i18next's `{{name}}` counts as `{name}`; plural keys
   (`key_one`) compare as written.
 
+The identical-value rule is tuned for an English base and labels that many
+languages share. Tighten it per app:
+
+```ts
+rules: {
+	identical: {
+		// Single words count too: "Save" shipped as "Save" fails.
+		strict: true,
+		// Words every locale writes the same, ignoring case.
+		sharedWords: ['La', 'Sauna', 'Status', 'Video', 'OK'],
+		// Check "Book at lasauna.dk today" by the words around the link.
+		skipNonProse: false,
+		// Check values with æ, ø or å too, e.g. for a Danish base.
+		skipNonAscii: false
+	}
+}
+```
+
 `runtime` also decides plural keys in the generated map: vue-i18n's `a | b`
 messages and i18next's `key_one`/`key_other` (merged into `key`) take a
 `count`. The same checks are available as `validateCatalogs(config, { root })`
-and `writeCatalogTypes(config, { root })`.
+and `writeCatalogTypes(config, { root })`. For a rule of your own,
+`readLocaleMessages` reads a locale's file or area folder the way the check
+does:
+
+```ts
+import { flattenMessages } from 'hanzio/i18n'
+import { readLocaleMessages } from 'hanzio/i18n/check'
+
+for (const catalog of config.catalogs) {
+	const { messages } = readLocaleMessages(catalog, 'da', { root })
+	if (messages) checkCopy(flattenMessages(messages))
+}
+```

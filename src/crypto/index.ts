@@ -15,6 +15,7 @@ export {
 	type HmacVerifyOptions,
 	hmacSign,
 	randomBytes,
+	randomHex,
 	randomToken,
 	type SignatureEncoding,
 	safeEqual,

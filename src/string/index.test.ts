@@ -183,6 +183,22 @@ describe('stableStringify', () => {
 		expect(stableStringify(undefined)).toBe('undefined')
 	})
 
+	test('differs from JSON.stringify only for Map, Set, bigint and top-level undefined', () => {
+		expect(stableStringify(new Map([['a', 1]]))).toBe('{"$map":[["a",1]]}')
+		expect(JSON.stringify(new Map([['a', 1]]))).toBe('{}')
+		expect(stableStringify(new Set([2, 1]))).toBe('{"$set":[2,1]}')
+		expect(stableStringify({ id: 1n })).toBe('{"id":"1n"}')
+		expect(() => JSON.stringify({ id: 1n })).toThrow()
+		expect(stableStringify(undefined)).toBe('undefined')
+		expect(JSON.stringify(undefined)).toBeUndefined()
+
+		const date = new Date(0)
+		expect(stableStringify({ date, gone: undefined, nan: Number.NaN })).toBe(
+			JSON.stringify({ date, nan: null })
+		)
+		expect(stableStringify([undefined])).toBe('[null]')
+	})
+
 	test('fast-paths primitives and handles single-key and __proto__ objects', () => {
 		expect(stableStringify(null)).toBe('null')
 		expect(stableStringify(true)).toBe('true')
@@ -253,6 +269,21 @@ describe('truncate', () => {
 		expect(truncate('  hello world again', 16, { wordBoundary: true })).toBe(
 			'  hello world…'
 		)
+	})
+
+	test('countEllipsis: false keeps maxLength characters and appends the ellipsis', () => {
+		const options = { countEllipsis: false }
+		expect(truncate('hello world', 5, options)).toBe('hello…')
+		expect(truncate('hello world', 6, options)).toBe('hello…')
+		expect(truncate('hello', 5, options)).toBe('hello')
+		expect(truncate('hello world', 2, { ...options, ellipsis: '...' })).toBe(
+			'he...'
+		)
+		expect(truncate('😀😀😀', 2, options)).toBe('😀😀…')
+		expect(
+			truncate('hello world again', 13, { ...options, wordBoundary: true })
+		).toBe('hello world…')
+		expect(truncate('hello', 0, options)).toBe('')
 	})
 
 	test('maxLength smaller than the ellipsis or non-positive/non-finite', () => {
@@ -401,6 +432,15 @@ describe('escapeHtml', () => {
 		expect(escapeHtml(`<a href="x" title='y'>Tom & Jerry</a>`)).toBe(
 			'&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;Tom &amp; Jerry&lt;/a&gt;'
 		)
+	})
+
+	test('renders null and undefined as empty and stringifies other values', () => {
+		expect(escapeHtml(null)).toBe('')
+		expect(escapeHtml(undefined)).toBe('')
+		expect(escapeHtml(0)).toBe('0')
+		expect(escapeHtml(false)).toBe('false')
+		expect(escapeHtml(12n)).toBe('12')
+		expect(escapeHtml({ toString: () => '<b>' })).toBe('&lt;b&gt;')
 	})
 })
 

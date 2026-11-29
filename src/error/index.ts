@@ -25,14 +25,32 @@ export function getErrorMessage(error: unknown, fallback = ''): string {
 	return message || fallback
 }
 
-/** Returns Errors unchanged, wraps anything else; a `prefix` always wraps as `${prefix}: ${message}` (or `prefix` when empty) with `cause`. */
-export function toError(error: unknown, prefix?: string): Error {
+export type ToErrorOptions = {
+	prefix?: string | undefined
+	/**
+	 * Attach the original value as `cause` (default `true`). Turn it off when
+	 * errors go to a tracker and the original value is large or private.
+	 */
+	cause?: boolean | undefined
+}
+
+/**
+ * Returns Errors unchanged and wraps anything else, with the original value
+ * as `cause`. A `prefix` always wraps, as `${prefix}: ${message}` (or just
+ * `prefix` when the message is empty). Pass the prefix alone or in options.
+ */
+export function toError(
+	error: unknown,
+	prefixOrOptions?: string | ToErrorOptions
+): Error {
+	const { prefix, cause = true } =
+		typeof prefixOrOptions === 'string'
+			? { prefix: prefixOrOptions }
+			: (prefixOrOptions ?? {})
 	if (error instanceof Error && !prefix) return error
 	const message = getErrorMessage(error)
-	return new Error(
-		prefix ? (message ? `${prefix}: ${message}` : prefix) : message,
-		{ cause: error }
-	)
+	const text = prefix ? (message ? `${prefix}: ${message}` : prefix) : message
+	return cause ? new Error(text, { cause: error }) : new Error(text)
 }
 
 function fail(

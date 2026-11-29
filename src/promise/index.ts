@@ -84,17 +84,20 @@ export function backgroundPromiseSync<T>(
 }
 
 /**
- * Resolves after `ms`; rejects with `signal.reason` if the signal aborts first.
- * Rejects with a `RangeError` when `ms` is negative or not finite.
+ * Sleeps: resolves after `ms`, or rejects with `signal.reason` if the signal
+ * aborts first. A negative `ms` resolves right away, so `deadline - now` needs
+ * no clamp. NaN and infinite `ms` reject with a `RangeError`. To give up on
+ * slow work instead of waiting, use `withTimeout`.
+ *
+ * @example
+ * await promiseTimeout(deadline - Date.now(), { signal })
  */
 export function promiseTimeout(
 	ms: number,
 	options: { signal?: AbortSignal | undefined } = {}
 ): Promise<void> {
-	if (!Number.isFinite(ms) || ms < 0) {
-		return Promise.reject(
-			new RangeError(`ms must be a finite number >= 0, got ${ms}`)
-		)
+	if (!Number.isFinite(ms)) {
+		return Promise.reject(new RangeError(`ms must be finite, got ${ms}`))
 	}
 	const { signal } = options
 	if (!signal) {
@@ -144,8 +147,9 @@ export class PromiseTimeoutError extends Error {
 }
 
 /**
- * Rejects with `PromiseTimeoutError` after `ms`, or with `signal.reason` when
- * the signal aborts. Pass a function to receive a signal that aborts on
+ * A deadline: settles like `input`, but rejects with `PromiseTimeoutError`
+ * after `ms`, or with `signal.reason` when the signal aborts. To just wait,
+ * use `promiseTimeout`. Pass a function to receive a signal that aborts on
  * timeout, so the underlying work can stop too.
  */
 export async function withTimeout<T>(
@@ -322,16 +326,26 @@ function retryDelay(
 	return delayMs
 }
 
-/** Maps with bounded concurrency; results keep input order. */
+/**
+ * Maps with bounded concurrency; results keep input order. The first failure
+ * rejects and stops starting items. With `stopOnError: false` every item runs,
+ * and failures reject at the end with an `AggregateError` whose `errors` keep
+ * input order. An abort still stops either way.
+ */
 export async function pMap<T, R>(
 	items: Iterable<T>,
 	fn: (item: T, index: number) => Promise<R> | R,
 	options: {
 		concurrency?: number | undefined
 		signal?: AbortSignal | undefined
+		stopOnError?: boolean | undefined
 	} = {}
 ): Promise<R[]> {
-	const { concurrency = Number.POSITIVE_INFINITY, signal } = options
+	const {
+		concurrency = Number.POSITIVE_INFINITY,
+		signal,
+		stopOnError = true
+	} = options
 	if (!(concurrency >= 1)) {
 		throw new Error(`Concurrency must be at least 1, got ${concurrency}`)
 	}
@@ -341,6 +355,7 @@ export async function pMap<T, R>(
 	const results = new Array<R>(list.length)
 	let nextIndex = 0
 	let stopped = false
+	const failures: { index: number; error: unknown }[] = []
 
 	const worker = async () => {
 		while (!stopped) {
@@ -350,8 +365,12 @@ export async function pMap<T, R>(
 				signal?.throwIfAborted()
 				results[index] = await fn(list[index] as T, index)
 			} catch (error) {
-				stopped = true
-				throw error
+				if (stopOnError || signal?.aborted) {
+					stopped = true
+					// When collecting errors, an abort wins over the item's own error.
+					throw stopOnError ? error : signal?.reason
+				}
+				failures.push({ index, error })
 			}
 		}
 	}
@@ -359,6 +378,13 @@ export async function pMap<T, R>(
 	await Promise.all(
 		Array.from({ length: Math.min(concurrency, list.length) }, worker)
 	)
+	if (failures.length > 0) {
+		failures.sort((a, b) => a.index - b.index)
+		throw new AggregateError(
+			failures.map((failure) => failure.error),
+			`${failures.length} of ${list.length} items failed`
+		)
+	}
 	return results
 }
 
@@ -642,6 +668,8 @@ export async function raceAbort<T>(
 export type LatestGuard = {
 	/** Starts a new generation; earlier tokens become stale. */
 	next(): number
+	/** Reads the latest token without starting a new generation (`0` before the first). */
+	current(): number
 	isCurrent(token: number): boolean
 	/** Marks every outstanding token stale. */
 	invalidate(): void
@@ -653,16 +681,17 @@ export type LatestGuard = {
 
 /** Ignores results of async work superseded by a newer call. */
 export function createLatestGuard(): LatestGuard {
-	let current = 0
-	const isCurrent = (token: number) => token > 0 && token === current
+	let latest = 0
+	const isCurrent = (token: number) => token > 0 && token === latest
 	return {
-		next: () => ++current,
+		next: () => ++latest,
+		current: () => latest,
 		isCurrent,
 		invalidate: () => {
-			current++
+			latest++
 		},
 		async run(fn) {
-			const token = ++current
+			const token = ++latest
 			try {
 				const value = await fn()
 				return isCurrent(token) ? { stale: false, value } : { stale: true }

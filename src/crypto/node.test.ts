@@ -1,6 +1,13 @@
 import { describe, expect, test } from 'bun:test'
-import { createSealer, SealerError } from '.'
-import { createSealerSync } from './node'
+import {
+	createSealer,
+	type HmacAlgorithm,
+	hmacSign,
+	SealerError,
+	type SignatureEncoding,
+	sha256Hex
+} from '.'
+import { createSealerSync, hmacSignSync, sha256HexSync } from './node'
 
 const secret = 'app-secret-with-enough-entropy-0123456789'
 
@@ -159,5 +166,38 @@ describe.each([
 		expect(await sealer.open(sealedBefore)).toBe('x')
 		const sealedNow = await sealer.seal('y')
 		expect(await create({ secret, info }).open(sealedNow)).toBe('y')
+	})
+})
+
+describe('sha256HexSync and hmacSignSync', () => {
+	test('return what the async versions return', async () => {
+		const inputs = ['', 'abc', 'hello æøå', new Uint8Array([0, 1, 255])]
+		for (const data of inputs) {
+			expect(sha256HexSync(data)).toBe(await sha256Hex(data))
+		}
+
+		const algorithms: HmacAlgorithm[] = ['SHA-256', 'SHA-384', 'SHA-512']
+		const encodings: SignatureEncoding[] = ['hex', 'base64', 'base64url']
+		for (const algorithm of algorithms) {
+			for (const encoding of encodings) {
+				const options = { algorithm, encoding }
+				expect(hmacSignSync('key', 'body æøå', options)).toBe(
+					await hmacSign('key', 'body æøå', options)
+				)
+			}
+		}
+		const keyBytes = new Uint8Array([1, 2, 3]).buffer
+		expect(hmacSignSync(keyBytes, 'x')).toBe(await hmacSign(keyBytes, 'x'))
+	})
+
+	test('reject the same bad arguments as the async versions', () => {
+		expect(() => hmacSignSync('', 'x')).toThrow('HMAC secret must not be empty')
+		expect(() =>
+			hmacSignSync('k', 'x', { algorithm: 'MD5' as HmacAlgorithm })
+		).toThrow('Unsupported HMAC algorithm: MD5')
+		expect(() =>
+			hmacSignSync('k', 'x', { encoding: 'utf8' as SignatureEncoding })
+		).toThrow('Unsupported signature encoding: utf8')
+		expect(() => sha256HexSync(1 as unknown as string)).toThrow(TypeError)
 	})
 })

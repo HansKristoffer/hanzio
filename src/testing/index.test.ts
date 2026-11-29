@@ -132,6 +132,37 @@ describe('ModuleMocker', () => {
 		).rejects.toThrow('missing.ts does not resolve')
 	})
 
+	test('replace resolves to a restore that brings the real module back without loading it', async () => {
+		const local = new ModuleMocker()
+		const restore = await local.replace(secondFixture, () => ({
+			label: 'replaced'
+		}))
+		expect((await import(secondFixture)).label).toBe('replaced')
+		// clear() leaves a replacement in place, as in 5.0.
+		local.clear()
+		expect((await import(secondFixture)).label).toBe('replaced')
+		restore()
+		expect((await import(secondFixture)).label).toBe('original')
+
+		// A module with import-time I/O stays unloaded until something imports it.
+		const restoreSideEffect = await local.replace(sideEffect, () => ({
+			db: 'fake'
+		}))
+		await import(sideEffect)
+		expect(restoreSideEffect).not.toThrow()
+		await expect(import(sideEffect)).rejects.toThrow('imported the real module')
+
+		// A package resolved from baseDir comes back too.
+		const fromFixtures = new ModuleMocker(fixtureDir)
+		const resolved = Bun.resolveSync('only-here', fixtureDir)
+		const restorePackage = await fromFixtures.replace('only-here', () => ({
+			name: 'replaced'
+		}))
+		expect((await import(resolved)).name).toBe('replaced')
+		restorePackage()
+		expect((await import(resolved)).name).toBe('real')
+	})
+
 	test('replace resolves relative paths and packages from baseDir and names specifier and baseDir on failure', async () => {
 		const fromFixtures = new ModuleMocker(fixtureDir)
 		await fromFixtures.replace('side-effect-rel.ts', () => ({ db: 'rel' }))
@@ -195,6 +226,9 @@ function _mockTypes(moduleMocker: ModuleMocker) {
 	// @ts-expect-error a typed replace factory rejects a wrong export type
 	void moduleMocker.replace<Greeting>('x', () => ({ greeting: 1 }))
 	void moduleMocker.replace('x', () => ({ anything: 1 }))
+	expectTypeOf(moduleMocker.replace('x', () => ({}))).resolves.toEqualTypeOf<
+		() => void
+	>()
 }
 void _mockTypes
 
@@ -358,6 +392,35 @@ describe('installWindowShim', () => {
 		expect('window' in globalThis).toBe(false)
 	})
 
+	test('keep holds chosen properties across assignments and resets', () => {
+		const global = globalThis as ShimmedGlobal
+		const reset = installWindowShim('http://localhost/', {
+			keep: { performance }
+		})
+		const window = () => global.window!
+		try {
+			expect(window().performance).toBe(performance)
+
+			// An assigned window may override a kept property until the reset.
+			const fake = { now: () => 1 }
+			global.window = { innerWidth: 800, performance: fake } as never
+			expect(window().performance).toBe(fake)
+			global.window = { innerWidth: 800 } as never
+			expect(window().performance).toBe(performance)
+
+			window().performance = fake
+			reset()
+			expect(window().performance).toBe(performance)
+			expect('innerWidth' in window()).toBe(false)
+		} finally {
+			reset.restore()
+		}
+
+		expect(() =>
+			installWindowShim('http://localhost/', { keep: { location: {} } })
+		).toThrow('keep.location')
+	})
+
 	test('assigning undefined or null simulates server rendering until reset', () => {
 		const global = globalThis as { window?: unknown }
 		const reset = installWindowShim()
@@ -430,7 +493,12 @@ describe('helpers', () => {
 		expect(mockCallArg<string>(readonlySpy, 0, 0)).toBe('only')
 		expect(mockCallArg<number>(readonlySpy, 0, 1)).toBe(99)
 
-		for (const badCall of [5, -1, 0.5, Number.NaN]) {
+		// Negative indices count from the last call, like `calls.at(-1)`.
+		expect(mockCallArg<{ id: string }>(fn, -1).id).toBe('second')
+		expect(mockCallArg<{ id: string }>(fn, -2).id).toBe('first')
+		expect(mockCallArg<boolean>(fn, -1, 1)).toBe(true)
+
+		for (const badCall of [5, 2, -3, 0.5, -0.5, Number.NaN]) {
 			expect(() => mockCallArg(fn, badCall)).toThrow(
 				`mock was called 2 time(s); no call at index ${badCall}`
 			)

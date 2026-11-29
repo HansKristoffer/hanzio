@@ -7,7 +7,9 @@ description: Typed CLIs from Zod object schemas, parsed with node:util parseArgs
 Each command's `input` is a Zod object: its keys become flags, Zod validates
 them, and `run` gets the typed result. Parsing is `node:util` `parseArgs`, so
 there is no extra dependency. Runs in Bun and Node 22.4+. Commands with an
-`input` need `zod` 4; a CLI made only of `raw` commands loads without it.
+`input` need `zod` 4 in your package's own dependencies: hanzio/cli does not
+re-export `z`, so import it from `zod`. A CLI made only of `raw` commands loads
+without it.
 
 ```ts
 // src/cli.ts
@@ -45,33 +47,31 @@ process.exitCode = await cli.run()
 Use `process.exit(await cli.run())` instead when open database or Redis
 handles would keep the process alive.
 
-A one-off script needs no separate `bin.ts`. Pass a single command as
-`commands` and run it in the same file:
+A one-off script needs no `defineCli` or `bin.ts`. `scriptInput` parses the
+arguments as a one-command CLI and returns the input, so the script stays
+top-level code:
 
 ```ts
 #!/usr/bin/env bun
 // scripts/greet.ts
 import { z } from 'zod'
-import { defineCli, defineCommand } from 'hanzio/cli'
+import { scriptInput } from 'hanzio/cli'
 
-process.exit(
-	await defineCli({
-		name: 'greet',
-		commands: defineCommand({
-			description: 'Greet someone',
-			input: z.object({
-				name: z.string().meta({ positional: true }),
-				shout: z.boolean().describe('Upper-case the greeting')
-			}),
-			run: ({ name, shout }) =>
-				shout ? `HELLO ${name.toUpperCase()}` : `Hello ${name}`
-		})
-	}).run()
-)
+const { name, shout } = await scriptInput({
+	name: 'bun scripts/greet.ts',
+	description: 'Greet someone',
+	input: z.object({
+		name: z.string().meta({ positional: true }),
+		shout: z.boolean().describe('Upper-case the greeting')
+	})
+})
+
+console.log(shout ? `HELLO ${name.toUpperCase()}` : `Hello ${name}`)
 ```
 
-`bun scripts/greet.ts Ada --shout` prints `HELLO ADA`, and `--help` works as in
-any other CLI.
+`bun scripts/greet.ts Ada --shout` prints `HELLO ADA`. `--help` prints the
+help and exits 0, and bad arguments print the error and exit 2, before the rest
+of the script runs.
 
 ## Flags
 

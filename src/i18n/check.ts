@@ -50,6 +50,12 @@ export type I18nConfig<
 	 */
 	sameValues?: readonly (readonly NoInfer<Catalog>[])[]
 	rules?: ContentRulesConfig<NoInfer<Locale>>
+	/**
+	 * What regenerates `generatedTypes`, named in the stale-types message and
+	 * the generated file's header. Set it when a package script wraps the bin:
+	 * `'bun i18n:generate'`. Default `'hanzio-i18n generate'`.
+	 */
+	generateCommand?: string
 }
 
 /**
@@ -63,6 +69,8 @@ export function defineI18nConfig<
 >(config: I18nConfig<Locale, Catalog>): I18nConfig<Locale, Catalog> {
 	return config
 }
+
+const DEFAULT_GENERATE_COMMAND = 'hanzio-i18n generate'
 
 type VueCompiler = typeof import('@intlify/message-compiler')
 
@@ -187,6 +195,29 @@ function readLocale(dir: string, catalog: string, locale: string) {
 		issues: [...issues, ...parsed.issues],
 		areas
 	}
+}
+
+/**
+ * One locale's messages as the check reads them: `<dir>/<locale>.json`, else
+ * its folder of area files, with `catalog.dir` relative to `root`. `messages`
+ * is missing when the locale cannot be read; `issues` says why, and also lists
+ * problems in messages that were read, such as text that is not NFC.
+ *
+ * ```ts
+ * const { messages } = readLocaleMessages(config.catalogs[0], 'da', { root })
+ * ```
+ */
+export function readLocaleMessages(
+	catalog: Pick<CatalogConfig, 'name' | 'dir'>,
+	locale: string,
+	options: { root: string }
+): { messages?: Messages; issues: CatalogIssue[] } {
+	const { messages, issues } = readLocale(
+		join(options.root, catalog.dir),
+		catalog.name,
+		locale
+	)
+	return messages ? { messages, issues } : { issues }
 }
 
 /** Locales with a `<locale>.json` file or a `<locale>/` folder of JSON files. */
@@ -397,6 +428,7 @@ export async function validateCatalogs(
 	const { baseLocale } = config
 	const locales = [...config.locales].sort()
 	const rules = createContentRules(config.rules)
+	const command = config.generateCommand ?? DEFAULT_GENERATE_COMMAND
 	const issues: CatalogIssue[] = []
 	const baseByCatalog = new Map<string, Messages>()
 	/** Flattened messages per catalog, then per locale, for `sameValues`. */
@@ -541,7 +573,7 @@ export async function validateCatalogs(
 				if (source !== undefined) {
 					if (rules.identicalLabel(key, locale, source, value)) {
 						report(
-							`"${key}" is identical to ${baseLocale}: "${value}" - translate it, or allow it in rules.identical.allowKeys if it is correct as-is`,
+							`"${key}" is identical to ${baseLocale}: "${value}" - translate it, or allow the key in rules.identical.allowKeys or its words in rules.identical.sharedWords if it is correct as-is`,
 							locale
 						)
 					}
@@ -583,11 +615,15 @@ export async function validateCatalogs(
 
 		if (checkGeneratedTypes && catalog.generatedTypes) {
 			const path = join(root, catalog.generatedTypes)
-			const expected = generateCatalogTypes(catalog, baseResult.messages)
+			const expected = generateCatalogTypes(
+				catalog,
+				baseResult.messages,
+				command
+			)
 			const actual = existsSync(path) ? readFileSync(path, 'utf8') : null
 			if (actual !== expected) {
 				report(
-					`generated types are stale; run hanzio-i18n generate (${relative(root, path)})`
+					`generated types are stale; run ${command} (${relative(process.cwd(), path)})`
 				)
 			}
 		}
@@ -666,7 +702,11 @@ export function writeCatalogTypes(
 		if (!parsed.messages) continue
 		outputs.push({
 			path: join(options.root, catalog.generatedTypes),
-			contents: generateCatalogTypes(catalog, parsed.messages)
+			contents: generateCatalogTypes(
+				catalog,
+				parsed.messages,
+				config.generateCommand
+			)
 		})
 	}
 	if (issues.length > 0) return { written: [], issues }

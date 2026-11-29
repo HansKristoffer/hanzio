@@ -51,11 +51,13 @@ it and leave the real export in place. Type the overrides against the real modul
 
 `replace(specifier, factory)` registers `factory` as the whole module without
 importing the real one, for modules that do I/O at import time. It throws when
-the specifier does not resolve. There is no original to restore, so `clear()`
-does not undo it.
+the specifier does not resolve. `clear()` does not undo it; `replace` resolves
+to a function that does, still without importing the real module: the next
+import loads it. A module that imported the stub before the restore keeps it.
 
 ```ts
-await moduleMocker.replace('lib/db.ts', () => ({ db: fakeDb }))
+const restoreDb = await moduleMocker.replace('lib/db.ts', () => ({ db: fakeDb }))
+afterAll(restoreDb)
 ```
 
 Or give the constructor a resolver for your own shorthand:
@@ -112,6 +114,13 @@ installs no `document`, which Vue and PrismJS would treat as a full DOM.
 afterEach(installWindowShim())
 ```
 
+Pass `keep` for properties every reset should put back, which also stay when a
+test assigns a partial `window` without them:
+
+```ts
+afterEach(installWindowShim('http://localhost/', { keep: { performance } }))
+```
+
 `createTestStorage()` is the in-memory `Storage` it uses.
 
 ## Connection auth contract
@@ -146,6 +155,7 @@ also returns 401, `read()` must reject with an error carrying `{ status: 401 }`.
 ```ts
 const input = mockCallArg<CreateUserInput>(createUser) // call 0, argument 0
 mockCallArg<boolean>(createUser, 1, 1) // call 1, argument 1, throws if missing
+mockCallArg<CreateUserInput>(createUser, -1) // the last call, like calls.at(-1)
 
 runJob({ logger: noopLogger }) // trace…fatal discard; bind/child return itself
 ```

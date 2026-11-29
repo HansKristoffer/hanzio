@@ -7,8 +7,8 @@ description: Web Crypto helpers - base64/hex encoding, constant-time compare, ra
 Built only on `globalThis.crypto` (Web Crypto), so it runs in browsers, Workers,
 Bun and Node ≥ 19. On Node 18, `globalThis.crypto` may be missing; fix that with
 `globalThis.crypto ??= (await import('node:crypto')).webcrypto`. Nothing here
-imports `node:crypto`. Hashing and HMAC are async because Web Crypto is; keep
-synchronous Node hashing (`createHash`) in apps that need it.
+imports `node:crypto`. Hashing and HMAC are async because Web Crypto is; for
+synchronous versions on Node or Bun, see [`hanzio/crypto/node`](#synchronous-helpers-hanziocryptonode).
 
 ```ts
 import {
@@ -39,6 +39,7 @@ invalid input, and the message never contains the input.
 safeEqual(providedToken, expectedToken) // string | BytesLike, strings compared as UTF-8
 randomToken() // 32 random bytes as base64url (43 chars)
 randomToken(16) // 22 chars
+randomHex(16) // 32 lowercase hex chars (default 32 bytes → 64 chars)
 randomBytes(12) // Uint8Array
 ```
 
@@ -161,11 +162,24 @@ await sealer.open(sealed)
   never sealed (`{}`, a legacy plaintext) unchanged instead of throwing.
   Malformed `enc:v1:` values and other envelope versions still throw.
 
-### Synchronous sealing (`hanzio/crypto/node`)
+## Synchronous helpers (`hanzio/crypto/node`)
 
-`createSealerSync` takes the same options and writes the same envelope on
-`node:crypto`, for code that cannot await (formatters, getters, Prisma result
-extensions). Either sealer opens what the other sealed.
+For code that cannot await (formatters, getters, Prisma result extensions,
+stored-hash lookups), `hanzio/crypto/node` has synchronous twins on
+`node:crypto`. They take the same arguments, throw for the same bad ones, and
+return the same strings as the async helpers.
+
+```ts
+import { hmacSignSync, sha256HexSync } from 'hanzio/crypto/node'
+
+sha256HexSync(apiKey) // === await sha256Hex(apiKey)
+hmacSignSync(secret, body, { encoding: 'base64url' }) // === await hmacSign(secret, body, { encoding: 'base64url' })
+```
+
+### Synchronous sealing
+
+`createSealerSync` takes the same options and writes the same envelope as
+`createSealer`. Either sealer opens what the other sealed.
 
 ```ts
 import { createSealerSync } from 'hanzio/crypto/node'

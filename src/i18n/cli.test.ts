@@ -119,7 +119,7 @@ ${globalHelp}`
 		expect(run('generate')).toEqual({
 			code: 0,
 			stderr: '',
-			stdout: 'Generated <root>/platform/types.ts\n'
+			stdout: 'Generated platform/types.ts\n'
 		})
 		expect(readFileSync(join(root, 'platform/types.ts'), 'utf8')).toContain(
 			"'hi': never"
