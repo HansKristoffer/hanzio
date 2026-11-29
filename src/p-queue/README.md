@@ -146,7 +146,9 @@ const queue = new PQueue({
 })
 ```
 
-Enable `strict` to use a sliding window instead of a fixed window.
+Enable `strict` to use a sliding window instead of a fixed window, or
+`carryoverIntervalCount` to count tasks still running from the previous fixed
+window toward the next window's cap.
 
 ```ts
 const queue = new PQueue({
@@ -154,6 +156,15 @@ const queue = new PQueue({
 	interval: 1000,
 	strict: true
 })
+```
+
+### Custom Queue Implementation
+
+Pass `queueClass` to replace the default `PriorityQueue` with any class
+implementing `Queue<RunFunction, EnqueueOptions>`:
+
+```ts
+const queue = new PQueue({ queueClass: MyCustomQueue })
 ```
 
 ## Waiting For Queue State
@@ -165,6 +176,7 @@ await queue.onPendingZero()
 await queue.onSizeLessThan(10)
 await queue.onRateLimit()
 await queue.onRateLimitCleared()
+await queue.onError()
 ```
 
 - `onEmpty()` resolves when there are no queued tasks waiting to start.
@@ -173,6 +185,7 @@ await queue.onRateLimitCleared()
 - `onSizeLessThan(limit)` resolves when `queue.size < limit`.
 - `onRateLimit()` resolves when the queue becomes rate-limited.
 - `onRateLimitCleared()` resolves when rate limiting clears.
+- `onError()` rejects with the next task error emitted by the queue.
 
 ## Events
 
@@ -209,6 +222,7 @@ Use `off(event, listener)` to remove a listener.
 
 ```ts
 queue.size
+queue.sizeBy({ priority: 10 })
 queue.pending
 queue.isPaused
 queue.isRateLimited
@@ -219,6 +233,7 @@ queue.timeout = 2000
 ```
 
 - `size` is the number of queued tasks waiting to start.
+- `sizeBy(options)` counts queued tasks matching the given option fields (such as `priority` or `timeout`).
 - `pending` is the number of running tasks.
 - `runningTasks` returns task metadata for currently running tasks.
 - `clear()` removes queued tasks but does not cancel tasks already running.
@@ -227,11 +242,14 @@ queue.timeout = 2000
 
 ```ts
 import PQueue, {
+	PQueue as NamedPQueue,
 	PriorityQueue,
 	TimeoutError,
 	type Options,
+	type PriorityQueueOptions,
 	type Queue,
 	type QueueAddOptions,
+	type RunFunction,
 	type TaskOptions
 } from 'hanzio/p-queue'
 ```

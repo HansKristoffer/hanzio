@@ -21,8 +21,39 @@ test('type helpers resolve to the expected types', () => {
 		Equal<ElementOf<string[]>, string>,
 		Equal<NonEmptyArray<number>, [number, ...number[]]>,
 		Equal<Nullable<string>, string | null | undefined>,
-		Equal<Simplify<{ a: 1 } & { b: 2 }>, { a: 1; b: 2 }>
-	] = [true, true, true, true, true, true, true]
+		Equal<Simplify<{ a: 1 } & { b: 2 }>, { a: 1; b: 2 }>,
+		Equal<Simplify<null>, null>,
+		Equal<Simplify<undefined>, undefined>,
+		Equal<Simplify<{ a: 1 } | null | undefined>, { a: 1 } | null | undefined>,
+		Equal<Simplify<() => void>, () => void>,
+		Equal<
+			Simplify<(a: string, b?: number) => boolean>,
+			(a: string, b?: number) => boolean
+		>,
+		Equal<
+			Simplify<(() => void) & { cancel(): void }>,
+			(() => void) & { cancel(): void }
+		>,
+		Equal<
+			Simplify<({ a: 1 } & { b: 2 }) | ({ c: 3 } & { d: 4 })>,
+			{ a: 1; b: 2 } | { c: 3; d: 4 }
+		>
+	] = [
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true
+	]
 	expect(checks.every(Boolean)).toBe(true)
 
 	// @ts-expect-error a non-empty array needs a first element

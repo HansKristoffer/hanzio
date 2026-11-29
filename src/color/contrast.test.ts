@@ -47,6 +47,29 @@ describe('color contrast', () => {
 		}
 	})
 
+	test('parseColor rejects malformed numbers and mixed delimiters', () => {
+		for (const bad of [
+			'rgb(1 / 2 / 3)',
+			'rgb(1,,2,,3)',
+			'rgb(0xff, 0, 0)',
+			'rgb(1, 2 3)',
+			'rgb(1 2, 3)',
+			'rgb(1, 2, 3 / 0.5)',
+			'rgb(1 2 3 4)',
+			'rgb(1 2 3 /)',
+			'rgb(, 1, 2, 3)',
+			'rgb(1e, 0, 0)',
+			'rgb(Infinity, 0, 0)',
+			'hsl(0x10, 50%, 50%)',
+			'hsl(deg, 50%, 50%)'
+		]) {
+			expect(parseColor(bad)).toBeUndefined()
+		}
+		expect(parseColor('rgb(1 2 3/0.5)')).toEqual({ r: 1, g: 2, b: 3, a: 0.5 })
+		expect(parseColor('rgb(+1, .5e1, 2.)')).toEqual({ r: 1, g: 5, b: 2, a: 1 })
+		expect(parseColor('hsl(1e2deg 100% 50%)')).toBeDefined()
+	})
+
 	test('toHex and toRgbString', () => {
 		expect(toHex('rgb(51, 102, 153)')).toBe('#336699')
 		expect(toHex({ r: 255, g: 0, b: 0, a: 0.5 }, { alpha: true })).toBe(
@@ -88,5 +111,49 @@ describe('color contrast', () => {
 		)
 		expect(palette).toContain(pickFromPalette('other', palette))
 		expect(() => pickFromPalette('x', [])).toThrow()
+	})
+
+	test('parseColor supports CSS angle units on HSL hue and all hex lengths', () => {
+		const cyan = { r: 0, g: 255, b: 255, a: 1 }
+		expect(parseColor('hsl(0.5turn, 100%, 50%)')).toEqual(cyan)
+		expect(parseColor('hsl(200grad 100% 50%)')).toEqual(cyan)
+		expect(parseColor(`hsl(${Math.PI}rad 100% 50%)`)).toEqual(cyan)
+		expect(parseColor('hsl(-0.25turn, 100%, 50%)')).toEqual({
+			r: 128,
+			g: 0,
+			b: 255,
+			a: 1
+		})
+		expect(parseColor('#ffffffff')).toEqual({ r: 255, g: 255, b: 255, a: 1 })
+		expect(parseColor('#00000000')).toEqual({ r: 0, g: 0, b: 0, a: 0 })
+		expect(parseColor('hsl(120px, 50%, 50%)')).toBeUndefined()
+	})
+
+	test('toRgbString clamps alpha and toHex/mixColors/shade guard NaN', () => {
+		expect(toRgbString({ r: 255, g: 0, b: 0, a: 1.5 })).toBe('rgb(255, 0, 0)')
+		expect(toRgbString({ r: 255, g: 0, b: 0, a: -0.5 })).toBe(
+			'rgba(255, 0, 0, 0)'
+		)
+		expect(toRgbString({ r: Number.NaN, g: 128, b: 0, a: Number.NaN })).toBe(
+			'rgba(0, 128, 0, 0)'
+		)
+		expect(toHex({ r: Number.NaN, g: 128, b: 255, a: 1 })).toBe('#0080ff')
+		expect(toHex({ r: 255, g: 0, b: 0, a: Number.NaN }, { alpha: true })).toBe(
+			'#ff000000'
+		)
+		expect(mixColors('#ff0000', '#0000ff', Number.NaN)).toBe('#ff0000')
+		expect(shade('#336699', Number.NaN)).toBe('#336699')
+	})
+
+	test('compile-time types enforce color inputs and options', () => {
+		const assertTypeErrors = () => {
+			toHex('#fff', { alpha: undefined })
+			contrastText('#000', { light: undefined, dark: undefined })
+			// @ts-expect-error number is not a valid color input
+			parseColor(123)
+			// @ts-expect-error Rgba requires r, g, b, and a
+			toHex({ r: 1, g: 2, b: 3 })
+		}
+		expect(assertTypeErrors).toBeDefined()
 	})
 })

@@ -1,5 +1,5 @@
-import { lerp, normalize } from '../math/scale'
-import { colorFunctionArgs, parseColor } from './contrast'
+import { clamp, lerp, normalize } from '../math/scale'
+import { colorFunctionArgs, parseColor, parseColorFunction } from './contrast'
 
 /**
  * Stable series color assignment: the same hash + collision strategy maps a
@@ -9,6 +9,14 @@ import { colorFunctionArgs, parseColor } from './contrast'
 /** Default palette slot count. */
 export const METRICS_SERIES_PALETTE_SIZE = 10
 
+function assertPaletteSize(paletteSize: number): void {
+	if (!Number.isInteger(paletteSize) || paletteSize < 1) {
+		throw new RangeError(
+			`paletteSize must be a positive integer, received ${String(paletteSize)}`
+		)
+	}
+}
+
 /**
  * FNV-1a 32-bit hash: a stable palette index for a string key.
  */
@@ -16,6 +24,7 @@ export function hashStringToColorIndex(
 	str: string,
 	paletteSize = METRICS_SERIES_PALETTE_SIZE
 ): number {
+	assertPaletteSize(paletteSize)
 	let hash = 2166136261
 	for (let i = 0; i < str.length; i++) {
 		hash ^= str.charCodeAt(i)
@@ -39,30 +48,37 @@ function circularHueDistance(
 	return Math.min(diff, paletteSize - diff)
 }
 
-function pickHueMaxMinDistance(
-	candidates: number[],
-	used: Set<number>,
+function pickMaxMinDistanceSlot(
+	counts: Int32Array,
+	minCount: number,
 	paletteSize: number
 ): number {
-	let best = candidates[0] ?? 0
+	let best = -1
 	let bestScore = -1
-	for (const cand of candidates) {
+	for (let cand = 0; cand < paletteSize; cand++) {
+		if (counts[cand] !== minCount) continue
 		let minD = paletteSize
-		for (const u of used) {
-			minD = Math.min(minD, circularHueDistance(cand, u, paletteSize))
+		for (let u = 0; u < paletteSize; u++) {
+			if (counts[u]! > minCount) {
+				const d = circularHueDistance(cand, u, paletteSize)
+				if (d < minD) minD = d
+			}
 		}
-		if (minD > bestScore || (minD === bestScore && cand < best)) {
+		if (minD > bestScore) {
 			bestScore = minD
 			best = cand
 		}
 	}
-	return best
+	return best === -1 ? 0 : best
 }
 
 /**
  * Prefer human-visible label so charts and tables agree on the same color key.
  */
-export function seriesColorKey(label: string | undefined, key: string): string {
+export function seriesColorKey(
+	label: string | null | undefined,
+	key: string
+): string {
 	const fromLabel = label?.trim()
 	if (fromLabel) return fromLabel
 	return key.trim() || key
@@ -72,37 +88,45 @@ export function seriesColorKey(label: string | undefined, key: string): string {
  * Map each distinct key to a palette index (hash preference, then max-min circular spacing).
  */
 export function resolveSeriesColorMap(
-	keys: string[],
+	keys: readonly string[],
 	paletteSize = METRICS_SERIES_PALETTE_SIZE
 ): Map<string, number> {
+	assertPaletteSize(paletteSize)
 	const result = new Map<string, number>()
 	const uniqueKeys = [...new Set(keys)]
-	const usedIndices = new Set<number>()
+	const counts = new Int32Array(paletteSize)
+	let usedCount = 0
+
 	const entries = uniqueKeys.map((key) => ({
 		key,
 		preferred: hashStringToColorIndex(key, paletteSize)
 	}))
 
 	for (const entry of entries) {
-		if (!usedIndices.has(entry.preferred)) {
+		if (counts[entry.preferred] === 0) {
 			result.set(entry.key, entry.preferred)
-			usedIndices.add(entry.preferred)
+			counts[entry.preferred] = 1
+			usedCount++
 		}
 	}
 
-	const unassigned = entries.filter((e) => !result.has(e.key))
-	for (const entry of unassigned) {
-		const unused: number[] = []
-		for (let i = 0; i < paletteSize; i++) {
-			if (!usedIndices.has(i)) unused.push(i)
-		}
-		const candidates =
-			unused.length > 0
-				? unused
-				: Array.from({ length: paletteSize }, (_, i) => i)
-		const idx = pickHueMaxMinDistance(candidates, usedIndices, paletteSize)
+	let minCount = usedCount === paletteSize ? 1 : 0
+	let atMinCount =
+		usedCount === paletteSize ? paletteSize : paletteSize - usedCount
+
+	for (const entry of entries) {
+		if (result.has(entry.key)) continue
+		const idx =
+			counts[entry.preferred] === minCount
+				? entry.preferred
+				: pickMaxMinDistanceSlot(counts, minCount, paletteSize)
 		result.set(entry.key, idx)
-		usedIndices.add(idx)
+		counts[idx] = minCount + 1
+		atMinCount--
+		if (atMinCount === 0) {
+			minCount++
+			atMinCount = paletteSize
+		}
 	}
 
 	return result
@@ -117,7 +141,7 @@ export type ResolveColorsByKeysResult = {
  * Resolve stable colors per key using palette index → RGB/CSS from the caller.
  */
 export function createResolveColorsByKeys(
-	keys: string[],
+	keys: readonly string[],
 	getSeriesColor: (index: number) => string,
 	getSeriesHoverColor: (index: number) => string,
 	paletteSize = METRICS_SERIES_PALETTE_SIZE
@@ -141,16 +165,27 @@ export function createResolveColorsByKeys(
  */
 export function withAlpha(color: string, alpha: number): string {
 	const trimmed = color.trim()
-	const rgba = parseColor(trimmed)
-	const fn = rgba && colorFunctionArgs(trimmed)
+	const a = Number.isNaN(alpha) ? 0 : clamp(alpha, 0, 1)
 
-	if (fn?.name === 'hsl') {
-		const [h, s, l] = fn.args
-		return `hsla(${h}, ${s}, ${l}, ${alpha})`
+	if (trimmed.startsWith('#')) {
+		const rgba = parseColor(trimmed)
+		if (rgba) return `rgba(${rgba.r}, ${rgba.g}, ${rgba.b}, ${a})`
+	} else {
+		const fn = colorFunctionArgs(trimmed)
+		const rgba = fn && parseColorFunction(fn)
+		if (fn && rgba) {
+			if (fn.name === 'hsl') {
+				const [h = '', s = '', l = ''] = fn.args
+				const sat = s.endsWith('%') ? s : `${s}%`
+				const light = l.endsWith('%') ? l : `${l}%`
+				return `hsla(${h}, ${sat}, ${light}, ${a})`
+			}
+			return `rgba(${rgba.r}, ${rgba.g}, ${rgba.b}, ${a})`
+		}
 	}
-	if (rgba) return `rgba(${rgba.r}, ${rgba.g}, ${rgba.b}, ${alpha})`
 
-	return `color-mix(in srgb, ${trimmed} ${alpha * 100}%, transparent)`
+	const pct = Number((a * 100).toFixed(4))
+	return `color-mix(in srgb, ${trimmed} ${pct}%, transparent)`
 }
 
 /**
@@ -161,10 +196,10 @@ export function getHeatmapCellStyle(params: {
 	min: number
 	max: number
 	baseColor: string
-	neutralColor?: string
-	minAlpha?: number
-	maxAlpha?: number
-}): Record<string, string> {
+	neutralColor?: string | undefined
+	minAlpha?: number | undefined
+	maxAlpha?: number | undefined
+}): { backgroundColor?: string } {
 	const {
 		value,
 		min,

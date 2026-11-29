@@ -8,15 +8,16 @@ import type { SecretSetLoader } from './core'
  * package does not import that module.
  */
 export function cloudflareWorkerEnvLoader<SecretKey extends string>(
-	workerEnv: Record<string, unknown>
+	workerEnv: object
 ): SecretSetLoader<SecretKey> {
+	const env = workerEnv as Record<string, unknown>
 	const loader: SecretSetLoader<SecretKey> = async (ctx) => {
 		// A null prototype lets secret names safely overlap with object properties.
 		const out: Partial<Record<SecretKey, string>> = Object.create(null)
 
 		for (const key of ctx.keys) {
 			const str = workerBindingToString(
-				Object.hasOwn(workerEnv, key) ? workerEnv[key] : undefined
+				Object.hasOwn(env, key) ? env[key] : undefined
 			)
 
 			if (str !== undefined) {
@@ -30,19 +31,44 @@ export function cloudflareWorkerEnvLoader<SecretKey extends string>(
 	return Object.assign(loader, { source: 'Cloudflare Worker bindings' })
 }
 
+// Text, JSON and plain-text variables become strings; schema validation can
+// parse them afterwards. KV, D1, R2, Fetcher and other resource bindings are
+// class instances, never secrets, so they read as missing rather than "{}".
 function workerBindingToString(value: unknown): string | undefined {
-	if (value === undefined || value === null) {
-		return undefined
-	}
-
 	if (typeof value === 'string') {
 		return value === '' ? undefined : value
 	}
 
-	// JSON bindings remain strings until the optional schema parses them.
-	if (typeof value === 'object') {
-		return JSON.stringify(value)
+	if (typeof value === 'number') {
+		return Number.isFinite(value) ? String(value) : undefined
 	}
 
-	return String(value)
+	if (typeof value === 'boolean') {
+		return String(value)
+	}
+
+	if (!isPlainJsonContainer(value)) {
+		return undefined
+	}
+
+	try {
+		return JSON.stringify(value)
+	} catch {
+		// Circular structures and BigInt values have no JSON form.
+		return undefined
+	}
+}
+
+function isPlainJsonContainer(value: unknown): value is object {
+	if (Array.isArray(value)) {
+		return true
+	}
+
+	if (typeof value !== 'object' || value === null) {
+		return false
+	}
+
+	const prototype = Object.getPrototypeOf(value)
+
+	return prototype === Object.prototype || prototype === null
 }

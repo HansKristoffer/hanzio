@@ -26,3 +26,21 @@ test('the default match covers catalogs at any depth below locales', () => {
 	expect(reloads('/app/src/locales.json')).toBe(false)
 	expect(reloads('/app/src/config/en.json')).toBe(false)
 })
+
+test('resets lastIndex when a stateful custom match regex is passed', () => {
+	const sent: unknown[] = []
+	const context = {
+		environment: {
+			name: 'client',
+			moduleGraph: { idToModuleMap: new Map<string, never>() },
+			hot: { send: (payload: unknown) => sent.push(payload) }
+		}
+	}
+	const hotUpdate = localeCatalogReloadPlugin({
+		match: /locales\/.*\.json$/g
+	}).hotUpdate
+	if (typeof hotUpdate !== 'function') throw new Error('expected a hook')
+	hotUpdate.call(context as never, { file: '/app/locales/en.json' } as never)
+	hotUpdate.call(context as never, { file: '/app/locales/en.json' } as never)
+	expect(sent).toHaveLength(2)
+})

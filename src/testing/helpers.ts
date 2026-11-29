@@ -33,19 +33,23 @@ export const noopLogger: NoopLogger = {
  * @example
  * const input = mockCallArg<CreateUserInput>(createUser) // first call, first argument
  */
-export function mockCallArg<T>(
-	fn: { mock: { calls: unknown[][] } },
+export function mockCallArg<T = unknown>(
+	fn: { mock: { calls: readonly (readonly unknown[])[] } },
 	callIndex = 0,
 	argIndex = 0
 ): T {
 	const { calls } = fn.mock
-	const call = calls[callIndex]
-	if (!call) {
+	if (
+		!Number.isInteger(callIndex) ||
+		callIndex < 0 ||
+		callIndex >= calls.length
+	) {
 		throw new Error(
 			`mock was called ${calls.length} time(s); no call at index ${callIndex}`
 		)
 	}
-	if (argIndex >= call.length) {
+	const call = calls[callIndex]!
+	if (!Number.isInteger(argIndex) || argIndex < 0 || argIndex >= call.length) {
 		throw new Error(
 			`mock was called ${calls.length} time(s); call ${callIndex} has ${call.length} argument(s), no argument at index ${argIndex}`
 		)

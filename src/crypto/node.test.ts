@@ -143,4 +143,21 @@ describe.each([
 			Promise.resolve().then(() => sealer.needsReseal(foreign))
 		).rejects.toThrow(expect.objectContaining({ code: 'decrypt_failed' }))
 	})
+
+	test('copies caller secret buffers so later mutation cannot affect derivation', async () => {
+		const primaryBuf = new TextEncoder().encode(secret)
+		const fallbackBuf = new TextEncoder().encode(previous)
+		const sealedBefore = await create({ secret: previous, info }).seal('x')
+		const sealer = create({
+			secret: primaryBuf,
+			info,
+			fallbacks: [{ secret: fallbackBuf, info }]
+		})
+		primaryBuf.fill(0)
+		fallbackBuf.fill(0)
+
+		expect(await sealer.open(sealedBefore)).toBe('x')
+		const sealedNow = await sealer.seal('y')
+		expect(await create({ secret, info }).open(sealedNow)).toBe('y')
+	})
 })

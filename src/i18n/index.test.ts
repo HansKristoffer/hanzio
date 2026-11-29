@@ -1,15 +1,17 @@
 import { describe, expect, expectTypeOf, test } from 'bun:test'
 import {
+	createLocaleSelector,
 	createTranslator,
+	defineLocales,
 	extractPlaceholders,
 	flattenMessages,
 	interpolate,
+	type LocaleOf,
+	type MessageAt,
 	type MessageKeys,
+	type Messages,
 	type PlaceholderNames,
 	type PlaceholderParams,
-	createLocaleSelector,
-	defineLocales,
-	type LocaleOf,
 	typedTranslate
 } from '.'
 
@@ -38,6 +40,7 @@ describe('extractPlaceholders', () => {
 		expect(
 			extractPlaceholders('{ x } {} {a b} {n, plural} {{wrapped}} {a {b}')
 		).toEqual(['wrapped', 'b'])
+		expect(extractPlaceholders('Plain text without braces')).toEqual([])
 	})
 })
 
@@ -128,6 +131,54 @@ describe('createTranslator', () => {
 		const tLoose = createTranslator(loose)
 		expect(tLoose('hi')).toBe('Hi {name}')
 		expect(tLoose('hi', { name: 'Ada' })).toBe('Hi Ada')
+
+		const nested: Messages = { a: { b: 'Hi {name}' } }
+		const tNested = createTranslator(nested)
+		expect(tNested('a.b')).toBe('Hi {name}')
+		expect(tNested('a.b', { name: 'Ada' })).toBe('Hi Ada')
+		expectTypeOf<MessageKeys<Messages>>().toEqualTypeOf<string>()
+	})
+
+	test('handles Object.prototype keys and missing keys with braces safely', () => {
+		expect(t('toString' as never)).toBe('toString')
+		expect(t('constructor' as never)).toBe('constructor')
+		expect(t('hasOwnProperty' as never)).toBe('hasOwnProperty')
+		expect(t('missing.{foo}' as 'greeting', { foo: 'bar' } as never)).toBe(
+			'missing.{foo}'
+		)
+	})
+
+	test('supports numeric literal keys and mixed union values', () => {
+		const coded = {
+			errors: { 404: 'Missing {id}', 500: 'Server error' },
+			1: { 2: 'Nested {x}' }
+		} as const
+		const tCoded = createTranslator(coded)
+		expect(tCoded('errors.404', { id: 42 })).toBe('Missing 42')
+		expect(tCoded('errors.500')).toBe('Server error')
+		expect(tCoded('1.2', { x: 'ok' })).toBe('Nested ok')
+
+		expectTypeOf<MessageKeys<typeof coded>>().toEqualTypeOf<
+			'errors.404' | 'errors.500' | '1.2'
+		>()
+		expectTypeOf<
+			MessageAt<typeof coded, 'errors.404'>
+		>().toEqualTypeOf<'Missing {id}'>()
+		expectTypeOf<MessageAt<typeof coded, '1.2'>>().toEqualTypeOf<'Nested {x}'>()
+
+		type Mixed = { a: string | { b: 'Hi {name}' } }
+		expectTypeOf<MessageKeys<Mixed>>().toEqualTypeOf<'a' | 'a.b'>()
+		expectTypeOf<MessageAt<Mixed, 'a.b'>>().toEqualTypeOf<'Hi {name}'>()
+
+		function typeAssertions() {
+			// @ts-expect-error params required for numeric leaf key
+			tCoded('errors.404')
+			// @ts-expect-error parameter-free numeric leaf key rejects params
+			tCoded('errors.500', { id: 1 })
+			// @ts-expect-error nested numeric key requires x
+			tCoded('1.2')
+		}
+		expectTypeOf(typeAssertions).toBeFunction()
 	})
 })
 
@@ -194,6 +245,43 @@ describe('defineLocales', () => {
 		}
 	})
 
+	test('falls back through subtags and regional locales, first declared wins', () => {
+		const regional = defineLocales({
+			locales: {
+				'en-US': { tag: 'en-US', name: 'English' },
+				'pt-BR': { tag: 'pt-BR', name: 'Português' },
+				'pt-PT': { tag: 'pt-PT', name: 'Português (Portugal)' },
+				zh: { tag: 'zh-CN', name: '中文' },
+				'zh-Hant': { tag: 'zh-Hant-TW', name: '繁體中文' }
+			},
+			defaultLocale: 'en-US'
+		})
+		expect(regional.match('en-GB')).toBe('en-US')
+		expect(regional.match('en')).toBe('en-US')
+		expect(regional.match('pt')).toBe('pt-BR')
+		expect(regional.match('pt-PT')).toBe('pt-PT')
+		expect(regional.match('pt-AO')).toBe('pt-BR')
+		expect(regional.match('zh-Hant-HK')).toBe('zh-Hant')
+		expect(regional.match('zh-hant-tw')).toBe('zh-Hant')
+		expect(regional.match('zh-Hans-SG')).toBe('zh')
+		expect(regional.match('fr-FR')).toBeNull()
+	})
+
+	test('an alias beats a regional locale found by its language', () => {
+		const regional = defineLocales({
+			locales: {
+				'pt-BR': { tag: 'pt-BR', name: 'Português' },
+				'pt-PT': { tag: 'pt-PT', name: 'Português (Portugal)' }
+			},
+			defaultLocale: 'pt-BR',
+			aliases: { pt: 'pt-PT', 'pt-BR-x-test': 'pt-PT' }
+		})
+		expect(regional.match('pt')).toBe('pt-PT')
+		expect(regional.match('pt-AO')).toBe('pt-PT')
+		expect(regional.match('pt-BR')).toBe('pt-BR')
+		expect(regional.match('pt-BR-x-test')).toBe('pt-PT')
+	})
+
 	test('resolve takes the first matching candidate, else the default', () => {
 		expect(locales.resolve(null, 'fr-FR', 'da-DK', 'nb')).toBe('da')
 		expect(locales.resolve(undefined, 'fr')).toBe('en')
@@ -216,6 +304,14 @@ describe('defineLocales', () => {
 				aliases: { no: 'nb' }
 			})
 		).toThrow('"nb"')
+	})
+	test('rejects unknown locales passed to tag() and name()', () => {
+		expect(() => locales.tag('fr' as never)).toThrow(RangeError)
+		expect(() => locales.tag('fr' as never)).toThrow('"fr"')
+		expect(() => locales.name('fr' as never)).toThrow(RangeError)
+		expect(() => locales.name('fr' as never)).toThrow('"fr"')
+		expect(() => locales.tag('toString' as never)).toThrow(RangeError)
+		expect(() => locales.name('constructor' as never)).toThrow(RangeError)
 	})
 })
 
@@ -241,5 +337,109 @@ describe('createLocaleSelector', () => {
 		await select('en')
 		expect(current).toBe('da')
 		expect(errors).toHaveLength(1)
+	})
+
+	test('ignores a slow earlier persist rejection after a newer selection succeeds', async () => {
+		let current = 'en' as 'en' | 'da' | 'nb'
+		const errors: unknown[] = []
+		const pending = new Map<
+			string,
+			{ resolve: () => void; reject: (err: Error) => void }
+		>()
+		const select = createLocaleSelector<'en' | 'da' | 'nb'>({
+			getLocale: () => current,
+			setLocale: (locale) => {
+				current = locale
+			},
+			persist: (locale) =>
+				new Promise<void>((resolve, reject) => {
+					pending.set(locale, { resolve, reject })
+				}),
+			onError: (error) => errors.push(error)
+		})
+
+		const first = select('da')
+		await Promise.resolve()
+		expect(current).toBe('da')
+		const second = select('nb')
+		await Promise.resolve()
+		expect(current).toBe('nb')
+
+		pending.get('nb')!.resolve()
+		await second
+		expect(current).toBe('nb')
+
+		pending.get('da')!.reject(new Error('stale failure'))
+		await first
+		expect(current).toBe('nb')
+		expect(errors).toEqual([])
+	})
+
+	test('rolls back to the last confirmed locale when concurrent requests fail', async () => {
+		let current = 'en' as 'en' | 'da' | 'nb'
+		const errors: unknown[] = []
+		const pending = new Map<
+			string,
+			{ resolve: () => void; reject: (err: Error) => void }
+		>()
+		const select = createLocaleSelector<'en' | 'da' | 'nb'>({
+			getLocale: () => current,
+			setLocale: (locale) => {
+				current = locale
+			},
+			persist: (locale) =>
+				new Promise<void>((resolve, reject) => {
+					pending.set(locale, { resolve, reject })
+				}),
+			onError: (error) => errors.push(error)
+		})
+
+		// First selection is still in flight; second fails → roll back to 'en' (not unconfirmed 'da').
+		const first = select('da')
+		await Promise.resolve()
+		const second = select('nb')
+		await Promise.resolve()
+		pending.get('nb')!.reject(new Error('offline'))
+		await second
+		expect(current).toBe('en')
+		expect(errors).toHaveLength(1)
+
+		// First resolves late; does not clobber rollback state.
+		pending.get('da')!.resolve()
+		await first
+		expect(current).toBe('en')
+
+		// First confirms 'da' before second ('nb') fails → rolls back to 'da'.
+		const third = select('da')
+		await Promise.resolve()
+		const fourth = select('nb')
+		await Promise.resolve()
+		pending.get('da')!.resolve()
+		await third
+		pending.get('nb')!.reject(new Error('offline'))
+		await fourth
+		expect(current).toBe('da')
+		expect(errors).toHaveLength(2)
+	})
+
+	test('rolls back to a locale set externally while idle', async () => {
+		let current = 'en' as 'en' | 'da' | 'nb'
+		let fail = false
+		const select = createLocaleSelector<'en' | 'da' | 'nb'>({
+			getLocale: () => current,
+			setLocale: (locale) => {
+				current = locale
+			},
+			persist: async () => {
+				if (fail) throw new Error('offline')
+			}
+		})
+
+		await select('da')
+		expect(current).toBe('da')
+		current = 'nb'
+		fail = true
+		await select('en')
+		expect(current).toBe('nb')
 	})
 })

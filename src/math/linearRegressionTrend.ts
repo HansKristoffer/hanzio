@@ -1,3 +1,5 @@
+import { clamp } from './scale'
+
 export type LinearRegression = {
 	slope: number
 	intercept: number
@@ -11,49 +13,68 @@ export type LinearRegression = {
  * Least-squares linear regression for y at x = 0, 1, …, n − 1.
  * Returns `null` if n < 2 or any input is non-finite.
  */
-export function linearRegression(values: number[]): LinearRegression | null {
+export function linearRegression(
+	values: readonly number[]
+): LinearRegression | null {
 	const n = values.length
 	if (n < 2) return null
-	for (const v of values) {
-		if (!Number.isFinite(v)) return null
-	}
 
-	// Sums for the normal equations; x is the index.
-	let sumX = 0
-	let sumY = 0
-	let sumXY = 0
-	let sumX2 = 0
-	for (const [x, y] of values.entries()) {
-		sumX += x
+	const first = values[0]!
+	if (!Number.isFinite(first)) return null
+
+	let sumY = first
+	let allEqual = true
+	for (let i = 1; i < n; i++) {
+		const y = values[i]!
+		if (!Number.isFinite(y)) return null
+		if (y !== first) allEqual = false
 		sumY += y
-		sumXY += x * y
-		sumX2 += x * x
 	}
 
-	const denom = n * sumX2 - sumX * sumX
-	if (denom === 0) return null
+	if (allEqual) {
+		return {
+			slope: 0,
+			intercept: first,
+			r2: 1,
+			fitted: new Array<number>(n).fill(first)
+		}
+	}
 
-	const slope = (n * sumXY - sumX * sumY) / denom
-	const intercept = (sumY - slope * sumX) / n
-	const mean = sumY / n
+	// Exact closed forms for x = 0..n-1 with centered sums to avoid cancellation.
+	const meanX = (n - 1) / 2
+	const meanY = sumY / n
+	const sxx = (n * (n * n - 1)) / 12
 
-	const fitted: number[] = []
-	let ssRes = 0
+	let sxy = 0
 	let ssTot = 0
-	for (const [x, y] of values.entries()) {
-		const f = intercept + slope * x
-		fitted.push(f)
-		ssRes += (y - f) ** 2
-		ssTot += (y - mean) ** 2
+	for (let x = 0; x < n; x++) {
+		const dy = values[x]! - meanY
+		sxy += (x - meanX) * dy
+		ssTot += dy * dy
 	}
 
-	return { slope, intercept, r2: ssTot === 0 ? 1 : 1 - ssRes / ssTot, fitted }
+	const slope = sxy / sxx
+	const intercept = meanY - slope * meanX
+	if (!Number.isFinite(slope) || !Number.isFinite(intercept)) return null
+
+	const fitted = new Array<number>(n)
+	let ssRes = 0
+	for (let x = 0; x < n; x++) {
+		const f = intercept + slope * x
+		fitted[x] = f
+		const err = values[x]! - f
+		ssRes += err * err
+	}
+
+	const rawR2 = ssTot === 0 ? 1 : 1 - ssRes / ssTot
+	const r2 = Number.isFinite(rawR2) ? clamp(rawR2, 0, 1) : 0
+	return { slope, intercept, r2, fitted }
 }
 
 /**
  * Fitted y for each index of `values` (see `linearRegression`), or [] if n < 2
  * or any input is non-finite.
  */
-export function linearRegressionTrend(values: number[]): number[] {
+export function linearRegressionTrend(values: readonly number[]): number[] {
 	return linearRegression(values)?.fitted ?? []
 }

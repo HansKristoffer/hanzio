@@ -1,10 +1,13 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import { z } from 'zod'
+import * as zm from 'zod/mini'
 import { jsonToZodSchemaMapper } from './jsonToZodSchemaMapper'
 import {
 	createMinMaxFilter,
+	type MinMaxFilter,
 	toGteLteFilter,
-	toGtLtFilter
+	toGtLtFilter,
+	zodMinMaxFilter
 } from './zodMinMaxFilter'
 import { zodToExample, zodToTypeString } from './zodToTypeString'
 
@@ -30,6 +33,17 @@ describe('toGteLteFilter', () => {
 
 		expect(range).toEqual({ gte: new Date('2024-01-01') })
 		expect(() => createMinMaxFilter(z.date()).parse({ max: 'x' })).toThrow()
+	})
+
+	test('accepts readonly filters and explicit undefined bounds', () => {
+		const readonlyFilter = { min: 2, max: undefined } as const
+		const range = toGteLteFilter(readonlyFilter)
+		expect(range).toEqual({ gte: 2 })
+		expectTypeOf(range).toEqualTypeOf<{ gte?: 2; lte?: 2 } | undefined>()
+
+		const parsed = zodMinMaxFilter.parse({ min: 1 })
+		const numFilter: MinMaxFilter<number> = parsed
+		expect(toGtLtFilter(numFilter)).toEqual({ gt: 1 })
 	})
 })
 
@@ -81,6 +95,139 @@ describe('jsonToZodSchemaMapper', () => {
 		})
 	})
 
+	test('threads nested input types for interface inputs', () => {
+		interface RawOrder {
+			order_id: string
+			owner: { full_name: string }
+			items: { code: string; qty: number }[]
+		}
+
+		const schema = z.object({
+			id: z.string(),
+			owner: z.object({ name: z.string() }),
+			items: z.array(z.object({ sku: z.string(), qty: z.number() }))
+		})
+
+		const raw: RawOrder = {
+			order_id: 'o1',
+			owner: { full_name: 'Grace' },
+			items: [{ code: 'x', qty: 3 }]
+		}
+
+		const out = jsonToZodSchemaMapper(raw, schema, {
+			id: (json) => {
+				expectTypeOf(json).toEqualTypeOf<RawOrder>()
+				return json.order_id
+			},
+			owner: {
+				name: (json) => {
+					expectTypeOf(json).toEqualTypeOf<{ full_name: string }>()
+					return json.full_name
+				}
+			},
+			items: {
+				sku: (json) => {
+					expectTypeOf(json).toEqualTypeOf<{ code: string; qty: number }>()
+					return json.code
+				}
+			}
+		})
+
+		expect(out).toEqual({
+			id: 'o1',
+			owner: { name: 'Grace' },
+			items: [{ sku: 'x', qty: 3 }]
+		})
+
+		const _typeCheck = () => {
+			jsonToZodSchemaMapper(raw, schema, {
+				// @ts-expect-error unknown property on nested owner input
+				owner: { name: (json) => json.missing_field },
+				// @ts-expect-error unknown property on nested item input
+				items: { sku: (json) => json.missing_field }
+			})
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
+
+	test('supports wrapped root/nested schemas and zod/mini', () => {
+		const wrapped = z
+			.object({
+				name: z.string(),
+				nested: z.object({ label: z.string() }).default({ label: 'none' }),
+				items: z.array(z.object({ sku: z.string() }).nullable()).readonly()
+			})
+			.readonly()
+
+		const out = jsonToZodSchemaMapper(
+			{
+				full_name: 'Linus',
+				nested: { raw_label: 'core' },
+				items: [{ code: 'k1' }, null]
+			},
+			wrapped,
+			{
+				name: (json) => json.full_name,
+				nested: { label: (json) => json.raw_label },
+				items: { sku: (json) => json.code }
+			}
+		)
+		expect(out).toEqual({
+			name: 'Linus',
+			nested: { label: 'core' },
+			items: [{ sku: 'k1' }, null]
+		})
+
+		const miniSchema = zm.object({
+			id: zm.string(),
+			nested: zm.optional(zm.object({ name: zm.string() }))
+		})
+		const miniOut = jsonToZodSchemaMapper(
+			{ user_id: '7', nested: { full_name: 'Ada' } },
+			miniSchema,
+			{
+				id: (json) => json.user_id,
+				nested: { name: (json) => json.full_name }
+			}
+		)
+		expect(miniOut).toEqual({ id: '7', nested: { name: 'Ada' } })
+	})
+
+	test('config returns the schema input, before coercion, transforms and defaults', () => {
+		const schema = z.object({
+			count: z.coerce.number(),
+			length: z.string().transform((s) => s.length),
+			role: z.enum(['admin', 'member']).default('member'),
+			createdAt: z.coerce.date()
+		})
+		const raw = { n: '3', label: 'abcd', created: '2026-01-01' }
+
+		const out = jsonToZodSchemaMapper(raw, schema, {
+			count: (json) => json.n,
+			length: (json) => json.label,
+			role: () => undefined,
+			createdAt: (json) => json.created
+		})
+
+		expectTypeOf(out).toEqualTypeOf<z.output<typeof schema>>()
+		expect(out).toEqual({
+			count: 3,
+			length: 4,
+			role: 'member',
+			createdAt: new Date('2026-01-01')
+		})
+
+		const _typeCheck = () => {
+			jsonToZodSchemaMapper(raw, schema, {
+				// @ts-expect-error the transform takes a string, not its number output
+				length: () => 4,
+				// @ts-expect-error not a role
+				role: () => 'owner'
+			})
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
+
 	test('runs transforms once', () => {
 		const schema = z.object({
 			nested: z.object({ n: z.string().transform((s) => s.length) })
@@ -113,6 +260,66 @@ describe('zodToTypeString', () => {
 		expect(zodToExample(z.enum(['a', 'b']))).toBe('a')
 		expect(zodToTypeString(z.literal(['x', 1]))).toBe('"x" | 1')
 		expect(zodToExample(z.literal('x'))).toBe('x')
+
+		enum Priority {
+			Low = 0,
+			High = 1
+		}
+		expect(zodToTypeString(z.enum(Priority))).toBe('0 | 1')
+		expect(zodToExample(z.enum(Priority))).toBe(0)
+	})
+
+	test('parenthesizes only top-level compound types in arrays and intersections', () => {
+		expect(
+			zodToTypeString(z.array(z.object({ role: z.enum(['a', 'b']) })))
+		).toBe('{\n  role: "a" | "b"\n}[]')
+		expect(zodToTypeString(z.array(z.literal('R&D')))).toBe('"R&D"[]')
+		expect(zodToTypeString(z.array(z.literal('a|b')))).toBe('"a|b"[]')
+		expect(zodToTypeString(z.array(z.enum(['only'])))).toBe('"only"[]')
+		expect(zodToTypeString(z.array(z.enum(['a', 'b'])))).toBe('("a" | "b")[]')
+		expect(zodToTypeString(z.array(z.literal(['a', 'b'])))).toBe(
+			'("a" | "b")[]'
+		)
+		expect(
+			zodToTypeString(z.array(z.union([z.string(), z.number()]).default('x')))
+		).toBe('(string | number)[]')
+	})
+
+	test('handles Zod v4 file, nan, success, template_literal and quoted keys', () => {
+		expect(zodToTypeString(z.file())).toBe('File')
+		expect(zodToExample(z.file())).toBeNull()
+		expect(zodToTypeString(z.nan())).toBe('number')
+		expect(zodToExample(z.nan())).toBeNull()
+		expect(zodToTypeString(z.success(z.string()))).toBe('boolean')
+		expect(zodToExample(z.success(z.string()))).toBe(false)
+
+		const tpl = z.templateLiteral(['user_', z.number()])
+		expect(zodToTypeString(tpl)).toBe(`\`user_\${number}\``)
+		expect(zodToExample(tpl)).toBe('user_0')
+
+		const tplEnum = z.templateLiteral([
+			'v',
+			z.enum(['1', '2']),
+			'.',
+			z.number()
+		])
+		expect(zodToTypeString(tplEnum)).toBe(`\`v\${"1" | "2"}.\${number}\``)
+		expect(zodToExample(tplEnum)).toBe('v1.0')
+
+		const obj = z.object({
+			normal: z.string(),
+			'content-type': z.string(),
+			'with space': z.number().optional()
+		})
+		expect(zodToTypeString(obj)).toBe(
+			'{\n  normal: string\n  "content-type": string\n  "with space"?: number\n}'
+		)
+	})
+
+	test('zodToExample produces JSON-safe literals for bigint and undefined', () => {
+		expect(zodToExample(z.literal(42n))).toBe(42)
+		expect(zodToExample(z.literal(undefined))).toBeNull()
+		expect(() => JSON.stringify(zodToExample(z.literal(42n)))).not.toThrow()
 	})
 
 	test('renders tuples, intersections and nullables', () => {
@@ -155,5 +362,9 @@ describe('zodToTypeString', () => {
 			'{\n  name: string\n  children: unknown[]\n}'
 		)
 		expect(zodToExample(Node)).toEqual({ name: '', children: [null] })
+
+		const selfRef: z.ZodType = z.lazy(() => selfRef)
+		expect(zodToTypeString(selfRef)).toBe('unknown')
+		expect(zodToExample(selfRef)).toBeNull()
 	})
 })

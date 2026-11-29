@@ -72,8 +72,9 @@ export function createSealerSync(options: SealerOptions): SealerSync {
 		ciphertext
 	}: Envelope): { plaintext: string; contextIndex: number } => {
 		for (let index = 0; index < contexts.length; index++) {
+			const key = getKey(index)
 			try {
-				const decipher = createDecipheriv(ALGORITHM, getKey(index), iv)
+				const decipher = createDecipheriv(ALGORITHM, key, iv)
 				decipher.setAuthTag(tag)
 				const plaintext = Buffer.concat([
 					decipher.update(ciphertext),

@@ -18,6 +18,21 @@ describe('unwrapSchema', () => {
 		const number = z.number()
 		expect(unwrapSchema(z.preprocess(Number, number))).toBe(number)
 	})
+
+	test('terminates on direct recursive z.lazy and caches lazy getters', () => {
+		const selfRef: z.ZodType = z.lazy(() => selfRef)
+		expect(unwrapSchema(selfRef)).toBe(selfRef)
+
+		let calls = 0
+		const inner = z.string()
+		const lazy = z.lazy(() => {
+			calls++
+			return inner
+		})
+		expect(unwrapSchema(lazy)).toBe(inner)
+		expect(unwrapSchema(lazy)).toBe(inner)
+		expect(calls).toBe(1)
+	})
 })
 
 describe('getEnumValues', () => {
@@ -28,6 +43,19 @@ describe('getEnumValues', () => {
 			'b'
 		])
 		expect(getEnumValues(z.string())).toBeUndefined()
+	})
+
+	test('filters TypeScript numeric enum reverse mappings', () => {
+		enum Priority {
+			Low = 0,
+			High = 1
+		}
+		enum Mixed {
+			Zero = 0,
+			Label = 'custom'
+		}
+		expect(getEnumValues(z.enum(Priority))).toEqual(['0', '1'])
+		expect(getEnumValues(z.enum(Mixed))).toEqual(['0', 'custom'])
 	})
 })
 
@@ -85,7 +113,12 @@ describe('zodDefaults', () => {
 			Red = 'red',
 			Blue = 'blue'
 		}
+		enum Priority {
+			Low = 0,
+			High = 1
+		}
 		expect(zodDefaults(z.enum(Color))).toBe(Color.Red)
+		expect(zodDefaults(z.enum(Priority))).toBe(Priority.Low)
 	})
 
 	test('calls default factories each time', () => {
@@ -104,5 +137,8 @@ describe('zodDefaults', () => {
 			name: '',
 			child: undefined as unknown as Node
 		})
+
+		const selfRef: z.ZodType = z.lazy(() => selfRef)
+		expect(zodDefaults(selfRef)).toBeUndefined()
 	})
 })

@@ -17,12 +17,12 @@ import {
  * formatPhone('+4915112345678', 'DK') // '+49 1511 2345678'
  * ```
  *
- * Nothing is lost: an unparseable value comes back trimmed but verbatim, and
- * the national form is used only for a valid number (`+4512345678` parses as
- * DK but is not a real number, so it keeps its `+45`). A country
- * libphonenumber cannot dial falls back to international. Empty input is
- * `''`; the caller decides what stands in for "no number". Use the raw E.164
- * value in `tel:` links.
+ * Nothing is lost: an unparseable value, including a number with other text
+ * around it, comes back trimmed but verbatim, and the national form is used
+ * only for a valid number (`+4512345678` parses as DK but is not a real
+ * number, so it keeps its `+45`). A country libphonenumber cannot dial falls
+ * back to international. Empty input is `''`; the caller decides what stands
+ * in for "no number". Use the raw E.164 value in `tel:` links.
  */
 export function formatPhone(
 	value: string | null | undefined,
@@ -30,14 +30,23 @@ export function formatPhone(
 ): string {
 	const raw = value?.trim() ?? ''
 	if (!raw) return ''
-	const region = country && isSupportedCountry(country) ? country : undefined
+	const normalized = country?.trim().toUpperCase()
+	const region =
+		normalized && isSupportedCountry(normalized) ? normalized : undefined
+	// `extract: false`: text around a number ("Call +45… (office)") makes the
+	// whole value unparseable instead of being dropped.
 	const parsed = parsePhoneNumberFromString(
 		raw,
-		region ? { defaultCountry: region } : undefined
+		region ? { defaultCountry: region, extract: false } : { extract: false }
 	)
 	if (!parsed) return raw
-	if (region && parsed.country === region && parsed.isValid()) {
-		return parsed.formatNational()
-	}
-	return parsed.formatInternational()
+	// A number on a shared calling code (NANP toll-free, say) may have no
+	// single country; it is still local when the reader's region can dial it.
+	const local =
+		region !== undefined &&
+		(parsed.country === region ||
+			(!parsed.country && parsed.getPossibleCountries().includes(region)))
+	return local && parsed.isValid()
+		? parsed.formatNational()
+		: parsed.formatInternational()
 }

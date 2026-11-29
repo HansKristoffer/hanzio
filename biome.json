@@ -152,11 +152,38 @@
 			}
 		},
 		{
-			"includes": ["src/cache/index.ts", "src/zod/jsonToZodSchemaMapper.ts"],
+			"includes": [
+				"src/secrets/worker.ts",
+				"src/secrets/core.ts",
+				"src/secrets/deadline.ts",
+				"src/secrets/environment.ts",
+				"src/secrets/errors.ts",
+				"src/secrets/public-config.ts",
+				"src/secrets/worker-loader.ts",
+				"src/secrets/vite.ts"
+			],
 			"linter": {
 				"rules": {
-					"suspicious": {
-						"noExplicitAny": "off"
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": [
+											"node:*",
+											"bun",
+											"bun:*",
+											"zod",
+											"zod/*",
+											"../api-wrapper",
+											"../api-wrapper/**"
+										],
+										"message": "hanzio/secrets/worker and hanzio/secrets/vite must stay runtime-neutral with no Node/Bun built-ins, zod, or api-wrapper imports."
+									}
+								]
+							}
+						}
 					}
 				}
 			}

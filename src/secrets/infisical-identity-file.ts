@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type { EnvironmentVariables } from './environment'
 import { SecretLoadError } from './errors'
 
-const identityFileSchema = z.object({
+const identityFileSchema = /* @__PURE__ */ z.object({
 	clientId: z.string().min(1),
 	clientSecret: z.string().min(1),
 	siteUrl: z.url()
@@ -17,8 +17,11 @@ const identityFileSchema = z.object({
  */
 export async function readInfisicalIdentityFile(
 	env: EnvironmentVariables | undefined,
-	siteUrl: string
+	siteUrl: string,
+	signal?: AbortSignal | undefined
 ): Promise<{ clientId: string; clientSecret: string } | undefined> {
+	signal?.throwIfAborted()
+
 	// Runtimes without a filesystem (browsers, workers) have no identity file.
 	const modules = await Promise.all([
 		import('node:fs/promises'),
@@ -30,15 +33,31 @@ export async function readInfisicalIdentityFile(
 		return undefined
 	}
 
+	signal?.throwIfAborted()
+
 	const [fs, os, path] = modules
-	const file =
-		env?.INFISICAL_UNIVERSAL_AUTH_FILE ||
-		path.join(os.homedir(), '.infisical', 'universal-auth.json')
+	let file: string
+
+	try {
+		file =
+			env?.INFISICAL_UNIVERSAL_AUTH_FILE ||
+			path.join(os.homedir(), '.infisical', 'universal-auth.json')
+	} catch {
+		return undefined
+	}
+
 	let text: string
 
 	try {
-		text = await fs.readFile(file, 'utf8')
+		text = await fs.readFile(
+			file,
+			signal ? { encoding: 'utf8', signal } : 'utf8'
+		)
 	} catch (error) {
+		if (signal?.aborted) {
+			throw signal.reason
+		}
+
 		if ((error as { code?: string }).code === 'ENOENT') {
 			return undefined
 		}

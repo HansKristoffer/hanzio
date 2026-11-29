@@ -120,5 +120,110 @@ describe('parseRetryAfter', () => {
 		expect(parseRetryAfter('')).toBeUndefined()
 		expect(parseRetryAfter('soon')).toBeUndefined()
 		expect(parseRetryAfter('0x10')).toBeUndefined()
+		expect(parseRetryAfter('.')).toBeUndefined()
+		expect(parseRetryAfter('9'.repeat(400))).toBeUndefined()
+		expect(parseRetryAfter(`-${'9'.repeat(400)}`)).toBeUndefined()
+		expect(
+			parseRetryAfter('Thu, 01 Jan 2026 00:00:30 GMT', Number.NaN)
+		).toBeUndefined()
+	})
+
+	test('handles trailing-dot decimal seconds without falling through to Date.parse', () => {
+		expect(parseRetryAfter('9999.')).toBe(9_999_000)
+		expect(parseRetryAfter('0.')).toBe(0)
+	})
+})
+
+describe('url edge cases and types', () => {
+	test('buildUrl preserves #hash fragments when joining and appending query', () => {
+		expect(
+			buildUrl('https://api.test/users#top', '', { query: { page: 2 } })
+		).toBe('https://api.test/users?page=2#top')
+		expect(
+			buildUrl('https://api.test', '/users/:id#details', {
+				params: { id: 7 },
+				query: { tab: 'bio' }
+			})
+		).toBe('https://api.test/users/7?tab=bio#details')
+		expect(
+			buildUrl('https://api.test/users?a=1#top', '', { query: { b: 2 } })
+		).toBe('https://api.test/users?a=1&b=2#top')
+		expect(
+			buildUrl('https://api.test/users#a?b=1', '', { query: { c: 2 } })
+		).toBe('https://api.test/users?c=2#a?b=1')
+		expect(
+			buildUrl('https://api.test/v1/#top', '/users', { query: { a: 1 } })
+		).toBe('https://api.test/v1/users?a=1#top')
+		expect(
+			buildUrl('https://api.test/v1/#old', '/users#new', { query: { a: 1 } })
+		).toBe('https://api.test/v1/users?a=1#new')
+	})
+
+	test('normalizeDomain rejects blank inputs and opaque origins', () => {
+		expect(() => normalizeDomain('')).toThrow(TypeError)
+		expect(() => normalizeDomain('   ')).toThrow(TypeError)
+		expect(() => normalizeDomain('file:///etc/passwd')).toThrow(TypeError)
+		expect(() => normalizeDomain('file:///etc/passwd')).toThrow(
+			'file:///etc/passwd'
+		)
+	})
+
+	test('replacePathParams ignores inherited prototype properties', () => {
+		expect(() => replacePathParams('/users/:toString', {})).toThrow('toString')
+		expect(() => replacePathParams('/users/:constructor', {})).toThrow(
+			'constructor'
+		)
+		expect(replacePathParams('/users/:toString', { toString: 'ok' })).toBe(
+			'/users/ok'
+		)
+	})
+
+	test('getDomainFaviconUrl trims whitespace and strips bare-domain paths/ports', () => {
+		expect(getDomainFaviconUrl('  https://example.com/a?b=1  ')).toContain(
+			'domain=example.com&'
+		)
+		expect(getDomainFaviconUrl('example.com/sub/page')).toContain(
+			'domain=example.com&'
+		)
+		expect(getDomainFaviconUrl('example.com:8080/api')).toContain(
+			'domain=example.com&'
+		)
+	})
+
+	test('buildMailto filters blank entries from recipient lists', () => {
+		expect(buildMailto({ to: ['ada@x.com', ' ', ''] })).toBe('mailto:ada@x.com')
+		expect(
+			buildMailto({ to: '   ', cc: [' ', 'bob@z.com', ''], bcc: [''] })
+		).toBe('mailto:?cc=bob@z.com')
+	})
+
+	test('buildQueryString and buildUrl accept TypeScript interfaces and reject invalid value types', () => {
+		interface SearchFilter {
+			q?: string
+			page: number
+			tags?: readonly string[]
+		}
+		const filter: SearchFilter = { q: 'hi', page: 2, tags: ['a', 'b'] }
+		expect(buildQueryString(filter)).toBe('q=hi&page=2&tags=a&tags=b')
+		expect(buildQueryString(filter, { encode: undefined })).toBe(
+			'q=hi&page=2&tags=a&tags=b'
+		)
+		expect(buildUrl('https://api.test', '/search', { query: filter })).toBe(
+			'https://api.test/search?q=hi&page=2&tags=a&tags=b'
+		)
+
+		const assertTypeErrors = () => {
+			interface BadFilter {
+				nested: { a: number }
+			}
+			const bad: BadFilter = { nested: { a: 1 } }
+			// @ts-expect-error nested objects are not valid query values
+			buildQueryString(bad)
+			// @ts-expect-error nested objects are not valid query values
+			buildUrl('https://api.test', '/search', { query: bad })
+			// @ts-expect-error primitive is not a query params object
+			buildQueryString('a=1')
+		}
+		expect(assertTypeErrors).toBeDefined()
 	})
 })

@@ -17,7 +17,7 @@ const INTLIFY_VIRTUAL_PREFIX = 'virtual:intlify-i18n-'
 export function localeCatalogReloadPlugin(
 	options: {
 		/** Which changed files are catalogs. Default: `.json` below a `locales` folder. */
-		match?: RegExp
+		match?: RegExp | undefined
 	} = {}
 ): Plugin {
 	const match =
@@ -26,16 +26,19 @@ export function localeCatalogReloadPlugin(
 		name: 'hanzio-locale-catalog-reload',
 		apply: 'serve',
 		hotUpdate({ file }) {
-			if (this.environment.name !== 'client') return
+			match.lastIndex = 0
 			if (!match.test(file)) return
 
 			const graph = this.environment.moduleGraph
 			for (const [id, module] of graph.idToModuleMap) {
-				if (id.startsWith(INTLIFY_VIRTUAL_PREFIX))
+				const normalized = id.startsWith('\0') ? id.slice(1) : id
+				if (normalized.startsWith(INTLIFY_VIRTUAL_PREFIX))
 					graph.invalidateModule(module)
 			}
 
-			this.environment.hot.send({ type: 'full-reload' })
+			if (this.environment.name === 'client') {
+				this.environment.hot.send({ type: 'full-reload' })
+			}
 			return []
 		}
 	}

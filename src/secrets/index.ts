@@ -2,10 +2,10 @@ import {
 	createSecretSet as createCoreSecretSet,
 	type LazySecretSet,
 	type CommonSecretSetOptions,
-	type CustomLoaderDefineSecretSetOptions,
 	type SecretSet,
 	type SecretSetLoader
 } from './core'
+import { MAX_SECRET_TIMEOUT_MS } from './deadline'
 import {
 	getProcessEnvironment,
 	resolveSecretEnvironment,
@@ -17,8 +17,8 @@ import {
 	type InfisicalAuthMode
 } from './infisical'
 import {
-	validateInfisicalOrganizationId,
-	validateInfisicalProjectId,
+	validateInfisicalAuthMode,
+	validateInfisicalProject,
 	type InfisicalProjectOptions
 } from './infisical-config'
 
@@ -27,26 +27,32 @@ export * from './infisical'
 export * from './loaders'
 export type { SecretRequestOptions } from './deadline'
 
+type InfisicalSecretSetLoaderOptions<
+	K extends string,
+	O extends string = never
+> = InfisicalProjectOptions & {
+	readonly auth?: InfisicalAuthMode | undefined
+	readonly clientIdEnvKey?: string | undefined
+	readonly clientSecretEnvKey?: string | undefined
+	/** Replaces Infisical, for example `processEnvLoader` in tests. */
+	readonly loader?: SecretSetLoader<NoInfer<K | O>> | undefined
+}
+
 export type InfisicalDefineSecretSetOptions<
 	K extends string = string,
 	Parsed = Record<K, string>,
 	O extends string = never
-> = CommonSecretSetOptions<K, Parsed, O> &
-	InfisicalProjectOptions & {
-		readonly auth?: InfisicalAuthMode
-		readonly clientIdEnvKey?: string
-		readonly clientSecretEnvKey?: string
-		/** Replaces Infisical, for example `processEnvLoader` in tests. */
-		readonly loader?: SecretSetLoader<NoInfer<K | O>>
-	}
+> = CommonSecretSetOptions<K, Parsed, O> & InfisicalSecretSetLoaderOptions<K, O>
 
 export type DefineSecretSetOptions<
 	K extends string,
 	Parsed = Record<K, string>,
 	O extends string = never
-> =
-	| InfisicalDefineSecretSetOptions<K, Parsed, O>
-	| CustomLoaderDefineSecretSetOptions<K, Parsed, O>
+> = CommonSecretSetOptions<K, Parsed, O> &
+	(
+		| InfisicalSecretSetLoaderOptions<K, O>
+		| { readonly loader: SecretSetLoader<NoInfer<K | O>> }
+	)
 
 export function getSecretEnvironment(): SecretEnvironment {
 	return resolveSecretEnvironment(
@@ -74,8 +80,8 @@ export function createSecretSet<
 			O
 		>
 
-		validateInfisicalOrganizationId(infisical.organizationId)
-		validateInfisicalProjectId(infisical.projectId)
+		validateInfisicalProject(infisical)
+		validateInfisicalAuthMode(infisical.auth)
 		loader = createDefaultInfisicalLoader(infisical)
 	}
 
@@ -97,6 +103,7 @@ function createDefaultInfisicalLoader<
 	return (context) =>
 		loadInfisicalSecrets({
 			...context,
+			timeoutMs: MAX_SECRET_TIMEOUT_MS,
 			projectId: options.projectId,
 			organizationId: options.organizationId,
 			siteUrl: options.siteUrl ?? DEFAULT_INFISICAL_SITE_URL,

@@ -10,45 +10,57 @@ export type JsonValue =
 export type JsonObject = { [key: string]: JsonValue | undefined }
 export type JsonArray = JsonValue[]
 
+type ReadonlyJsonValue =
+	| string
+	| number
+	| boolean
+	| null
+	| ReadonlyJsonObject
+	| readonly ReadonlyJsonValue[]
+type ReadonlyJsonObject = {
+	readonly [key: string]: ReadonlyJsonValue | undefined
+}
+
+// First number-like token. A thousands separator (or horizontal space) only
+// counts when exactly three digits follow it, so '12,5' reads as 12, not 125.
+const DOT_DECIMAL_NUMBER =
+	/-?(?:\d+(?:[, \u00a0\u202f]\d{3}(?!\d))*(?:\.\d+)?|\.\d+)/
+const COMMA_DECIMAL_NUMBER =
+	/-?(?:\d+(?:[. \u00a0\u202f]\d{3}(?!\d))*(?:,\d+)?|,\d+)/
+
 /**
  * Parses the first number-like token in a string. Only a `-` directly before
- * the digits is a sign, so `'2024-01-05'` gives `2024`. Whitespace and the
- * separator that isn't `decimalSeparator` are treated as thousands separators:
- * `'1,234.56'` gives `1234.56`, and `'1.234,56'` with `decimalSeparator: ','`
- * gives `1234.56`.
+ * the digits is a sign, so `'2024-01-05'` gives `2024`. Horizontal spaces and
+ * the separator that isn't `decimalSeparator` are treated as thousands
+ * separators: `'1,234.56'` gives `1234.56`, and `'1.234,56'` with
+ * `decimalSeparator: ','` gives `1234.56`.
  */
 export function extractNumber(
 	value: string | null | undefined,
-	options: { decimalSeparator?: '.' | ',' } = {}
+	options: { decimalSeparator?: '.' | ',' | undefined } = {}
 ): number | undefined {
+	if (!value) return undefined
 	const { decimalSeparator = '.' } = options
-	const decimal = decimalSeparator === '.' ? '\\.' : ','
-	const thousands = decimalSeparator === '.' ? ',' : '\\.'
-	// First number-like token. A thousands separator (or whitespace) only counts
-	// when exactly three digits follow it, so '12,5' reads as 12, not 125.
-	const token = value?.match(
-		new RegExp(
-			`-?(?:\\d+(?:(?:${thousands}|\\s)\\d{3}(?!\\d))*(?:${decimal}\\d+)?|${decimal}\\d+)`
-		)
-	)?.[0]
+	const pattern =
+		decimalSeparator === '.' ? DOT_DECIMAL_NUMBER : COMMA_DECIMAL_NUMBER
+	const token = value.match(pattern)?.[0]
 	if (!token) return undefined
 
-	const parsedNumber = Number.parseFloat(
-		token
-			.replace(/\s/g, '')
-			.replaceAll(decimalSeparator === '.' ? ',' : '.', '')
-			.replace(decimalSeparator, '.')
-	)
+	const normalized =
+		decimalSeparator === '.'
+			? token.replace(/[, \u00a0\u202f]/g, '')
+			: token.replace(/[. \u00a0\u202f]/g, '').replace(',', '.')
+	const parsedNumber = Number.parseFloat(normalized)
 	return Number.isNaN(parsedNumber) ? undefined : parsedNumber
 }
 
 /**
- * A stable, short, non-cryptographic hash key (32-bit, 8 hex chars) for
+ * A stable, short, non-cryptographic hash key (31-bit, 8 hex chars) for
  * JSON-like input. Object key order and query-string parameter order don't
  * matter. Collisions become likely above ~10k distinct inputs; use `sha256Id`
  * where that matters.
  */
-export function generateId(input: JsonValue | undefined): string {
+export function generateId(input: ReadonlyJsonValue | undefined): string {
 	const data = normalizeIdInput(input)
 	let hash = 0
 
@@ -61,20 +73,28 @@ export function generateId(input: JsonValue | undefined): string {
 	return Math.abs(hash).toString(16).padStart(8, '0')
 }
 
+let textEncoder: TextEncoder | undefined
+
 /** Like `generateId`, but a SHA-256 hex digest truncated to `length` chars. */
 export async function sha256Id(
-	input: JsonValue | undefined,
+	input: ReadonlyJsonValue | undefined,
 	length = 16
 ): Promise<string> {
+	if (!Number.isInteger(length) || length < 1 || length > 64) {
+		throw new Error(`Length must be an integer between 1 and 64, got ${length}`)
+	}
+	textEncoder ??= new TextEncoder()
 	const digest = await crypto.subtle.digest(
 		'SHA-256',
-		new TextEncoder().encode(normalizeIdInput(input))
+		textEncoder.encode(normalizeIdInput(input))
 	)
-	return Array.from(new Uint8Array(digest), (byte) =>
-		byte.toString(16).padStart(2, '0')
-	)
-		.join('')
-		.slice(0, length)
+	const bytes = new Uint8Array(digest)
+	const byteCount = Math.ceil(length / 2)
+	let hex = ''
+	for (let index = 0; index < byteCount; index++) {
+		hex += bytes[index]!.toString(16).padStart(2, '0')
+	}
+	return length % 2 === 0 ? hex : hex.slice(0, length)
 }
 
 // Letters that NFKD doesn't split into a base letter plus a combining mark.
@@ -97,11 +117,7 @@ const UNDECOMPOSED_LETTERS: Record<string, string> = {
 	Ð: 'D'
 }
 
-// Built from the table so the pattern and the replacements cannot drift apart.
-const UNDECOMPOSED_PATTERN = new RegExp(
-	`[${Object.keys(UNDECOMPOSED_LETTERS).join('')}]`,
-	'g'
-)
+const UNDECOMPOSED_PATTERN = /[æÆøØœŒßẞđĐłŁþÞðÐ]/g
 
 /** Removes accents and spells out letters like `æ`, `ø` and `ß` in ASCII. */
 function stripAccents(value: string): string {
@@ -116,11 +132,11 @@ function stripAccents(value: string): string {
 
 export type SlugifyOptions = {
 	/** Placed between words (default `'-'`). */
-	separator?: string
+	separator?: string | undefined
 	/** Default `true`. */
-	lowercase?: boolean
+	lowercase?: boolean | undefined
 	/** Cuts the slug to at most this many characters, without a trailing separator. */
-	maxLength?: number
+	maxLength?: number | undefined
 }
 
 /**
@@ -130,6 +146,7 @@ export type SlugifyOptions = {
  */
 export function slugify(value: string, options: SlugifyOptions = {}): string {
 	const { separator = '-', lowercase = true, maxLength } = options
+	if (maxLength !== undefined && !(maxLength > 0)) return ''
 	const slug = stripAccents(value)
 		.replace(/&/g, ' and ')
 		.replace(/[\s\-_/,:;·]+/g, ' ')
@@ -151,6 +168,22 @@ export function slugify(value: string, options: SlugifyOptions = {}): string {
  * `Map` and `Set`. Use it for cache and dedupe keys.
  */
 export function stableStringify(value: unknown): string {
+	if (value === null) return 'null'
+	switch (typeof value) {
+		case 'string':
+			return JSON.stringify(value)
+		case 'number':
+			return Number.isFinite(value) ? String(value) : 'null'
+		case 'boolean':
+			return value ? 'true' : 'false'
+		case 'bigint':
+			return `"${value}n"`
+		case 'undefined':
+		case 'function':
+		case 'symbol':
+			return 'undefined'
+	}
+
 	return (
 		JSON.stringify(value, (_key, item: unknown) => {
 			if (typeof item === 'bigint') return `${item}n`
@@ -158,11 +191,15 @@ export function stableStringify(value: unknown): string {
 			if (item instanceof Set) return { $set: [...item] }
 			if (item && typeof item === 'object' && !Array.isArray(item)) {
 				const record = item as Record<string, unknown>
-				return Object.fromEntries(
-					Object.keys(record)
-						.sort()
-						.map((key) => [key, record[key]])
-				)
+				const keys = Object.keys(record)
+				if (keys.length <= 1) return record
+				keys.sort()
+				const sorted: Record<string, unknown> = Object.create(null)
+				for (let index = 0; index < keys.length; index++) {
+					const key = keys[index]!
+					sorted[key] = record[key]
+				}
+				return sorted
 			}
 			return item
 		}) ?? 'undefined'
@@ -178,20 +215,30 @@ export function stableStringify(value: unknown): string {
 export function truncate(
 	text: string,
 	maxLength: number,
-	options: { ellipsis?: string; wordBoundary?: boolean } = {}
+	options: {
+		ellipsis?: string | undefined
+		wordBoundary?: boolean | undefined
+	} = {}
 ): string {
-	const { ellipsis = '…', wordBoundary = false } = options
-	const characters = graphemes(text)
-	if (characters.length <= maxLength) return text
+	if (!(maxLength > 0)) return ''
+	if (text.length <= maxLength) return text
+	const limit = Math.floor(maxLength)
+	if (limit <= 0) return ''
 
-	const ellipsisCharacters = graphemes(ellipsis)
-	const room = maxLength - ellipsisCharacters.length
-	if (room <= 0) return ellipsisCharacters.slice(0, maxLength).join('')
+	const { ellipsis = '…', wordBoundary = false } = options
+	const characters = takeGraphemes(text, limit + 1)
+	if (characters.length <= limit) return text
+
+	const ellipsisCharacters = takeGraphemes(ellipsis, limit + 1)
+	const room = limit - ellipsisCharacters.length
+	if (room <= 0) return ellipsisCharacters.slice(0, limit).join('')
 
 	let cut = characters.slice(0, room).join('')
 	if (wordBoundary && !/^\s/.test(characters[room] ?? '')) {
 		const lastSpace = cut.search(/\s\S*$/)
-		if (lastSpace > 0) cut = cut.slice(0, lastSpace)
+		if (lastSpace > 0 && /\S/.test(cut.slice(0, lastSpace))) {
+			cut = cut.slice(0, lastSpace)
+		}
 	}
 	return cut.trimEnd() + ellipsis
 }
@@ -202,8 +249,9 @@ export function normalizeWhitespace(text: string): string {
 }
 
 /**
- * Escapes text for literal use in a `RegExp`. `-` becomes `\x2d` so the result
- * is also valid with the `u` and `v` flags.
+ * Escapes text for literal use in a `RegExp` pattern (including `u` and `v`
+ * flags). `-` becomes `\x2d` so simple character-class interpolation like
+ * `[${escapeRegExp(chars)}]` does not create an unintended range.
  */
 export function escapeRegExp(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&').replace(/-/g, '\\x2d')
@@ -222,10 +270,10 @@ export function matchesSearch(
 	query: string,
 	...fields: (string | null | undefined)[]
 ): boolean {
+	const foldedQuery = foldForSearch(query).trim()
+	if (!foldedQuery) return true
 	const haystack = foldForSearch(fields.filter(Boolean).join('\n'))
-	return foldForSearch(query)
-		.split(/\s+/)
-		.every((term) => haystack.includes(term))
+	return foldedQuery.split(/\s+/).every((term) => haystack.includes(term))
 }
 
 const HAS_LETTER = /\p{L}/u
@@ -239,9 +287,15 @@ const HAS_LETTER = /\p{L}/u
  */
 export function initials(
 	name: string | null | undefined,
-	options: { max?: number } = {}
+	options: { max?: number | undefined } = {}
 ): string {
 	const { max = 2 } = options
+	if (!(max > 0)) return ''
+	const limit = Number.isFinite(max)
+		? Math.floor(max)
+		: Number.POSITIVE_INFINITY
+	if (limit === 0) return ''
+
 	const trimmed = name?.trim() ?? ''
 	const isEmail = /^[^\s@]+@[^\s@]+$/.test(trimmed)
 	const localPart = trimmed.split('@')[0] ?? ''
@@ -251,12 +305,14 @@ export function initials(
 	const words = source.split(/\s+/).filter((word) => HAS_LETTER.test(word))
 	const first = words[0]
 	if (!first) return ''
-	if (words.length === 1) return fromFirstLetter(first, max).toUpperCase()
+	if (words.length === 1) return fromFirstLetter(first, limit).toUpperCase()
 
 	// Keep the last word (the surname) when there are more words than letters.
-	const head = words.slice(0, Math.max(1, max - 1))
+	const head = words.slice(0, Math.max(1, limit - 1))
 	const picked =
-		words.length > max ? [...head, words.at(-1) ?? first].slice(0, max) : words
+		words.length > limit
+			? [...head, words.at(-1) ?? first].slice(0, limit)
+			: words
 	return picked
 		.map((word) => fromFirstLetter(word, 1))
 		.join('')
@@ -292,7 +348,24 @@ function graphemes(text: string): string[] {
 	return Array.from(segmenter.segment(text), ({ segment }) => segment)
 }
 
-function normalizeIdInput(input: JsonValue | undefined): string {
+function takeGraphemes(text: string, limit: number): string[] {
+	const result: string[] = []
+	if (typeof Intl === 'undefined' || !('Segmenter' in Intl)) {
+		for (const char of text) {
+			result.push(char)
+			if (result.length >= limit) break
+		}
+		return result
+	}
+	segmenter ??= new Intl.Segmenter()
+	for (const { segment } of segmenter.segment(text)) {
+		result.push(segment)
+		if (result.length >= limit) break
+	}
+	return result
+}
+
+function normalizeIdInput(input: ReadonlyJsonValue | undefined): string {
 	if (input === undefined) return 'undefined'
 	if (input === null) return 'null'
 	if (typeof input === 'string') {
@@ -304,7 +377,7 @@ function normalizeIdInput(input: JsonValue | undefined): string {
 	return JSON.stringify(sortJsonValue(input))
 }
 
-function sortJsonValue(value: JsonValue | undefined): JsonValue | null {
+function sortJsonValue(value: ReadonlyJsonValue | undefined): JsonValue | null {
 	if (value === undefined) return null
 
 	if (Array.isArray(value)) {
@@ -315,7 +388,10 @@ function sortJsonValue(value: JsonValue | undefined): JsonValue | null {
 		return Object.fromEntries(
 			Object.entries(value)
 				.filter(([, itemValue]) => itemValue !== undefined)
-				.sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey))
+				// Code-unit order, so ids don't depend on the runtime's locale data.
+				.sort(([leftKey], [rightKey]) =>
+					leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0
+				)
 				.map(([key, itemValue]) => [key, sortJsonValue(itemValue)])
 		)
 	}
@@ -331,24 +407,35 @@ function safeDecodeURIComponent(value: string): string {
 	}
 }
 
+const HTML_ESCAPE_PATTERN = /[&<>"']/g
+
 /** Escapes `& < > " '` for HTML or XML text and attribute values. */
 export function escapeHtml(text: string): string {
-	return text
-		.replace(/&/g, '&amp;')
-		.replace(/</g, '&lt;')
-		.replace(/>/g, '&gt;')
-		.replace(/"/g, '&quot;')
-		.replace(/'/g, '&#39;')
+	return text.replace(HTML_ESCAPE_PATTERN, (char) => {
+		switch (char) {
+			case '&':
+				return '&amp;'
+			case '<':
+				return '&lt;'
+			case '>':
+				return '&gt;'
+			case '"':
+				return '&quot;'
+			default:
+				return '&#39;'
+		}
+	})
 }
 
 /**
- * Pictographs plus the parts that build an emoji sequence: regional indicators
- * (flags), skin tones, the keycap combiner, the emoji variation selector and
- * the zero-width joiner. Digits, `#` and `*` also carry the `Emoji` property
- * but are ordinary text, so they are deliberately not matched.
+ * Whole emoji sequences: subdivision flags (🏴 plus tag characters), keycaps
+ * (`1️⃣`), regional-indicator flags, and pictographs with an optional skin tone
+ * or emoji variation selector, chained by zero-width joiners. A joiner is only
+ * removed inside an emoji sequence, so Arabic and Indic text that uses it to
+ * shape letters survives. Bare digits, `#` and `*` are ordinary text.
  */
 const EMOJI_PATTERN =
-	/[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u{20E3}\u{FE0F}\u{200D}]/gu
+	/\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}|[0-9#*]\u{FE0F}?\u{20E3}|[\u{1F1E6}-\u{1F1FF}]{1,2}|\p{Extended_Pictographic}[\u{FE0F}\u{1F3FB}-\u{1F3FF}]?(?:\u{200D}\p{Extended_Pictographic}[\u{FE0F}\u{1F3FB}-\u{1F3FF}]?)*/gu
 
 /**
  * Removes emoji and tidies the spacing they leave, so `'Hi there 👋, welcome'`
@@ -385,7 +472,15 @@ export function fileExtension(filename: string): string | undefined {
  * JSON column. Throws on `bigint` and circular references.
  */
 export function toJsonValue(value: unknown): JsonValue {
-	// JSON.stringify returns undefined for top-level undefined, so this covers it too.
+	if (value === null || value === undefined) return null
+	switch (typeof value) {
+		case 'string':
+		case 'boolean':
+			return value
+		case 'number':
+			return Number.isFinite(value) ? (value === 0 ? 0 : value) : null
+	}
+	// JSON.stringify returns undefined for non-serializable values like functions/symbols.
 	const text = JSON.stringify(value)
 	return text === undefined ? null : (JSON.parse(text) as JsonValue)
 }

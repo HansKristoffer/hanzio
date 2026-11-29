@@ -8,11 +8,16 @@ export function createMinMaxFilter<T extends z.ZodType>(schema: T) {
 	return z.object({ min: schema.optional(), max: schema.optional() })
 }
 
-export const zodMinMaxFilter = createMinMaxFilter(z.number())
+export const zodMinMaxFilter = /* @__PURE__ */ createMinMaxFilter(
+	/* @__PURE__ */ z.number()
+)
 
 export type ZodMinMaxFilter = z.infer<typeof zodMinMaxFilter>
 
-export type MinMaxFilter<T> = { min?: T; max?: T }
+export type MinMaxFilter<T> = {
+	readonly min?: T | undefined
+	readonly max?: T | undefined
+}
 
 function toRange<T>(
 	filter: MinMaxFilter<T> | undefined,

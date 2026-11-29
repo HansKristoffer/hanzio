@@ -17,11 +17,11 @@ export interface StorageItemOptions<T> {
 	/** Returned when nothing is stored or the stored value can't be read. */
 	fallback: T
 	/** Validates the deserialized value, e.g. `schema.parse`. Throwing means `fallback`. */
-	parse?: (raw: unknown) => T
+	parse?: ((raw: unknown) => T) | undefined
 	/** Defaults to `JSON.stringify`. */
-	serialize?: (value: T) => string
+	serialize?: ((value: T) => string) | undefined
 	/** Defaults to `JSON.parse`. */
-	deserialize?: (raw: string) => unknown
+	deserialize?: ((raw: string) => unknown) | undefined
 }
 
 export interface StorageItem<T> {
@@ -65,12 +65,22 @@ type EventTargetLike = Record<
 
 let sharedMemoryStorage: SyncStorageLike | undefined
 
+function isSyncStorageLike(value: unknown): value is SyncStorageLike {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		typeof (value as Partial<SyncStorageLike>).getItem === 'function' &&
+		typeof (value as Partial<SyncStorageLike>).setItem === 'function' &&
+		typeof (value as Partial<SyncStorageLike>).removeItem === 'function'
+	)
+}
+
 // Reading `localStorage` itself throws in sandboxed iframes and some private modes.
+// Node 25+ also exposes a stub `localStorage` object without Storage methods when no file is set.
 function defaultStorage(): SyncStorageLike {
 	try {
-		const storage = (globalThis as { localStorage?: SyncStorageLike })
-			.localStorage
-		if (storage) return storage
+		const storage = (globalThis as { localStorage?: unknown }).localStorage
+		if (isSyncStorageLike(storage)) return storage
 	} catch {
 		// Fall through to the shared in-memory store.
 	}
@@ -104,10 +114,25 @@ function createCodec<T>(options: StorageItemOptions<T>) {
  * storage throws (quota, Safari private mode, sandboxed iframes) the latest
  * value is kept in memory for this item, so reads stay consistent this session.
  */
+export function createStorageItem<T>(options: {
+	key: string
+	fallback: NoInfer<T>
+	parse: (raw: unknown) => T
+	serialize?: ((value: NoInfer<T>) => string) | undefined
+	deserialize?: ((raw: string) => unknown) | undefined
+	storage?: SyncStorageLike | undefined
+}): StorageItem<T>
 export function createStorageItem<T>(
-	options: StorageItemOptions<T> & { storage?: SyncStorageLike }
+	options: Omit<StorageItemOptions<T>, 'parse'> & {
+		parse?: undefined
+		storage?: SyncStorageLike | undefined
+	}
+): StorageItem<T>
+export function createStorageItem<T>(
+	options: StorageItemOptions<T> & { storage?: SyncStorageLike | undefined }
 ): StorageItem<T> {
-	const { key, fallback, storage = defaultStorage() } = options
+	const { key, fallback, storage: explicitStorage } = options
+	const resolveStorage = () => explicitStorage ?? defaultStorage()
 	const { serialize, decode } = createCodec(options)
 	// Set when a write failed; wins over whatever the storage still holds.
 	let mirror: { value: T } | undefined
@@ -124,7 +149,7 @@ export function createStorageItem<T>(
 	const get = () => {
 		if (mirror) return mirror.value
 		try {
-			return decode(storage.getItem(key))
+			return decode(resolveStorage().getItem(key))
 		} catch {
 			return fallback
 		}
@@ -133,8 +158,17 @@ export function createStorageItem<T>(
 	return {
 		key,
 		get,
-		set: (value) => write(value, () => storage.setItem(key, serialize(value))),
-		remove: () => write(fallback, () => storage.removeItem(key)),
+		set: (value) =>
+			write(value, () => {
+				const storage = resolveStorage()
+				const serialized = serialize(value)
+				if (typeof serialized !== 'string') {
+					storage.removeItem(key)
+				} else {
+					storage.setItem(key, serialized)
+				}
+			}),
+		remove: () => write(fallback, () => resolveStorage().removeItem(key)),
 		subscribe(listener) {
 			const target = globalThis as unknown as Partial<EventTargetLike>
 			if (!target.addEventListener || !target.removeEventListener) {
@@ -142,7 +176,7 @@ export function createStorageItem<T>(
 			}
 			const onStorage = (event: StorageEventLike) => {
 				// `key` is null when the other tab called `storage.clear()`.
-				if (event.storageArea !== storage) return
+				if (event.storageArea !== resolveStorage()) return
 				if (event.key !== key && event.key !== null) return
 				mirror = undefined
 				listener(get())
@@ -157,19 +191,35 @@ export function createStorageItem<T>(
  * `createStorageItem` for async stores such as React Native's `AsyncStorage`.
  * Never rejects; same fallback and in-memory mirror behavior.
  */
+export function createAsyncStorageItem<T>(options: {
+	key: string
+	fallback: NoInfer<T>
+	parse: (raw: unknown) => T
+	serialize?: ((value: NoInfer<T>) => string) | undefined
+	deserialize?: ((raw: string) => unknown) | undefined
+	storage: AsyncStorageLike
+}): AsyncStorageItem<T>
+export function createAsyncStorageItem<T>(
+	options: Omit<StorageItemOptions<T>, 'parse'> & {
+		parse?: undefined
+		storage: AsyncStorageLike
+	}
+): AsyncStorageItem<T>
 export function createAsyncStorageItem<T>(
 	options: StorageItemOptions<T> & { storage: AsyncStorageLike }
 ): AsyncStorageItem<T> {
 	const { key, fallback, storage } = options
 	const { serialize, decode } = createCodec(options)
 	let mirror: { value: T } | undefined
+	let writeSeq = 0
 
 	const write = async (value: T, action: () => Promise<void>) => {
+		const seq = ++writeSeq
 		try {
 			await action()
-			mirror = undefined
+			if (seq === writeSeq) mirror = undefined
 		} catch {
-			mirror = { value }
+			if (seq === writeSeq) mirror = { value }
 		}
 	}
 
@@ -183,7 +233,13 @@ export function createAsyncStorageItem<T>(
 				return fallback
 			}
 		},
-		set: (value) => write(value, () => storage.setItem(key, serialize(value))),
+		set: (value) =>
+			write(value, () => {
+				const serialized = serialize(value)
+				return typeof serialized !== 'string'
+					? storage.removeItem(key)
+					: storage.setItem(key, serialized)
+			}),
 		remove: () => write(fallback, () => storage.removeItem(key))
 	}
 }

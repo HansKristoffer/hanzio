@@ -66,3 +66,36 @@ test('optional public keys may be missing and are skipped by getViteDefine', () 
 		readPublicConfig(['VITE_A'], { VITE_A: 'a' }, { optional: ['VITE_A'] })
 	).toThrow('both required and optional: VITE_A')
 })
+
+test('accepts typed interface env objects, deduplicates keys, and reports optional sources', () => {
+	interface ImportMetaEnvLike {
+		readonly VITE_API_URL: string
+		readonly VITE_SENTRY_DSN?: string
+		readonly MODE: string
+	}
+
+	let reads = 0
+	const env: ImportMetaEnvLike = {
+		get VITE_API_URL() {
+			reads++
+
+			return 'https://example.test'
+		},
+		VITE_SENTRY_DSN: 'https://sentry.example.test',
+		MODE: 'production'
+	}
+	const config = readPublicConfig(['VITE_API_URL', 'VITE_API_URL'], env, {
+		optional: ['VITE_SENTRY_DSN', 'VITE_SENTRY_DSN']
+	})
+
+	expect(reads).toBe(1)
+	expect(config.secret('VITE_API_URL')).toBe('https://example.test')
+	expect(config.optional('VITE_SENTRY_DSN')).toBe('https://sentry.example.test')
+	expect(config.sources()).toEqual({
+		VITE_API_URL: 'public config',
+		VITE_SENTRY_DSN: 'public config'
+	})
+	expect(() => readPublicConfig(['VITE_MISSING', 'VITE_MISSING'], {})).toThrow(
+		'Missing required public configuration: VITE_MISSING'
+	)
+})

@@ -7,8 +7,8 @@ export type InfisicalProjectOptions = {
 
 	/** Scope CLI user authentication; machine identities already have an organization. */
 	readonly organizationId: string
-	readonly siteUrl?: string
-	readonly secretPath?: string
+	readonly siteUrl?: string | undefined
+	readonly secretPath?: string | undefined
 }
 
 export type InfisicalScope<K extends string> = InfisicalProjectOptions &
@@ -18,13 +18,58 @@ export type InfisicalScope<K extends string> = InfisicalProjectOptions &
 		readonly siteUrl: string
 	}
 
-export function validateInfisicalScope(options: InfisicalScope<string>): void {
-	validateInfisicalOrganizationId(options.organizationId)
+/** Everything that can be checked before an environment is resolved. */
+export function validateInfisicalProject(
+	options: InfisicalProjectOptions
+): void {
+	validateInfisicalId('organizationId', options.organizationId)
+	validateInfisicalId('projectId', options.projectId)
 
+	if (options.siteUrl !== undefined) {
+		validateInfisicalSiteUrl(options.siteUrl)
+	}
+
+	const secretPath = options.secretPath ?? '/'
+
+	if (typeof secretPath !== 'string' || !secretPath.startsWith('/')) {
+		throw new SecretLoadError(
+			'CONFIGURATION',
+			`Infisical secretPath must start with /, got ${JSON.stringify(secretPath)}.`
+		)
+	}
+}
+
+export function validateInfisicalScope(options: InfisicalScope<string>): void {
+	// A scope always carries its resolved siteUrl; project options may omit it.
+	validateInfisicalProject({ ...options, siteUrl: options.siteUrl ?? '' })
+
+	if (!isSlug(options.environment)) {
+		throw new SecretLoadError(
+			'CONFIGURATION',
+			'Infisical environment is required and must be a nonempty slug without whitespace.'
+		)
+	}
+}
+
+export function validateInfisicalAuthMode(auth: unknown): void {
+	if (
+		auth !== undefined &&
+		auth !== 'auto' &&
+		auth !== 'http' &&
+		auth !== 'cli'
+	) {
+		throw new SecretLoadError(
+			'CONFIGURATION',
+			`Infisical auth must be 'auto', 'http' or 'cli', got ${JSON.stringify(auth)}.`
+		)
+	}
+}
+
+function validateInfisicalSiteUrl(siteUrl: unknown): void {
 	let url: URL
 
 	try {
-		url = new URL(options.siteUrl)
+		url = new URL(typeof siteUrl === 'string' ? siteUrl : '')
 	} catch {
 		throw new SecretLoadError('CONFIGURATION', 'Invalid Infisical siteUrl.')
 	}
@@ -42,45 +87,21 @@ export function validateInfisicalScope(options: InfisicalScope<string>): void {
 			'Infisical siteUrl must be an HTTP(S) URL without credentials, query, or fragment.'
 		)
 	}
+}
 
-	validateInfisicalProjectId(options.projectId)
-
-	if (typeof options.environment !== 'string' || !options.environment.trim()) {
+// Validate at configuration time, including for JavaScript callers and local-only loads.
+function validateInfisicalId(
+	field: 'organizationId' | 'projectId',
+	id: unknown
+): void {
+	if (!isSlug(id)) {
 		throw new SecretLoadError(
 			'CONFIGURATION',
-			'Infisical environment is required and must be a nonempty slug.'
-		)
-	}
-
-	const secretPath = options.secretPath ?? '/'
-
-	if (typeof secretPath !== 'string' || !secretPath.startsWith('/')) {
-		throw new SecretLoadError(
-			'CONFIGURATION',
-			`Infisical secretPath must start with /, got ${JSON.stringify(secretPath)}.`
+			`Infisical ${field} is required and must be a nonempty ID without whitespace.`
 		)
 	}
 }
 
-export function validateInfisicalProjectId(projectId: unknown): void {
-	if (typeof projectId !== 'string' || !projectId.trim()) {
-		throw new SecretLoadError(
-			'CONFIGURATION',
-			'Infisical projectId is required and must be a nonempty ID.'
-		)
-	}
-}
-
-/** Validate at configuration time, including for JavaScript callers and local-only loads. */
-export function validateInfisicalOrganizationId(organizationId: unknown): void {
-	if (
-		typeof organizationId !== 'string' ||
-		!organizationId.trim() ||
-		/\s/.test(organizationId)
-	) {
-		throw new SecretLoadError(
-			'CONFIGURATION',
-			'Infisical organizationId is required and must be a nonempty ID without whitespace.'
-		)
-	}
+function isSlug(value: unknown): value is string {
+	return typeof value === 'string' && value !== '' && !/\s/.test(value)
 }

@@ -24,8 +24,12 @@ describe('array utilities', () => {
 	})
 
 	test('chunkArray rejects non-positive and non-integer sizes', () => {
-		expect(() => chunkArray([1], 0)).toThrow('positive integer')
-		expect(() => chunkArray([1], 1.5)).toThrow('positive integer')
+		expect(() => chunkArray([1], 0)).toThrow('positive integer, got 0')
+		expect(() => chunkArray([1], -2)).toThrow('positive integer, got -2')
+		expect(() => chunkArray([1], 1.5)).toThrow('positive integer, got 1.5')
+		expect(() => chunkArray([1], Number.NaN)).toThrow(
+			'positive integer, got NaN'
+		)
 	})
 
 	test('findArrayDifferenceByKey groups new, upsert, and delete items', () => {
@@ -87,6 +91,28 @@ describe('array utilities', () => {
 		).toEqual([])
 	})
 
+	test('findArrayDifferenceByKey calls key function once per item and accepts explicit undefined isEqual', () => {
+		let calls = 0
+		const current = [{ id: 1 }, { id: 2 }, { id: 3 }]
+		const next = [{ id: 2 }, { id: 4 }]
+		const diff = findArrayDifferenceByKey(
+			current,
+			next,
+			(item) => {
+				calls++
+				return item.id
+			},
+			{ isEqual: undefined }
+		)
+
+		expect(calls).toBe(current.length + next.length)
+		expect(diff).toEqual({
+			new: [{ id: 4 }],
+			upsert: [{ id: 2 }],
+			delete: [{ id: 1 }, { id: 3 }]
+		})
+	})
+
 	test('getUniqueValues keeps first unique serialized value', () => {
 		expect(getUniqueValues([1, 1, 2, 3, 2])).toEqual([1, 2, 3])
 		expect(getUniqueValues([{ id: 1 }, { id: 1 }, { id: 2 }])).toEqual([
@@ -99,6 +125,29 @@ describe('array utilities', () => {
 				{ b: 2, a: 1 }
 			])
 		).toEqual([{ a: 1, b: 2 }])
+	})
+
+	test('getUniqueValues distinguishes primitives that collide in JSON serialization', () => {
+		const result = getUniqueValues([
+			null,
+			Number.NaN,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			10n,
+			'10n',
+			undefined,
+			'undefined'
+		])
+		expect(result).toHaveLength(8)
+		expect(result[0]).toBeNull()
+		expect(Number.isNaN(result[1])).toBe(true)
+		expect(result[2]).toBe(Number.POSITIVE_INFINITY)
+		expect(result[3]).toBe(Number.NEGATIVE_INFINITY)
+		expect(result[4]).toBe(10n)
+		expect(result[5]).toBe('10n')
+		expect(result[6]).toBeUndefined()
+		expect(result[7]).toBe('undefined')
 	})
 
 	test('getUniqueValuesByKey keeps first item for each key value', () => {
@@ -211,6 +260,54 @@ describe('array utilities', () => {
 		expect(missing).toBeUndefined()
 	})
 
+	test('keyBy results are partial records', () => {
+		const keyed = keyBy([{ id: 'a' as 'a' | 'b' }], 'id')
+		const missing: { id: 'a' | 'b' } | undefined = keyed.b
+		expect(missing).toBeUndefined()
+
+		const byFn = keyBy([1, 2], (value) => `n${value}`)
+		// @ts-expect-error keyBy values may be missing
+		const _required: number = byFn.n3
+		expect(byFn.n3).toBeUndefined()
+	})
+
+	test('groupBy, countBy and keyBy only accept property-key-valued properties', () => {
+		type Row = {
+			id: number
+			slug?: string | undefined
+			meta: { tag: string }
+			flag: boolean
+		}
+		const rows: Row[] = [
+			{ id: 1, slug: 'a', meta: { tag: 'x' }, flag: true },
+			{ id: 2, meta: { tag: 'y' }, flag: false }
+		]
+
+		const bySlug = groupBy(rows, 'slug')
+		const slugGroup: Row[] | undefined = bySlug.a
+		expect(slugGroup).toEqual([rows[0]!])
+		const byId: Partial<Record<number, number>> = countBy(rows, 'id')
+		expect(byId).toEqual({ 1: 1, 2: 1 })
+		expect(keyBy(rows, 'id')[2]).toBe(rows[1]!)
+
+		function _rejectsNonKeyProperties() {
+			// @ts-expect-error objects cannot be record keys
+			groupBy(rows, 'meta')
+			// @ts-expect-error booleans cannot be record keys
+			countBy(rows, 'flag')
+			// @ts-expect-error objects cannot be record keys
+			keyBy(rows, 'meta')
+		}
+	})
+
+	test('compact infers NonNullable item types', () => {
+		const values: (string | number | null | undefined)[] = ['a', null, 1]
+		const compacted: (string | number)[] = compact(values)
+		// @ts-expect-error null was removed
+		const _withNull: null[] = compact(values)
+		expect(compacted).toEqual(['a', 1])
+	})
+
 	test('countBy counts by property or callback', () => {
 		const items = [{ type: 'a' }, { type: 'b' }, { type: 'a' }]
 		expect(countBy(items, 'type')).toEqual({ a: 2, b: 1 })
@@ -279,5 +376,195 @@ describe('array utilities', () => {
 		expect(range(3, 0)).toEqual([3, 2, 1])
 		expect(range(0, 3, -1)).toEqual([])
 		expect(() => range(0, 3, 0)).toThrow('zero')
+	})
+
+	test('range guards float overshoot and rejects non-finite arguments', () => {
+		const asc = range(0.1, 0.4, 0.1)
+		expect(asc).toHaveLength(3)
+		expect(asc.every((n) => n < 0.4)).toBe(true)
+
+		const desc = range(0.4, 0.1, -0.1)
+		expect(desc).toHaveLength(3)
+		expect(desc.every((n) => n > 0.1)).toBe(true)
+
+		expect(() => range(Number.NaN)).toThrow('NaN')
+		expect(() => range(Number.POSITIVE_INFINITY, 5)).toThrow('Infinity')
+		expect(() => range(0, Number.POSITIVE_INFINITY)).toThrow('Infinity')
+		expect(() => range(0, 5, Number.NaN)).toThrow('NaN')
+		expect(() => range(0, 5, Number.POSITIVE_INFINITY)).toThrow('Infinity')
+		expect(() => range(-1e308, 1e308, 1)).toThrow(RangeError)
+	})
+
+	test('groupBy, countBy and keyBy safely handle prototype property keys', () => {
+		const items = [
+			{ key: '__proto__', id: 1 },
+			{ key: '__proto__', id: 2 },
+			{ key: 'constructor', id: 3 },
+			{ key: 'toString', id: 4 }
+		]
+
+		const grouped = groupBy(items, 'key')
+		expect(Object.getPrototypeOf(grouped)).toBe(Object.prototype)
+		expect(Object.hasOwn(grouped, '__proto__')).toBe(true)
+		expect(
+			Object.getOwnPropertyDescriptor(grouped, '__proto__')?.value
+		).toEqual([items[0]!, items[1]!])
+		expect(
+			Object.getOwnPropertyDescriptor(grouped, 'constructor')?.value
+		).toEqual([items[2]!])
+		expect(Object.getOwnPropertyDescriptor(grouped, 'toString')?.value).toEqual(
+			[items[3]!]
+		)
+
+		const counted = countBy(items, 'key')
+		expect(Object.getPrototypeOf(counted)).toBe(Object.prototype)
+		expect(Object.hasOwn(counted, '__proto__')).toBe(true)
+		expect(Object.getOwnPropertyDescriptor(counted, '__proto__')?.value).toBe(2)
+		expect(Object.getOwnPropertyDescriptor(counted, 'constructor')?.value).toBe(
+			1
+		)
+		expect(Object.getOwnPropertyDescriptor(counted, 'toString')?.value).toBe(1)
+
+		const keyed = keyBy(items, 'key')
+		expect(Object.getPrototypeOf(keyed)).toBe(Object.prototype)
+		expect(Object.hasOwn(keyed, '__proto__')).toBe(true)
+		expect(Object.getOwnPropertyDescriptor(keyed, '__proto__')?.value).toEqual(
+			items[1]!
+		)
+		expect(
+			Object.getOwnPropertyDescriptor(keyed, 'constructor')?.value
+		).toEqual(items[2]!)
+		expect(Object.getOwnPropertyDescriptor(keyed, 'toString')?.value).toEqual(
+			items[3]!
+		)
+	})
+
+	test('partition narrows matched and unmatched tuples with type predicates', () => {
+		const mixed: (string | number | boolean)[] = [1, 'a', true, 2, 'b']
+		const [strings, rest] = partition(
+			mixed,
+			(item): item is string => typeof item === 'string'
+		)
+		const _typedStrings: string[] = strings
+		const _typedRest: (number | boolean)[] = rest
+		const _typeCheck = () => {
+			// @ts-expect-error strings does not contain numbers
+			const _badMatched: number[] = strings
+			// @ts-expect-error rest excludes string
+			const _badUnmatched: string[] = rest
+			void _badMatched
+			void _badUnmatched
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+		expect(_typedStrings).toEqual(['a', 'b'])
+		expect(_typedRest).toEqual([1, true, 2])
+	})
+
+	test('pickItemsInArray handles empty and large value lists and narrows multi-literal and wide unions', () => {
+		const rows = [
+			{ id: 1 },
+			{ id: 2 },
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 }
+		]
+		expect(pickItemsInArray(rows, 'id', [])).toEqual([])
+		expect(pickItemsInArray(rows, 'id', [1, 2, 3, 5, 6])).toEqual([
+			{ id: 1 },
+			{ id: 2 },
+			{ id: 3 },
+			{ id: 5 },
+			{ id: 6 }
+		])
+
+		type Event =
+			| { kind: 'click' | 'hover'; x: number }
+			| { kind: 'keydown'; key: string }
+		const events: Event[] = [
+			{ kind: 'click', x: 10 },
+			{ kind: 'keydown', key: 'Enter' }
+		]
+		const pointerEvents = pickItemsInArray(events, 'kind', ['click'])
+		const _narrowPointer: { kind: 'click' | 'hover'; x: number }[] =
+			pointerEvents
+		expect(_narrowPointer).toEqual([{ kind: 'click', x: 10 }])
+
+		type WideUnion =
+			| { type: 'user'; name: string }
+			| { type: string; data: unknown }
+		const mixed: WideUnion[] = [
+			{ type: 'user', name: 'Ada' },
+			{ type: 'user', data: 42 }
+		]
+		const matched = pickItemsInArray(mixed, 'type', ['user'])
+		const _typeCheck = () => {
+			// @ts-expect-error keydown was excluded from pointerEvents
+			const _badPointer: { kind: 'keydown'; key: string }[] = pointerEvents
+			// @ts-expect-error wide `{ type: string }` member can match 'user' and must not be dropped
+			const _unsoundNarrow: { type: 'user'; name: string }[] = matched
+			void _badPointer
+			void _unsoundNarrow
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+		expect(matched).toEqual(mixed)
+	})
+
+	test('sortBy evaluates keys lazily, fast-paths short arrays and puts NaN/Invalid Date last', () => {
+		const single = [{ n: 1 }]
+		let singleCalls = 0
+		const singleCopy = sortBy(single, (item) => {
+			singleCalls++
+			return item.n
+		})
+		expect(singleCopy).toEqual(single)
+		expect(singleCopy).not.toBe(single)
+		expect(singleCalls).toBe(0)
+
+		const items = [
+			{ group: 2, tie: 'b' },
+			{ group: 1, tie: 'a' },
+			{ group: 3, tie: 'c' },
+			{ group: 2, tie: 'a' }
+		]
+		let primaryCalls = 0
+		let tieCalls = 0
+		const sorted = sortBy(
+			items,
+			(item) => {
+				primaryCalls++
+				return item.group
+			},
+			(item) => {
+				tieCalls++
+				return item.tie
+			}
+		)
+		expect(primaryCalls).toBe(items.length)
+		// Only the two items in group 2 tie on the primary key.
+		expect(tieCalls).toBe(2)
+		expect(sorted).toEqual([items[1]!, items[3]!, items[0]!, items[2]!])
+
+		expect(sortBy([Number.NaN, 3, null, 1, undefined, 2])).toEqual([
+			1,
+			2,
+			3,
+			Number.NaN,
+			null,
+			undefined
+		])
+		expect(
+			sortBy([Number.NaN, 3, 1, 2], { by: (n) => n, order: 'desc' })
+		).toEqual([3, 2, 1, Number.NaN])
+
+		const badDate = new Date('invalid')
+		const d1 = new Date(1000)
+		const d2 = new Date(2000)
+		expect(sortBy([badDate, d2, d1])).toEqual([d1, d2, badDate])
+		expect(sortBy([badDate, d1, d2], { by: (d) => d, order: 'desc' })).toEqual([
+			d2,
+			d1,
+			badDate
+		])
 	})
 })

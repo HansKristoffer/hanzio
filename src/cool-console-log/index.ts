@@ -40,10 +40,6 @@ export const terminalColors = {
 
 export type TerminalColor = keyof typeof terminalColors
 
-const noColors = Object.fromEntries(
-	Object.keys(terminalColors).map((key) => [key, ''])
-) as Record<TerminalColor, string>
-
 function getProcessEnvironment():
 	| Record<string, string | undefined>
 	| undefined {
@@ -56,13 +52,17 @@ function isDev(): boolean {
 
 /**
  * Whether stdout should get ANSI colors: `NO_COLOR` disables, `FORCE_COLOR`
- * (other than `'0'`) enables, otherwise only when stdout is a TTY.
- * Always false where `process` doesn't exist (browsers, Workers).
+ * disables for `'0'` or `'false'` and enables for any other non-empty value,
+ * otherwise enabled only when stdout is a TTY. Always false where `process`
+ * doesn't exist (browsers, Workers).
  */
 export function supportsColor(): boolean {
 	const env = getProcessEnvironment()
 	if (!env || env.NO_COLOR) return false
-	if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '0') return true
+	const force = env.FORCE_COLOR
+	if (force !== undefined && force !== '') {
+		return force !== '0' && force !== 'false'
+	}
 	return process.stdout?.isTTY === true
 }
 
@@ -100,11 +100,19 @@ const levelColors: Record<LogLevel, { badge: string; text: string }> = {
 	error: { badge: terminalColors.red, text: terminalColors.brightRed }
 }
 
+const noop: LogMethod = () => {}
+
+function jsonReplacer(_key: string, value: unknown): unknown {
+	if (typeof value === 'bigint') return value.toString()
+	if (value instanceof Error) return String(value)
+	return value
+}
+
 function formatValue(value: unknown): string {
 	if (value instanceof Error) return String(value)
 	if (typeof value !== 'object' || value === null) return String(value)
 	try {
-		return JSON.stringify(value)
+		return JSON.stringify(value, jsonReplacer) ?? 'undefined'
 	} catch {
 		return '[Unserializable]'
 	}
@@ -127,11 +135,13 @@ function formatAttributes(attrs?: LogAttributes): string {
  */
 export type CoolLoggerOptions = {
 	/** Only use colors in development (default: true). Colors also require `supportsColor()`. */
-	colorsInDevOnly?: boolean
+	colorsInDevOnly?: boolean | undefined
 	/** Lowest level that is printed (default: 'debug' in dev, 'info' in production) */
-	minLevel?: LogLevel
+	minLevel?: LogLevel | undefined
 	/** Callback for each log entry, before level filtering (e.g., to add to OpenTelemetry span) */
-	onLog?: (level: LogLevel, message: string, attributes?: LogAttributes) => void
+	onLog?:
+		| ((level: LogLevel, message: string, attributes?: LogAttributes) => void)
+		| undefined
 }
 
 /**
@@ -153,39 +163,66 @@ export function createCoolLogger(options: CoolLoggerOptions = {}): CoolLogger {
 		minLevel = dev ? 'debug' : 'info',
 		onLog
 	} = options
+	if (!Object.hasOwn(levelRank, minLevel)) {
+		throw new TypeError(`Invalid log level: ${String(minLevel)}`)
+	}
+	const minRank = levelRank[minLevel]
 	const useColors = supportsColor() && (!colorsInDevOnly || dev)
 
 	const createLogger = (base?: LogAttributes): CoolLogger => {
-		const createLogMethod =
-			(level: LogLevel): LogMethod =>
-			(message, callAttributes) => {
+		const createLogMethod = (level: LogLevel): LogMethod => {
+			if (levelRank[level] < minRank) {
+				if (!onLog) return noop
+				return (message, callAttributes) => {
+					const attributes =
+						base && callAttributes
+							? { ...base, ...callAttributes }
+							: (callAttributes ?? base)
+					onLog(level, message, attributes)
+				}
+			}
+
+			if (useColors) {
+				const { badge, text } = levelColors[level]
+				const prefix = `${badge}[${level.toUpperCase().padEnd(5)}]${terminalColors.reset} ${text}`
+				return (message, callAttributes) => {
+					const attributes =
+						base && callAttributes
+							? { ...base, ...callAttributes }
+							: (callAttributes ?? base)
+					onLog?.(level, message, attributes)
+					console[level](
+						`${prefix}${message}${terminalColors.reset}${formatAttributes(attributes)}`
+					)
+				}
+			}
+
+			const tag = `[${level.toUpperCase()}]`
+			return (message, callAttributes) => {
 				const attributes =
 					base && callAttributes
 						? { ...base, ...callAttributes }
 						: (callAttributes ?? base)
-
 				onLog?.(level, message, attributes)
-
-				if (levelRank[level] < levelRank[minLevel]) return
-
-				if (useColors) {
-					const { badge, text } = levelColors[level]
-					const label = level.toUpperCase().padEnd(5)
-					const attrStr = formatAttributes(attributes)
-					console.log(
-						`${badge}[${label}]${terminalColors.reset} ${text}${message}${terminalColors.reset}${attrStr}`
-					)
+				if (attributes === undefined) {
+					console[level](tag, message)
 				} else {
-					console[level](`[${level.toUpperCase()}]`, message, attributes ?? '')
+					console[level](tag, message, attributes)
 				}
 			}
+		}
 
 		return {
 			debug: createLogMethod('debug'),
 			info: createLogMethod('info'),
 			warn: createLogMethod('warn'),
 			error: createLogMethod('error'),
-			child: (attributes) => createLogger({ ...base, ...attributes })
+			child: (attributes) => {
+				if (Object.keys(attributes).length === 0) return createLogger(base)
+				return createLogger(
+					base ? { ...base, ...attributes } : { ...attributes }
+				)
+			}
 		}
 	}
 
@@ -211,26 +248,38 @@ export function logOperationSummary(
 	operationName: string,
 	durationMs: number,
 	success: boolean,
-	options: { devOnly?: boolean; error?: unknown } = {}
+	options: { devOnly?: boolean | undefined; error?: unknown } = {}
 ): void {
 	const { devOnly = true, error } = options
 
 	if (devOnly && !isDev()) return
 
-	const c = supportsColor() ? terminalColors : noColors
-	const statusIcon = success
-		? `${c.brightGreen}✓${c.reset}`
-		: `${c.brightRed}✗${c.reset}`
-	const statusColor = success ? c.green : c.red
-	const durationStr = `${c.dim}${durationMs.toFixed(1)}ms${c.reset}`
+	const duration = `${durationMs.toFixed(1)}ms`
+	const errorText =
+		error !== undefined && error !== null
+			? error instanceof Error
+				? error.message
+				: String(error)
+			: ''
 
-	const errorMessage = error
-		? ` ${c.dim}·${c.reset} ${c.red}${error instanceof Error ? error.message : String(error)}${c.reset}`
-		: ''
+	if (supportsColor()) {
+		const c = terminalColors
+		const statusIcon = success
+			? `${c.brightGreen}✓${c.reset}`
+			: `${c.brightRed}✗${c.reset}`
+		const statusColor = success ? c.green : c.red
+		const errorMessage = errorText
+			? ` ${c.dim}·${c.reset} ${c.red}${errorText}${c.reset}`
+			: ''
+		console.log(
+			`${statusColor}${c.bold}${operationName}${c.reset} ${statusIcon} ${c.dim}·${c.reset} ${c.dim}${duration}${c.reset}${errorMessage}`
+		)
+		return
+	}
 
-	console.log(
-		`${statusColor}${c.bold}${operationName}${c.reset} ${statusIcon} ${c.dim}·${c.reset} ${durationStr}${errorMessage}`
-	)
+	const statusIcon = success ? '✓' : '✗'
+	const errorMessage = errorText ? ` · ${errorText}` : ''
+	console.log(`${operationName} ${statusIcon} · ${duration}${errorMessage}`)
 }
 
 /**
@@ -249,7 +298,7 @@ export function logOperationSummary(
  */
 export function startOperation(
 	operationName: string,
-	options: { devOnly?: boolean } = {}
+	options: { devOnly?: boolean | undefined } = {}
 ): (success?: boolean, error?: unknown) => void {
 	const start = performance.now()
 	return (success = true, error) =>
@@ -283,8 +332,24 @@ export function colorize(
 	return `${colorCodes}${text}${terminalColors.reset}`
 }
 
+let graphemeSegmenter: Intl.Segmenter | undefined
+
+function graphemeLength(value: string): number {
+	if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+		graphemeSegmenter ??= new Intl.Segmenter(undefined, {
+			granularity: 'grapheme'
+		})
+		let count = 0
+		for (const _segment of graphemeSegmenter.segment(value)) count += 1
+		return count
+	}
+	return [...value].length
+}
+
 /**
- * Log a styled box/banner to the console (dev only)
+ * Logs a box/banner to the console (dev only by default). Silent in production
+ * when `devOnly` is `true` (default); falls back to a plain `=== text ===` line
+ * when colors aren't supported.
  *
  * @example
  * ```ts
@@ -295,22 +360,32 @@ export function colorize(
 export function logBanner(
 	text: string,
 	color: TerminalColor = 'cyan',
-	options: { devOnly?: boolean } = {}
+	options: { devOnly?: boolean | undefined } = {}
 ): void {
 	const { devOnly = true } = options
 
-	if ((devOnly && !isDev()) || !supportsColor()) {
+	if (devOnly && !isDev()) return
+
+	if (!supportsColor()) {
 		console.log(`=== ${text} ===`)
 		return
 	}
 
 	const c = terminalColors
 	const padding = 2
-	const line = '═'.repeat(text.length + padding * 2)
+	const rows = text.split(/\r?\n/).map((line) => ({
+		line,
+		width: graphemeLength(line)
+	}))
+	const contentWidth = rows.reduce((max, row) => Math.max(max, row.width), 0)
+	const border = '═'.repeat(contentWidth + padding * 2)
 
-	console.log(`${c[color]}╔${line}╗${c.reset}`)
-	console.log(
-		`${c[color]}║${' '.repeat(padding)}${c.bold}${text}${c.reset}${c[color]}${' '.repeat(padding)}║${c.reset}`
-	)
-	console.log(`${c[color]}╚${line}╝${c.reset}`)
+	console.log(`${c[color]}╔${border}╗${c.reset}`)
+	for (const { line, width } of rows) {
+		const rightPadding = ' '.repeat(padding + (contentWidth - width))
+		console.log(
+			`${c[color]}║${' '.repeat(padding)}${c.bold}${line}${c.reset}${c[color]}${rightPadding}║${c.reset}`
+		)
+	}
+	console.log(`${c[color]}╚${border}╝${c.reset}`)
 }

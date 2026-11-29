@@ -12,27 +12,32 @@ export type SealerOptions = {
 	/** High-entropy secret (e.g. `APP_SECRET`). The AES key is derived from it with HKDF-SHA-256. */
 	secret: string | BytesLike
 	/** HKDF salt. Default: empty */
-	salt?: string
+	salt?: string | undefined
 	/** HKDF info; use a distinct value per purpose. Default: `'hanzio.sealer.aes-256-gcm.v1'` */
-	info?: string
+	info?: string | undefined
 	/**
 	 * Older contexts that `open` also tries, so values sealed before a rename or
 	 * a secret rotation stay readable. `seal` always uses the primary options.
 	 * A fallback without a `secret` property uses the primary secret; one whose
 	 * `secret` is `undefined` or empty is skipped, so it can read an optional
 	 * env key: `{ secret: process.env.APP_SECRET_PREVIOUS, info }`.
+	 * Fallback entries do not inherit `salt` or `info` from the primary options:
+	 * they reset to the defaults (`''` and `'hanzio.sealer.aes-256-gcm.v1'`)
+	 * unless explicitly set on the fallback entry.
 	 */
-	fallbacks?: readonly {
-		secret?: string | BytesLike | undefined
-		salt?: string
-		info?: string
-	}[]
+	fallbacks?:
+		| readonly {
+				secret?: string | BytesLike | undefined
+				salt?: string | undefined
+				info?: string | undefined
+		  }[]
+		| undefined
 	/**
 	 * `open` and `openJson` return a value that was never sealed unchanged
 	 * (`{}`, a legacy plaintext) instead of throwing. Malformed envelopes and
 	 * other envelope versions still throw.
 	 */
-	passthroughUnsealed?: boolean
+	passthroughUnsealed?: boolean | undefined
 }
 
 export type Sealer = {
@@ -78,14 +83,23 @@ const DEFAULT_INFO = 'hanzio.sealer.aes-256-gcm.v1'
 
 /** Every key context `open` tries, primary first. */
 export function sealerKeyInputs(options: SealerOptions) {
-	const secret = toBytes(options.secret)
+	// Copy secrets up front so caller buffer mutation cannot affect lazy HKDF derivation.
+	const secret = new Uint8Array(toBytes(options.secret))
 	if (secret.length === 0) {
 		throw new TypeError('Sealer secret must not be empty')
 	}
 	const contexts = [options, ...(options.fallbacks ?? [])].flatMap(
-		(context) => {
-			const own = 'secret' in context ? context.secret : secret
-			const bytes = own === undefined ? undefined : toBytes(own)
+		(context, index) => {
+			if (index === 0) {
+				const { salt = '', info = DEFAULT_INFO } = context
+				return [{ secret, salt, info }]
+			}
+			const bytes =
+				'secret' in context
+					? context.secret === undefined
+						? undefined
+						: new Uint8Array(toBytes(context.secret))
+					: secret
 			if (!bytes?.length) return []
 			const { salt = '', info = DEFAULT_INFO } = context
 			return [{ secret: bytes, salt, info }]
@@ -165,7 +179,7 @@ export function createSealer(options: SealerOptions): Sealer {
 			keys[index] = key
 			// A failed derivation is dropped so the next call tries again.
 			key.catch(() => {
-				keys[index] = undefined
+				if (keys[index] === key) keys[index] = undefined
 			})
 		}
 		return key

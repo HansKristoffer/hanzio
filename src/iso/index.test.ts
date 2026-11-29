@@ -1,13 +1,16 @@
 import { describe, expect, expectTypeOf, test } from 'bun:test'
 import {
 	type CountryCode,
+	type CurrencyCode,
 	countryCodes,
 	countryFlag,
+	countryNames,
 	currencyCodes,
 	currencyNames,
 	isCountryCode,
 	isCurrencyCode,
 	isLanguageCode,
+	type LanguageCode,
 	languageCodes,
 	languageFromE164PhoneNumber,
 	languageNames,
@@ -27,6 +30,19 @@ describe('countries', () => {
 	test('countryFlag builds the regional-indicator pair', () => {
 		expect(countryFlag('DK')).toBe('🇩🇰')
 		expect(countryFlag('US')).toBe('🇺🇸')
+	})
+
+	test('names use the current short English form', () => {
+		expect(countryNames.AX).toBe('Åland Islands')
+		expect(countryNames.BL).toBe('Saint Barthélemy')
+		expect(countryNames.CD).toBe('Congo (Kinshasa)')
+		expect(countryNames.CG).toBe('Congo (Brazzaville)')
+		expect(countryNames.HM).toBe('Heard and McDonald Islands')
+		expect(countryNames.MK).toBe('North Macedonia')
+		expect(countryNames.RE).toBe('Réunion')
+		expect(countryNames.ST).toBe('São Tomé and Príncipe')
+		expect(countryNames.SZ).toBe('Eswatini')
+		expect(currencyNames.XCG).toBe('Caribbean Guilder')
 	})
 })
 
@@ -79,8 +95,55 @@ describe('languageFromE164PhoneNumber', () => {
 	test('returns null for missing, short, or unmapped numbers', () => {
 		expect(languageFromE164PhoneNumber(null)).toBeNull()
 		expect(languageFromE164PhoneNumber('')).toBeNull()
+		expect(languageFromE164PhoneNumber('+1')).toBeNull()
 		expect(languageFromE164PhoneNumber('+45')).toBeNull()
+		expect(languageFromE164PhoneNumber('+351')).toBeNull()
 		expect(languageFromE164PhoneNumber('+358401234567')).toBeNull()
 		expect(languageFromE164PhoneNumber('4512345678')).toBe('da')
+	})
+
+	test('returns null unless the number has 7 to 15 digits', () => {
+		expect(languageFromE164PhoneNumber('+451234')).toBeNull()
+		expect(languageFromE164PhoneNumber('+4512345')).toBe('da')
+		expect(languageFromE164PhoneNumber('+451234567890123')).toBe('da')
+		expect(languageFromE164PhoneNumber('+4512345678901234')).toBeNull()
+		expect(languageFromE164PhoneNumber('+45 12 34')).toBeNull()
+		expect(languageFromE164PhoneNumber('+45 12 34 56')).toBe('da')
+		expect(languageFromE164PhoneNumber('call me')).toBeNull()
+	})
+})
+
+describe('types', () => {
+	test('narrows guards and preserves literal unions', () => {
+		expectTypeOf<'EUR'>().toExtend<CurrencyCode>()
+		expectTypeOf<'da'>().toExtend<LanguageCode>()
+		expectTypeOf(countryCodes).toEqualTypeOf<readonly CountryCode[]>()
+		expectTypeOf(currencyCodes).toEqualTypeOf<readonly CurrencyCode[]>()
+		expectTypeOf(languageCodes).toEqualTypeOf<readonly LanguageCode[]>()
+		expectTypeOf(
+			matchLanguageCode('en-GB')
+		).toEqualTypeOf<LanguageCode | null>()
+		expectTypeOf(
+			languageFromE164PhoneNumber('+4512345678')
+		).toEqualTypeOf<LanguageCode | null>()
+
+		const unknownValue: unknown = 'DK'
+		if (isCountryCode(unknownValue)) {
+			expectTypeOf(unknownValue).toEqualTypeOf<CountryCode>()
+		}
+		if (isCurrencyCode(unknownValue)) {
+			expectTypeOf(unknownValue).toEqualTypeOf<CurrencyCode>()
+		}
+		if (isLanguageCode(unknownValue)) {
+			expectTypeOf(unknownValue).toEqualTypeOf<LanguageCode>()
+		}
+
+		const _typeCheck = () => {
+			// @ts-expect-error lowercase code is not a valid CountryCode
+			countryFlag('dk')
+			// @ts-expect-error unknown country code
+			countryFlag('ZZ')
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

@@ -42,15 +42,20 @@ export type ActionHandlerFn<TContext, TData = unknown, TResult = unknown> = (
 
 export type ActionDataMap<TAction extends string> = Record<TAction, unknown>
 export type ActionResultMap<TAction extends string> = Record<TAction, unknown>
+type ActionEntry<M, A extends string> = A extends keyof M ? M[A] : unknown
 export type StateKey<TContext, TState extends string> = {
-	[K in keyof TContext]: TContext[K] extends TState ? K : never
+	[K in keyof TContext]: [TContext[K]] extends [TState]
+		? [TState] extends [TContext[K]]
+			? K
+			: never
+		: never
 }[keyof TContext]
 
 export type ActionExecutionResult<TState extends string, TResult = unknown> =
 	| {
 			success: true
 			newState: TState
-			result?: TResult
+			result?: TResult | undefined
 	  }
 	| {
 			success: false
@@ -64,71 +69,93 @@ export interface StateMachineConfig<
 	TState extends string,
 	TAction extends string,
 	TContext,
-	TActionDataMap extends ActionDataMap<TAction> = ActionDataMap<TAction>,
-	TActionResultMap extends ActionResultMap<TAction> = ActionResultMap<TAction>
+	TActionDataMap extends Partial<Record<TAction, unknown>> = Record<
+		TAction,
+		unknown
+	>,
+	TActionResultMap extends Partial<Record<TAction, unknown>> = Record<
+		TAction,
+		unknown
+	>
 > {
 	// Maps states to possible actions and their target states
 	stateActionMap: Record<TState, Partial<Record<TAction, TState>>>
 
 	// Maps states to allowed direct transitions. Defaults to each state's
 	// action targets in stateActionMap
-	stateTransitions?: Record<TState, readonly TState[]>
+	stateTransitions?: Record<TState, readonly TState[]> | undefined
 
 	// Validation functions for specific states
-	validators?: Partial<Record<TState, ValidatorFn<TState, TContext, TAction>>>
+	validators?:
+		| Partial<Record<TState, ValidatorFn<TState, TContext, TAction>>>
+		| undefined
 
 	// Global validator that runs for all transitions
-	globalValidator?: ValidatorFn<TState, TContext, TAction>
+	globalValidator?: ValidatorFn<TState, TContext, TAction> | undefined
 
 	// Validators for specific actions, run after the global and state validators
-	actionValidators?: Partial<
-		Record<TAction, ValidatorFn<TState, TContext, TAction>>
-	>
+	actionValidators?:
+		| Partial<Record<TAction, ValidatorFn<TState, TContext, TAction>>>
+		| undefined
 
 	// State returned by getInitialState(). Defaults to the first key of
 	// stateTransitions, or of stateActionMap when stateTransitions is omitted
-	initialState?: TState
+	initialState?: TState | undefined
 
 	// Called after a successful action (after its handler). Throwing fails the action
-	onTransition?: (
-		context: TContext,
-		from: TState,
-		to: TState,
-		action: TAction
-	) => void | Promise<void>
+	onTransition?:
+		| ((
+				context: TContext,
+				from: TState,
+				to: TState,
+				action: TAction
+		  ) => void | Promise<void>)
+		| undefined
 
 	// Write the new state into item[stateKey] after a successful action
-	applyTransition?: boolean
+	applyTransition?: boolean | undefined
 
 	// Action handlers for each action
-	actions?: {
-		[K in TAction]?: ActionHandlerFn<
-			TContext,
-			TActionDataMap[K],
-			TActionResultMap[K]
-		>
-	}
+	actions?:
+		| {
+				[K in TAction]?:
+					| ActionHandlerFn<
+							TContext,
+							ActionEntry<TActionDataMap, K>,
+							ActionEntry<TActionResultMap, K>
+					  >
+					| undefined
+		  }
+		| undefined
 }
 
 export type ValidateTransitionOptions<TAction extends string> = {
-	action?: TAction
+	action?: TAction | undefined
+}
+
+function own<T extends object, K extends keyof T>(
+	obj: T | undefined,
+	key: K
+): T[K] | undefined {
+	return obj !== undefined && Object.hasOwn(obj, key) ? obj[key] : undefined
 }
 
 /** `stateTransitions` when given, else each state's action targets. */
 function transitionsOf<TState extends string, TAction extends string>(config: {
 	stateActionMap: Record<TState, Partial<Record<TAction, TState>>>
-	stateTransitions?: Record<TState, readonly TState[]>
+	stateTransitions?: Record<TState, readonly TState[]> | undefined
 }): Record<TState, readonly TState[]> {
 	if (config.stateTransitions) return config.stateTransitions
 	const transitions = {} as Record<TState, readonly TState[]>
 	for (const state of Object.keys(config.stateActionMap) as TState[]) {
-		const targets = Object.values(config.stateActionMap[state]) as (
+		const unique = new Set<TState>()
+		for (const target of Object.values(config.stateActionMap[state]) as (
 			| TState
 			| undefined
-		)[]
-		transitions[state] = [...new Set(targets)].filter(
-			(target): target is TState => !!target
-		)
+		)[]) {
+			if (target !== undefined) unique.add(target)
+		}
+		transitions[state] = [...unique]
 	}
 	return transitions
 }
@@ -140,8 +167,14 @@ export class SimpleStateMachine<
 	TState extends string,
 	TAction extends string,
 	TContext,
-	TActionDataMap extends ActionDataMap<TAction> = ActionDataMap<TAction>,
-	TActionResultMap extends ActionResultMap<TAction> = ActionResultMap<TAction>
+	TActionDataMap extends Partial<Record<TAction, unknown>> = Record<
+		TAction,
+		unknown
+	>,
+	TActionResultMap extends Partial<Record<TAction, unknown>> = Record<
+		TAction,
+		unknown
+	>
 > {
 	private config: StateMachineConfig<
 		TState,
@@ -183,10 +216,11 @@ export class SimpleStateMachine<
 	async getAvailableActions(): Promise<
 		Partial<Record<TAction, ValidationResult>>
 	> {
-		const actionsMap = this.config.stateActionMap[this.getCurrentStatus()] || {}
+		const actionsMap = own(this.config.stateActionMap, this.getCurrentStatus())
+		if (!actionsMap) return {}
 		const entries = (
 			Object.entries(actionsMap) as [TAction, TState | undefined][]
-		).filter((entry): entry is [TAction, TState] => !!entry[1])
+		).filter((entry): entry is [TAction, TState] => entry[1] !== undefined)
 		const results = await Promise.all(
 			entries.map(([action, targetState]) =>
 				this.validateTransition(targetState, { action })
@@ -206,20 +240,35 @@ export class SimpleStateMachine<
 	async getPossibleTransitions(): Promise<
 		Partial<Record<TState, ValidationResult>>
 	> {
-		const possibleTransitions = this.transitions[this.getCurrentStatus()] || []
-		const actionsMap = this.config.stateActionMap[this.getCurrentStatus()] || {}
+		const currentStatus = this.getCurrentStatus()
+		const possibleTransitions = own(this.transitions, currentStatus) ?? []
+		const actionsMap = own(this.config.stateActionMap, currentStatus)
+		const actionsByTarget = new Map<TState, TAction[]>()
+		if (actionsMap) {
+			for (const [action, target] of Object.entries(actionsMap) as [
+				TAction,
+				TState | undefined
+			][]) {
+				if (target === undefined) continue
+				let list = actionsByTarget.get(target)
+				if (!list) {
+					list = []
+					actionsByTarget.set(target, list)
+				}
+				list.push(action)
+			}
+		}
+
 		const results = await Promise.all(
 			possibleTransitions.map(async (targetState) => {
-				const actionsToTarget = (
-					Object.entries(actionsMap) as [TAction, TState | undefined][]
-				).filter(([, t]) => t === targetState)
+				const actionsToTarget = actionsByTarget.get(targetState)
 
-				if (actionsToTarget.length === 0) {
+				if (!actionsToTarget) {
 					return this.validateTransition(targetState)
 				}
 
 				const rs = await Promise.all(
-					actionsToTarget.map(([action]) =>
+					actionsToTarget.map((action) =>
 						this.validateTransition(targetState, { action })
 					)
 				)
@@ -239,14 +288,15 @@ export class SimpleStateMachine<
 	 * @returns true, or the reason the action is not allowed
 	 */
 	async canExecute(action: TAction): Promise<ValidationResult> {
-		const actionsMap = this.config.stateActionMap[this.getCurrentStatus()]
+		const fromState = this.getCurrentStatus()
+		const actionsMap = own(this.config.stateActionMap, fromState)
 		if (!actionsMap) {
-			return `No actions defined for state '${this.getCurrentStatus()}'`
+			return `No actions defined for state '${fromState}'`
 		}
 
-		const targetState = actionsMap[action]
-		if (!targetState) {
-			return `Action '${action}' not allowed in state '${this.getCurrentStatus()}'`
+		const targetState = own(actionsMap, action)
+		if (targetState === undefined) {
+			return `Action '${action}' not allowed in state '${fromState}'`
 		}
 
 		return this.validateTransition(targetState, { action })
@@ -256,23 +306,48 @@ export class SimpleStateMachine<
 	 * Executes an action with additional data
 	 *
 	 * @param action The action to execute
-	 * @param data The data for the action
+	 * @param args Optional or required data for the action depending on `TActionDataMap`
 	 * @returns Promise with the execution result
 	 */
 	async executeAction<A extends TAction>(
 		action: A,
-		data: TActionDataMap[A]
-	): Promise<ActionExecutionResult<TState, TActionResultMap[A]>> {
+		...args: [undefined] extends [ActionEntry<TActionDataMap, A>]
+			? [data?: ActionEntry<TActionDataMap, A>]
+			: [data: ActionEntry<TActionDataMap, A>]
+	): Promise<
+		ActionExecutionResult<TState, Awaited<ActionEntry<TActionResultMap, A>>>
+	> {
 		const fromState = this.getCurrentStatus()
-		const validationResult = await this.canExecute(action)
+		const actionsMap = own(this.config.stateActionMap, fromState)
+		if (!actionsMap) {
+			return {
+				success: false,
+				error: `No actions defined for state '${fromState}'`
+			}
+		}
+
+		const targetState = own(actionsMap, action)
+		if (targetState === undefined) {
+			return {
+				success: false,
+				error: `Action '${action}' not allowed in state '${fromState}'`
+			}
+		}
+
+		const validationResult = await this.validateTransition(targetState, {
+			action
+		})
 		if (validationResult !== true) {
 			return { success: false, error: validationResult }
 		}
 
-		const targetState = this.config.stateActionMap[fromState][action] as TState
+		const data = args[0] as ActionEntry<TActionDataMap, A>
+		const handler = own(this.config.actions, action)
 
 		try {
-			const result = await this.config.actions?.[action]?.(this.item, data)
+			const result = (await handler?.(this.item, data)) as
+				| Awaited<ActionEntry<TActionResultMap, A>>
+				| undefined
 			await this.config.onTransition?.(
 				this.item,
 				fromState,
@@ -304,23 +379,30 @@ export class SimpleStateMachine<
 		toState: TState,
 		options?: ValidateTransitionOptions<TAction>
 	): Promise<ValidationResult> {
+		const fromState = this.getCurrentStatus()
 		const action = options?.action
 
-		// If states are the same, no transition is needed
-		if (this.getCurrentStatus() === toState) return true
+		// If states are the same and no action is being validated, no transition is needed
+		if (fromState === toState && action === undefined) return true
 
-		// Check if transition is allowed in the state machine
-		const allowedTransitions = this.transitions[this.getCurrentStatus()] || []
+		// Check if transition is allowed in the state machine.
+		// Self-actions declared in stateActionMap stay allowed even when an
+		// explicit stateTransitions table omits self-edges.
+		const allowedTransitions = own(this.transitions, fromState) ?? []
+		const isDeclaredSelfAction =
+			fromState === toState &&
+			action !== undefined &&
+			own(own(this.config.stateActionMap, fromState), action) === toState
 
-		if (!allowedTransitions.includes(toState)) {
-			return `Invalid transition from '${this.getCurrentStatus()}' to '${toState}'`
+		if (!isDeclaredSelfAction && !allowedTransitions.includes(toState)) {
+			return `Invalid transition from '${fromState}' to '${toState}'`
 		}
 
 		// Run global validator if provided
 		if (this.config.globalValidator) {
 			const globalResult = await this.config.globalValidator(
 				this.item,
-				this.getCurrentStatus(),
+				fromState,
 				toState,
 				action
 			)
@@ -330,11 +412,11 @@ export class SimpleStateMachine<
 		}
 
 		// Run state-specific validator if provided
-		const stateValidator = this.config.validators?.[toState]
+		const stateValidator = own(this.config.validators, toState)
 		if (stateValidator) {
 			const stateResult = await stateValidator(
 				this.item,
-				this.getCurrentStatus(),
+				fromState,
 				toState,
 				action
 			)
@@ -344,14 +426,12 @@ export class SimpleStateMachine<
 		}
 
 		// Run action-specific validator if validating a specific action
-		const actionValidator = action && this.config.actionValidators?.[action]
+		const actionValidator =
+			action !== undefined
+				? own(this.config.actionValidators, action)
+				: undefined
 		if (actionValidator) {
-			return await actionValidator(
-				this.item,
-				this.getCurrentStatus(),
-				toState,
-				action
-			)
+			return await actionValidator(this.item, fromState, toState, action)
 		}
 
 		return true
@@ -373,6 +453,44 @@ export class SimpleStateMachine<
 	}
 }
 
+export interface StateMachineFactory<
+	TState extends string,
+	TAction extends string,
+	TContext,
+	TActionDataMap extends Partial<Record<TAction, unknown>> = Record<
+		TAction,
+		unknown
+	>,
+	TActionResultMap extends Partial<Record<TAction, unknown>> = Record<
+		TAction,
+		unknown
+	>
+> {
+	config: StateMachineConfig<
+		TState,
+		TAction,
+		TContext,
+		TActionDataMap,
+		TActionResultMap
+	> & {
+		stateTransitions: Record<TState, readonly TState[]>
+	}
+	for: (
+		item: TContext,
+		stateKey: StateKey<TContext, TState>
+	) => SimpleStateMachine<
+		TState,
+		TAction,
+		TContext,
+		TActionDataMap,
+		TActionResultMap
+	>
+	/** The states that may move to `to`. */
+	sourcesFor: (to: TState) => TState[]
+	/** The states whose `stateActionMap` has `action`. */
+	sourcesForAction: (action: TAction) => TState[]
+}
+
 /**
  * Defines a state machine config once and binds it to items on demand
  *
@@ -389,8 +507,14 @@ export function createStateMachine<
 	TState extends string,
 	TAction extends string,
 	TContext,
-	TActionDataMap extends ActionDataMap<TAction> = ActionDataMap<TAction>,
-	TActionResultMap extends ActionResultMap<TAction> = ActionResultMap<TAction>
+	TActionDataMap extends Partial<Record<TAction, unknown>> = Record<
+		TAction,
+		unknown
+	>,
+	TActionResultMap extends Partial<Record<TAction, unknown>> = Record<
+		TAction,
+		unknown
+	>
 >(
 	config: StateMachineConfig<
 		TState,
@@ -399,22 +523,56 @@ export function createStateMachine<
 		TActionDataMap,
 		TActionResultMap
 	>
-) {
+): StateMachineFactory<
+	TState,
+	TAction,
+	TContext,
+	TActionDataMap,
+	TActionResultMap
+> {
 	const transitions = transitionsOf(config)
-	const states = Object.keys(transitions) as TState[]
 	// The effective table, so `machine.config.stateTransitions` is always set.
 	const resolved = { ...config, stateTransitions: transitions }
+
+	const sourcesByState = new Map<TState, TState[]>()
+	for (const from of Object.keys(transitions) as TState[]) {
+		for (const to of transitions[from]) {
+			let list = sourcesByState.get(to)
+			if (!list) {
+				list = [from]
+				sourcesByState.set(to, list)
+			} else if (list[list.length - 1] !== from) {
+				list.push(from)
+			}
+		}
+	}
+
+	const sourcesByAction = new Map<TAction, TState[]>()
+	for (const from of Object.keys(config.stateActionMap) as TState[]) {
+		for (const [action, target] of Object.entries(
+			config.stateActionMap[from]
+		) as [TAction, TState | undefined][]) {
+			if (target === undefined) continue
+			let list = sourcesByAction.get(action)
+			if (!list) {
+				list = [from]
+				sourcesByAction.set(action, list)
+			} else {
+				list.push(from)
+			}
+		}
+	}
+
 	return {
 		config: resolved,
-		for: (item: TContext, stateKey: StateKey<TContext, TState>) =>
-			new SimpleStateMachine(resolved, item, stateKey),
-		/** The states that may move to `to`. */
-		sourcesFor: (to: TState): TState[] =>
-			states.filter((from) => transitions[from].includes(to)),
-		/** The states whose `stateActionMap` has `action`. */
-		sourcesForAction: (action: TAction): TState[] =>
-			(Object.keys(config.stateActionMap) as TState[]).filter(
-				(from) => !!config.stateActionMap[from][action]
-			)
+		for: (item, stateKey) => new SimpleStateMachine(resolved, item, stateKey),
+		sourcesFor: (to) => {
+			const list = sourcesByState.get(to)
+			return list ? [...list] : []
+		},
+		sourcesForAction: (action) => {
+			const list = sourcesByAction.get(action)
+			return list ? [...list] : []
+		}
 	}
 }

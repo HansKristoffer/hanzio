@@ -38,21 +38,34 @@ export function withCommandTimeout(
 }
 
 function isNoScriptError(error: unknown) {
-	const message = error instanceof Error ? error.message : String(error)
-	return message.includes('NOSCRIPT')
+	if (typeof error === 'string') return error.includes('NOSCRIPT')
+	if (error instanceof Error) return error.message.includes('NOSCRIPT')
+	if (
+		typeof error === 'object' &&
+		error !== null &&
+		'message' in error &&
+		typeof (error as { message: unknown }).message === 'string'
+	) {
+		return (error as { message: string }).message.includes('NOSCRIPT')
+	}
+	return false
 }
 
 /**
  * Ship a Lua script by SHA instead of resending its source on every call.
  *
  * Redis forgets its script cache on restart and on `SCRIPT FLUSH`, so a
- * `NOSCRIPT` reply falls back to an inline `EVAL` (which repopulates the cache)
- * and drops the stale digest.
+ * `NOSCRIPT` reply falls back to an inline `EVAL`, which repopulates Redis'
+ * cache under the same SHA without another `SCRIPT LOAD` round trip.
  *
  * The digest is cached per instance rather than per module so each limiter -
  * and each test fake - owns its own cache.
  */
-export function createLuaScript(send: RedisSend, source: string) {
+export function createLuaScript<TResult = unknown>(
+	send: RedisSend,
+	source: string,
+	parse?: ((reply: unknown) => TResult) | undefined
+): (keys: readonly string[], args?: readonly string[]) => Promise<TResult> {
 	let sha: string | null = null
 	let loading: Promise<string> | null = null
 
@@ -65,18 +78,21 @@ export function createLuaScript(send: RedisSend, source: string) {
 		return loading
 	}
 
-	return async function evalScript(keys: string[], args: string[]) {
+	return async function evalScript(
+		keys: readonly string[],
+		args: readonly string[] = []
+	): Promise<TResult> {
 		// Both EVAL and EVALSHA take the key count, then the keys, then the arguments.
-		const evalArgs = [String(keys.length), ...keys, ...args]
-
 		sha ??= await load()
+		const keyCount = String(keys.length)
+		let reply: unknown
 		try {
-			return await send('EVALSHA', [sha, ...evalArgs])
+			reply = await send('EVALSHA', [sha, keyCount, ...keys, ...args])
 		} catch (error) {
 			if (!isNoScriptError(error)) throw error
-
-			sha = null
-			return await send('EVAL', [source, ...evalArgs])
+			// EVAL repopulates Redis' cache under the same SHA, so keep `sha`.
+			reply = await send('EVAL', [source, keyCount, ...keys, ...args])
 		}
+		return parse ? parse(reply) : (reply as TResult)
 	}
 }

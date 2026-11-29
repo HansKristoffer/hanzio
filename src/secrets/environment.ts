@@ -27,7 +27,7 @@ export function resolveSecretEnvironment(
 		) {
 			throw new SecretLoadError(
 				'CONFIGURATION',
-				'Custom secret environment requires a valid slug.'
+				`Custom secret environment requires a valid slug, got ${JSON.stringify(explicit.slug)}.`
 			)
 		}
 
@@ -35,7 +35,8 @@ export function resolveSecretEnvironment(
 	}
 
 	// Explicit configuration is strict. Typos must not silently select dev.
-	const selected = explicit ?? env?.SECRETS_ENV
+	const fromOption = explicit !== undefined
+	const selected = fromOption ? explicit : env?.SECRETS_ENV
 
 	if (selected !== undefined) {
 		if (selected === 'production' || selected === 'prod') {
@@ -50,9 +51,11 @@ export function resolveSecretEnvironment(
 			return 'staging'
 		}
 
+		const source = fromOption ? 'environment option' : 'SECRETS_ENV'
+
 		throw new SecretLoadError(
 			'CONFIGURATION',
-			'Invalid secret environment. Use dev, staging, prod, or an explicit { slug } option.'
+			`Invalid secret environment ${JSON.stringify(selected)} from ${source}. Use dev, staging, prod, or an explicit { slug } option.`
 		)
 	}
 

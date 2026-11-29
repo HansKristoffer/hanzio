@@ -92,21 +92,27 @@ return {granted, waitMs}
 `.trim()
 
 /**
- * Renews every slot this process still holds in one call. A member that has
- * already been evicted is left alone: re-adding it would breach the cap that
- * eviction just restored.
+ * Renews every slot this process still holds in one variadic `ZADD XX` call.
+ * A member that has already been evicted is left alone (`XX`): re-adding it
+ * would breach the cap that eviction just restored.
  */
 const RENEW_SCRIPT = `
 local key = KEYS[1]
 local ttlMs = tonumber(ARGV[1])
-${NOW_MS_LUA}
-local renewed = 0
-for i = 2, #ARGV do
-  if redis.call('ZSCORE', key, ARGV[i]) then
-    redis.call('ZADD', key, now + ttlMs, ARGV[i])
-    renewed = renewed + 1
-  end
+if #ARGV < 2 then
+  return 0
 end
+${NOW_MS_LUA}
+local expiry = now + ttlMs
+local args = {}
+local n = 0
+for i = 2, #ARGV do
+  n = n + 1
+  args[n] = expiry
+  n = n + 1
+  args[n] = ARGV[i]
+end
+local renewed = redis.call('ZADD', key, 'XX', 'CH', unpack(args))
 if renewed > 0 then
   redis.call('PEXPIRE', key, ttlMs)
 end
@@ -161,30 +167,36 @@ export type RedisConcurrencyLimitOptions = {
 	max: number
 	slotTtlMs: number
 	send: RedisSend
-	maxStartsPerSecond?: number
-	failOpenAfterMs?: number
-	commandTimeoutMs?: number
+	maxStartsPerSecond?: number | undefined
+	failOpenAfterMs?: number | undefined
+	commandTimeoutMs?: number | undefined
 	/** Receives throttled warnings with `{ key, error }`. Defaults to `console`. */
-	logger?: { warn(message: string, attributes: Record<string, unknown>): void }
+	logger?:
+		| { warn(message: string, attributes: Record<string, unknown>): void }
+		| undefined
 	/** The label `onWait` and `onQueueDepth` report under. Default: `key`. */
-	metricLabel?: string
+	metricLabel?: string | undefined
 	/** Called when a caller starts queueing; the returned function runs once it stops. */
-	onWait?: (
-		stage: ConcurrencyLimitStage,
-		metricLabel: string
-	) => (() => void) | void
+	onWait?:
+		| ((
+				stage: ConcurrencyLimitStage,
+				metricLabel: string
+		  ) => (() => void) | void)
+		| undefined
 	/**
 	 * Called once with `queueDepth`, to register a gauge; the returned function
 	 * runs on `dispose()`.
 	 */
-	onQueueDepth?: (
-		queueDepth: () => number,
-		metricLabel: string
-	) => (() => void) | void
+	onQueueDepth?:
+		| ((queueDepth: () => number, metricLabel: string) => (() => void) | void)
+		| undefined
 }
 
 export type RedisConcurrencyLimit = {
-	<T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T>
+	<T>(
+		run: () => T | Promise<T>,
+		signal?: AbortSignal | undefined
+	): Promise<Awaited<T>>
 	tripCooldown: (retryAfterMs: number) => Promise<void>
 	/** Callers in this process waiting for a slot or a start, e.g. for a gauge. */
 	queueDepth: () => number
@@ -235,8 +247,49 @@ export type RedisConcurrencyLimit = {
 export function createRedisConcurrencyLimit(
 	input: RedisConcurrencyLimitOptions
 ): RedisConcurrencyLimit {
-	if (!Number.isInteger(input.max) || input.max < 1)
+	if (
+		typeof input.key !== 'string' ||
+		input.key.length === 0 ||
+		input.key.includes('{') ||
+		input.key.includes('}')
+	) {
+		throw new Error(
+			`key must be a non-empty string without "{" or "}", got ${JSON.stringify(input.key)}`
+		)
+	}
+	if (!Number.isInteger(input.max) || input.max < 1) {
 		throw new Error(`max must be a positive integer, got ${input.max}`)
+	}
+	if (!Number.isInteger(input.slotTtlMs) || input.slotTtlMs < 1) {
+		throw new Error(
+			`slotTtlMs must be a positive integer, got ${input.slotTtlMs}`
+		)
+	}
+	if (
+		input.maxStartsPerSecond !== undefined &&
+		(!Number.isInteger(input.maxStartsPerSecond) ||
+			input.maxStartsPerSecond < 1)
+	) {
+		throw new Error(
+			`maxStartsPerSecond must be a positive integer, got ${input.maxStartsPerSecond}`
+		)
+	}
+	if (
+		input.commandTimeoutMs !== undefined &&
+		!(Number.isFinite(input.commandTimeoutMs) && input.commandTimeoutMs > 0)
+	) {
+		throw new Error(
+			`commandTimeoutMs must be a positive finite number, got ${input.commandTimeoutMs}`
+		)
+	}
+	if (
+		input.failOpenAfterMs !== undefined &&
+		!(Number.isFinite(input.failOpenAfterMs) && input.failOpenAfterMs >= 0)
+	) {
+		throw new Error(
+			`failOpenAfterMs must be a non-negative finite number, got ${input.failOpenAfterMs}`
+		)
+	}
 	const logger = input.logger ?? console
 	const metricLabel = input.metricLabel ?? input.key
 	const commandTimeoutMs = input.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS
@@ -255,11 +308,12 @@ export function createRedisConcurrencyLimit(
 	const startsKey = `{${input.key}}:starts`
 	const cooldownKey = `{${input.key}}:cooldown`
 
-	const acquireScript = createLuaScript(send, ACQUIRE_SCRIPT)
-	const startScript = createLuaScript(send, START_SCRIPT)
+	const acquireScript = createLuaScript(send, ACQUIRE_SCRIPT, parseGrantReply)
+	const startScript = createLuaScript(send, START_SCRIPT, parseGrantReply)
 	const renewScript = createLuaScript(send, RENEW_SCRIPT)
 	const tripScript = createLuaScript(send, TRIP_COOLDOWN_SCRIPT)
 
+	let disposed = false
 	const lastFailureLogAtMs = new Map<string, number>()
 
 	function logFailure(message: string, error: unknown) {
@@ -283,9 +337,10 @@ export function createRedisConcurrencyLimit(
 
 	let breaker: Breaker = { state: 'closed' }
 	let probeTimer: ReturnType<typeof setTimeout> | null = null
+	const isBreakerOpen = () => breaker.state === 'open'
 
 	function scheduleProbe() {
-		if (probeTimer) return
+		if (disposed || probeTimer) return
 		probeTimer = setTimeout(() => {
 			probeTimer = null
 			void probeRedis()
@@ -295,13 +350,16 @@ export function createRedisConcurrencyLimit(
 
 	/** A zero-token acquire reads the cap without taking a slot. */
 	async function probeRedis() {
+		if (disposed) return
 		try {
 			await acquireScript(
 				[inflightKey, cooldownKey],
 				[String(input.max), ttlMs]
 			)
+			if (disposed) return
 			noteRedisSuccess()
 		} catch (error) {
+			if (disposed) return
 			logFailure('Redis concurrency probe failed', error)
 			scheduleProbe()
 		}
@@ -333,13 +391,22 @@ export function createRedisConcurrencyLimit(
 
 		breaker = { state: 'open' }
 		scheduleProbe()
+		slotPump.wake()
+		startPump?.wake()
 		logger.warn('Redis unreachable, running without a concurrency slot', {
 			key: input.key
 		})
 		return true
 	}
 
-	type Waiter = { token: string; settle: (grantedSlot: boolean) => void }
+	type Waiter = {
+		token: string
+		aborted: boolean
+		resolve: (grantedSlot: boolean) => void
+		reject: (reason: unknown) => void
+		cleanup: () => void
+		onLateGrant?: (() => void) | undefined
+	}
 
 	/**
 	 * One loop per limiter drains a local FIFO: waiters are batched into a single
@@ -373,7 +440,11 @@ export function createRedisConcurrencyLimit(
 		}
 
 		function settleAll(grantedSlot: boolean) {
-			for (const waiter of queue.splice(0)) waiter.settle(grantedSlot)
+			for (const waiter of queue.splice(0)) {
+				if (waiter.aborted) continue
+				waiter.cleanup()
+				waiter.resolve(grantedSlot)
+			}
 		}
 
 		async function loop() {
@@ -382,70 +453,125 @@ export function createRedisConcurrencyLimit(
 				// Callers usually arrive as a synchronous burst (one `map` over a page
 				// list). Yielding once lets the whole burst land in the first batch.
 				await Promise.resolve()
-				while (queue.length > 0) {
+				while (queue.length > 0 && !disposed) {
+					if (isBreakerOpen()) {
+						settleAll(false)
+						break
+					}
+					const batch = queue.slice(0, maxBatch)
 					let reply: GrantReply
 					try {
-						reply = await grant(
-							queue.slice(0, maxBatch).map((waiter) => waiter.token)
-						)
+						reply = await grant(batch.map((waiter) => waiter.token))
 						noteRedisSuccess()
 					} catch (error) {
 						if (noteRedisFailure(error)) {
 							settleAll(false)
-							continue
+							break
 						}
+						if (queue.length === 0 || disposed) break
 						await sleep(POLL_MS + jitterMs())
 						continue
 					}
 
-					for (const waiter of queue.splice(0, reply.granted))
-						waiter.settle(true)
-					if (queue.length === 0) break
+					const grantedCount = Math.min(reply.granted, batch.length)
+					for (let index = 0; index < grantedCount; index++) {
+						const waiter = batch[index]!
+						const queueIndex = queue.indexOf(waiter)
+						if (queueIndex !== -1) queue.splice(queueIndex, 1)
+						if (waiter.aborted) {
+							waiter.onLateGrant?.()
+						} else {
+							waiter.cleanup()
+							waiter.resolve(true)
+						}
+					}
+					if (queue.length === 0 || disposed) break
+					if (isBreakerOpen()) {
+						settleAll(false)
+						break
+					}
 					await sleep((reply.waitMs || POLL_MS) + jitterMs())
 				}
 			} finally {
 				running = false
+				if (queue.length > 0 && !disposed) void loop()
 			}
 		}
 
 		return {
 			depth: () => queue.length,
 			/** Resolves true once the token holds a slot, false when failing open. */
-			acquire(token: string) {
+			acquire(
+				token: string,
+				signal?: AbortSignal,
+				onLateGrant?: () => void
+			): Promise<boolean> {
+				if (signal?.aborted) return Promise.reject(signal.reason)
 				const stopWait = input.onWait?.(stage, metricLabel)
-				const granted = new Promise<boolean>((resolve) => {
-					queue.push({ token, settle: resolve })
+				let stopped = false
+				const stop = () => {
+					if (stopped) return
+					stopped = true
+					stopWait?.()
+				}
+
+				return new Promise<boolean>((resolve, reject) => {
+					let onAbort: (() => void) | undefined
+					const cleanup = () => {
+						if (onAbort && signal) signal.removeEventListener('abort', onAbort)
+						stop()
+					}
+					const waiter: Waiter = {
+						token,
+						aborted: false,
+						resolve,
+						reject,
+						cleanup,
+						onLateGrant
+					}
+					if (signal) {
+						onAbort = () => {
+							if (waiter.aborted) return
+							waiter.aborted = true
+							const index = queue.indexOf(waiter)
+							if (index !== -1) queue.splice(index, 1)
+							cleanup()
+							reject(signal.reason)
+							if (queue.length === 0) wakeSleeper?.()
+						}
+						signal.addEventListener('abort', onAbort, { once: true })
+					}
+					queue.push(waiter)
+					// Deliberately no wake here: a burst of arrivals must not turn the
+					// poll interval into a spin. Only a freed slot cuts the wait short.
+					if (!running && !disposed) void loop()
 				})
-				// Deliberately no wake here: a burst of arrivals must not turn the
-				// poll interval into a spin. Only a freed slot cuts the wait short.
-				if (!running) void loop()
-				return stopWait ? granted.finally(stopWait) : granted
 			},
 			/** Retry now - a slot this process held just came free. */
 			wake() {
+				wakeSleeper?.()
+			},
+			/** Clear any pending sleep timer when the limiter is disposed. */
+			stop() {
 				wakeSleeper?.()
 			}
 		}
 	}
 
-	const slotPump = createPump('slot', input.max, async (tokens) =>
-		parseGrantReply(
-			await acquireScript(
-				[inflightKey, cooldownKey],
-				[String(input.max), ttlMs, ...tokens]
-			)
+	const slotPump = createPump('slot', input.max, (tokens) =>
+		acquireScript(
+			[inflightKey, cooldownKey],
+			[String(input.max), ttlMs, ...tokens]
 		)
 	)
 
 	const startPump =
 		maxStartsPerSecond === undefined
 			? null
-			: createPump('start', maxStartsPerSecond, async (tokens) =>
-					parseGrantReply(
-						await startScript(
-							[startsKey, cooldownKey],
-							[String(maxStartsPerSecond), String(START_WINDOW_MS), ...tokens]
-						)
+			: createPump('start', maxStartsPerSecond, (tokens) =>
+					startScript(
+						[startsKey, cooldownKey],
+						[String(maxStartsPerSecond), String(START_WINDOW_MS), ...tokens]
 					)
 				)
 
@@ -456,7 +582,7 @@ export function createRedisConcurrencyLimit(
 	let heartbeatTimer: ReturnType<typeof setTimeout> | null = null
 
 	function scheduleHeartbeat() {
-		if (heartbeatTimer || heldTokens.size === 0) return
+		if (disposed || heartbeatTimer || heldTokens.size === 0) return
 		heartbeatTimer = setTimeout(() => {
 			heartbeatTimer = null
 			void renewHeldSlots()
@@ -466,16 +592,19 @@ export function createRedisConcurrencyLimit(
 
 	/** One call covers every slot this process holds, however many are in flight. */
 	async function renewHeldSlots() {
+		if (disposed) return
 		const tokens = [...heldTokens]
 		for (let index = 0; index < tokens.length; index += MAX_RENEW_BATCH) {
+			if (disposed) return
 			try {
 				await renewScript(
 					[inflightKey],
 					[ttlMs, ...tokens.slice(index, index + MAX_RENEW_BATCH)]
 				)
-				noteRedisSuccess()
+				if (!disposed) noteRedisSuccess()
 			} catch (error) {
-				logFailure('Failed to renew Redis concurrency slots', error)
+				if (!disposed)
+					logFailure('Failed to renew Redis concurrency slots', error)
 			}
 		}
 		scheduleHeartbeat()
@@ -486,19 +615,25 @@ export function createRedisConcurrencyLimit(
 
 	/** Slots freed in the same tick leave in one `ZREM`. */
 	function release(token: string) {
+		if (isBreakerOpen()) {
+			slotPump.wake()
+			return Promise.resolve()
+		}
 		pendingReleases.push(token)
 		releaseFlush ??= (async () => {
 			await Promise.resolve()
 			const tokens = pendingReleases
 			pendingReleases = []
 			releaseFlush = null
-			try {
-				// Redis drops the sorted set once the last member leaves, so no
-				// explicit key cleanup is needed here.
-				await send('ZREM', [inflightKey, ...tokens])
-				noteRedisSuccess()
-			} catch (error) {
-				logFailure('Failed to release Redis concurrency slot', error)
+			if (!isBreakerOpen()) {
+				try {
+					// Redis drops the sorted set once the last member leaves, so no
+					// explicit key cleanup is needed here.
+					await send('ZREM', [inflightKey, ...tokens])
+					noteRedisSuccess()
+				} catch (error) {
+					logFailure('Failed to release Redis concurrency slot', error)
+				}
 			}
 			slotPump.wake()
 		})()
@@ -506,11 +641,12 @@ export function createRedisConcurrencyLimit(
 	}
 
 	async function tripCooldown(retryAfterMs: number) {
+		if (isBreakerOpen()) return
 		const waitMs = Math.min(
 			MAX_COOLDOWN_MS,
 			Math.max(0, Math.ceil(retryAfterMs))
 		)
-		if (waitMs === 0) return
+		if (!(waitMs > 0)) return
 		try {
 			await tripScript([cooldownKey], [String(waitMs)])
 		} catch (error) {
@@ -518,57 +654,28 @@ export function createRedisConcurrencyLimit(
 		}
 	}
 
-	/** Abort promptly; a Redis grant already in flight must still be released. */
-	async function waitForGrant(
-		pending: Promise<boolean>,
-		signal: AbortSignal | undefined,
-		lateGrant: () => void
-	) {
-		if (!signal) return pending
-		let aborted = false
-		let abort: (() => void) | undefined
-		try {
-			return await Promise.race([
-				pending.then((granted) => {
-					if (aborted && granted) lateGrant()
-					return granted
-				}),
-				new Promise<never>((_, reject) => {
-					abort = () => {
-						aborted = true
-						reject(signal.reason)
-					}
-					signal.addEventListener('abort', abort, { once: true })
-					if (signal.aborted) abort()
-				})
-			])
-		} finally {
-			if (abort) signal.removeEventListener('abort', abort)
-		}
-	}
-
 	async function withRedisConcurrencyLimit<T>(
-		run: () => Promise<T>,
+		run: () => T | Promise<T>,
 		signal?: AbortSignal
-	) {
+	): Promise<Awaited<T>> {
 		signal?.throwIfAborted()
-		if (breaker.state === 'open') return run()
+		if (isBreakerOpen()) return await run()
 
 		const token = createToken()
-		const granted = await waitForGrant(slotPump.acquire(token), signal, () => {
+		const granted = await slotPump.acquire(token, signal, () => {
 			void release(token)
 		})
 		if (!granted) {
 			signal?.throwIfAborted()
-			return run()
+			return await run()
 		}
 
 		heldTokens.add(token)
 		scheduleHeartbeat()
 		try {
 			// A start token is never released - it ages out of the sliding window.
-			if (startPump)
-				await waitForGrant(startPump.acquire(createToken()), signal, () => {})
+			if (startPump && !isBreakerOpen())
+				await startPump.acquire(createToken(), signal)
 			signal?.throwIfAborted()
 			return await run()
 		} finally {
@@ -583,6 +690,7 @@ export function createRedisConcurrencyLimit(
 	 * before it resolves - so there is nothing left to heartbeat.
 	 */
 	function dispose() {
+		disposed = true
 		unregisterQueueDepth?.()
 		unregisterQueueDepth = undefined
 		if (probeTimer) {
@@ -593,6 +701,8 @@ export function createRedisConcurrencyLimit(
 			clearTimeout(heartbeatTimer)
 			heartbeatTimer = null
 		}
+		slotPump.stop()
+		startPump?.stop()
 	}
 
 	return Object.assign(withRedisConcurrencyLimit, {

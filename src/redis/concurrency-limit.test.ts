@@ -114,7 +114,7 @@ function fakeRedis(input: {
 			return [granted, waitMs]
 		}
 
-		if (source.includes('local renewed')) {
+		if (source.includes("'XX'")) {
 			expect(keys).toEqual([inflightKey])
 			expect(Number(argv[0])).toBe(input.slotTtlMs)
 			let renewed = 0
@@ -564,5 +564,301 @@ describe('createRedisConcurrencyLimit', () => {
 		await withLimit(async () => {})
 		withLimit.dispose()
 		expect(warnings[0]?.[1]).toMatchObject({ key: 'test:inflight' })
+	})
+
+	test('removes aborted waiters immediately from slotPump and runs stopWait', async () => {
+		const redis = fakeRedis({ key: 'test:inflight', max: 1, slotTtlMs: 30_000 })
+		let activeWaits = 0
+		const withLimit = createRedisConcurrencyLimit({
+			key: 'test:inflight',
+			max: 1,
+			slotTtlMs: 30_000,
+			send: redis.send,
+			onWait: () => {
+				activeWaits++
+				return () => {
+					activeWaits--
+				}
+			}
+		})
+
+		const blocker = deferred<void>()
+		const holding = withLimit(() => blocker.promise)
+		await waitUntil(() => redis.members.size === 1)
+
+		const controller = new AbortController()
+		const abortedWaiter = withLimit(() => 'never', controller.signal)
+		await waitUntil(() => withLimit.queueDepth() === 1)
+		expect(activeWaits).toBe(1)
+
+		controller.abort(new Error('cancelled'))
+		await expect(abortedWaiter).rejects.toThrow('cancelled')
+		expect(withLimit.queueDepth()).toBe(0)
+		expect(activeWaits).toBe(0)
+
+		blocker.resolve()
+		await holding
+		expect(redis.members.size).toBe(0)
+		withLimit.dispose()
+	})
+
+	test('removes aborted waiters immediately from startPump without burning start quota', async () => {
+		const redis = fakeRedis({
+			key: 'test:inflight',
+			max: 4,
+			slotTtlMs: 30_000,
+			maxStartsPerSecond: 1
+		})
+		const stops: string[] = []
+		const withLimit = createRedisConcurrencyLimit({
+			key: 'test:inflight',
+			max: 4,
+			slotTtlMs: 30_000,
+			maxStartsPerSecond: 1,
+			send: redis.send,
+			onWait: (stage) => () => stops.push(stage)
+		})
+
+		const firstDone = deferred<void>()
+		const first = withLimit(() => firstDone.promise)
+		await waitUntil(() => redis.starts.size === 1)
+
+		const controller = new AbortController()
+		const waitingStart = withLimit(() => 'never', controller.signal)
+		await waitUntil(
+			() => redis.members.size === 2 && withLimit.queueDepth() === 1
+		)
+
+		controller.abort(new Error('start cancelled'))
+		await expect(waitingStart).rejects.toThrow('start cancelled')
+		expect(withLimit.queueDepth()).toBe(0)
+		expect(redis.members.size).toBe(1)
+		expect(stops.filter((stage) => stage === 'start')).toHaveLength(2)
+
+		// Advance window: next real caller gets the single start slot without the aborted waiter taking it.
+		redis.advance(1_000)
+		const value = await withLimit(() => 'ran')
+		expect(value).toBe('ran')
+		expect(redis.starts.size).toBe(1)
+
+		firstDone.resolve()
+		await first
+		expect(redis.members.size).toBe(0)
+		withLimit.dispose()
+	})
+
+	test('releases a slot granted in flight to a waiter that aborted mid-grant without dropping siblings', async () => {
+		const redis = fakeRedis({ key: 'test:inflight', max: 2, slotTtlMs: 30_000 })
+		const gate = deferred<void>()
+		let holdNextAcquire = true
+		const send: typeof redis.send = async (command, args) => {
+			if (command === 'EVALSHA' && holdNextAcquire) {
+				holdNextAcquire = false
+				await gate.promise
+			}
+			return redis.send(command, args)
+		}
+		const withLimit = createRedisConcurrencyLimit({
+			key: 'test:inflight',
+			max: 2,
+			slotTtlMs: 30_000,
+			send
+		})
+
+		const controller = new AbortController()
+		const aborted = withLimit(() => 'aborted', controller.signal)
+		const sibling = withLimit(() => 'sibling')
+
+		// Wait for SCRIPT LOAD to finish and EVALSHA to be in flight.
+		await waitUntil(() => !holdNextAcquire)
+		controller.abort(new Error('mid-flight abort'))
+		await expect(aborted).rejects.toThrow('mid-flight abort')
+
+		gate.resolve()
+		expect(await sibling).toBe('sibling')
+		// Both the aborted waiter's late-granted slot and sibling's slot are released.
+		await waitUntil(() => redis.members.size === 0)
+		expect(redis.members.size).toBe(0)
+		withLimit.dispose()
+	})
+
+	test('tripCooldown ignores NaN, zero, and negative waits', async () => {
+		let commands = 0
+		const withLimit = createRedisConcurrencyLimit({
+			key: 'test:inflight',
+			max: 1,
+			slotTtlMs: 30_000,
+			send: async () => {
+				commands++
+				return 1
+			}
+		})
+
+		await withLimit.tripCooldown(Number.NaN)
+		await withLimit.tripCooldown(0)
+		await withLimit.tripCooldown(-100)
+		expect(commands).toBe(0)
+		withLimit.dispose()
+	})
+
+	test('validates options at construction and names the bad value', () => {
+		const send = async () => 1
+		const base = { key: 'pool', max: 1, slotTtlMs: 1_000, send }
+
+		for (const key of ['', '{pool}', 'pool{a}', 'pool}']) {
+			expect(() => createRedisConcurrencyLimit({ ...base, key })).toThrow(
+				JSON.stringify(key)
+			)
+		}
+		for (const max of [0, -1, 1.5, Number.NaN]) {
+			expect(() => createRedisConcurrencyLimit({ ...base, max })).toThrow(
+				`max must be a positive integer, got ${max}`
+			)
+		}
+		for (const slotTtlMs of [0, -5, 1.5, Number.NaN]) {
+			expect(() => createRedisConcurrencyLimit({ ...base, slotTtlMs })).toThrow(
+				`slotTtlMs must be a positive integer, got ${slotTtlMs}`
+			)
+		}
+		for (const maxStartsPerSecond of [0, -2, 0.5, Number.NaN]) {
+			expect(() =>
+				createRedisConcurrencyLimit({ ...base, maxStartsPerSecond })
+			).toThrow(
+				`maxStartsPerSecond must be a positive integer, got ${maxStartsPerSecond}`
+			)
+		}
+		for (const commandTimeoutMs of [0, -1, Number.NaN, Infinity]) {
+			expect(() =>
+				createRedisConcurrencyLimit({ ...base, commandTimeoutMs })
+			).toThrow(
+				`commandTimeoutMs must be a positive finite number, got ${commandTimeoutMs}`
+			)
+		}
+		for (const failOpenAfterMs of [-1, Number.NaN, Infinity]) {
+			expect(() =>
+				createRedisConcurrencyLimit({ ...base, failOpenAfterMs })
+			).toThrow(
+				`failOpenAfterMs must be a non-negative finite number, got ${failOpenAfterMs}`
+			)
+		}
+	})
+
+	test('open breaker wakes sleeping pumps and short-circuits release() and tripCooldown()', async () => {
+		const redis = fakeRedis({
+			key: 'test:inflight',
+			max: 2,
+			slotTtlMs: 30_000,
+			maxStartsPerSecond: 1
+		})
+		let failRedis = false
+		const commandsAfterOpen: string[] = []
+		let opened = false
+		const withLimit = createRedisConcurrencyLimit({
+			key: 'test:inflight',
+			max: 2,
+			slotTtlMs: 30_000,
+			maxStartsPerSecond: 1,
+			failOpenAfterMs: 0,
+			logger: quiet,
+			send: async (command, args) => {
+				if (opened) commandsAfterOpen.push(command)
+				if (failRedis) throw new Error('redis down')
+				return redis.send(command, args)
+			}
+		})
+
+		// First caller holds a slot and takes the 1/s start token; second caller holds a slot and sleeps in startPump.
+		const blocker = deferred<void>()
+		const first = withLimit(() => blocker.promise)
+		await waitUntil(() => redis.starts.size === 1)
+
+		const waitingInStartPump = withLimit(() => 'unblocked')
+		await waitUntil(
+			() => redis.members.size === 2 && withLimit.queueDepth() === 1
+		)
+		// Let startPump enter its 1s window sleep before tripping the breaker.
+		await Bun.sleep(15)
+
+		// Now Redis goes down; a third caller trips the breaker open immediately.
+		failRedis = true
+		const trippedAt = Date.now()
+		const third = withLimit(() => 'tripped')
+		expect(await third).toBe('tripped')
+		// Sleeping startPump is woken immediately instead of waiting out the 1s window.
+		expect(await waitingInStartPump).toBe('unblocked')
+		expect(Date.now() - trippedAt).toBeLessThan(200)
+
+		opened = true
+		await withLimit.tripCooldown(5_000)
+		blocker.resolve()
+		await first
+		expect(commandsAfterOpen).toEqual([])
+		withLimit.dispose()
+	})
+
+	test('RENEW_SCRIPT uses ZADD XX and does not re-add evicted tokens', async () => {
+		const slotTtlMs = 300
+		const redis = fakeRedis({ key: 'test:inflight', max: 1, slotTtlMs })
+		const withLimit = createRedisConcurrencyLimit({
+			key: 'test:inflight',
+			max: 1,
+			slotTtlMs,
+			send: redis.send
+		})
+
+		await withLimit(async () => {
+			await waitUntil(() => redis.members.size === 1)
+			// Simulate the slot being evicted by Redis before heartbeat fires.
+			redis.members.clear()
+			await Bun.sleep(150)
+			expect(redis.members.size).toBe(0)
+			expect(redis.renewalCount()).toBe(0)
+		})
+		withLimit.dispose()
+	})
+
+	test('accepts synchronous callbacks and releases slots on synchronous throw', async () => {
+		const redis = fakeRedis({ key: 'test:inflight', max: 1, slotTtlMs: 30_000 })
+		const withLimit = createRedisConcurrencyLimit({
+			key: 'test:inflight',
+			max: 1,
+			slotTtlMs: 30_000,
+			send: redis.send
+		})
+
+		expect(await withLimit(() => 42)).toBe(42)
+		await expect(
+			withLimit(() => {
+				throw new Error('sync boom')
+			})
+		).rejects.toThrow('sync boom')
+		expect(redis.members.size).toBe(0)
+		withLimit.dispose()
+	})
+
+	test('dispose stops sleeping pumps and prevents further probe/heartbeat scheduling', async () => {
+		const redis = fakeRedis({ key: 'test:inflight', max: 1, slotTtlMs: 300 })
+		const withLimit = createRedisConcurrencyLimit({
+			key: 'test:inflight',
+			max: 1,
+			slotTtlMs: 300,
+			send: redis.send
+		})
+
+		const blocker = deferred<void>()
+		const holding = withLimit(() => blocker.promise)
+		await waitUntil(() => redis.members.size === 1)
+
+		void withLimit(() => 'queued')
+		await waitUntil(() => withLimit.queueDepth() === 1)
+
+		// Disposing clears both heartbeat and sleeping pump timers without throwing.
+		withLimit.dispose()
+		const renewalsAtDispose = redis.renewalCount()
+		await Bun.sleep(150)
+		expect(redis.renewalCount()).toBe(renewalsAtDispose)
+
+		blocker.resolve()
+		await holding
 	})
 })

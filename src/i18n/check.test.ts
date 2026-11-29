@@ -4,11 +4,12 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { generateCatalogTypes } from './catalog'
+import { generateCatalogTypes, parseMessages } from './catalog'
 import {
 	type CatalogConfig,
 	type ContentRulesConfig,
@@ -148,6 +149,49 @@ describe('validateCatalogs', () => {
 		expect(messages.some((m) => m.includes('NFC-normalized'))).toBe(true)
 	})
 
+	test('does not flag valid French, Portuguese, Romanian or Vietnamese text as mojibake', () => {
+		const valid = {
+			fr: 'Âge du véhicule',
+			pt: 'NÃO confirmar',
+			ro: 'ROMÂNIA',
+			vi: 'Âm thanh'
+		}
+		expect(parseMessages(valid, 'app', 'fr').issues).toEqual([])
+		// Still catches Windows-1252 and UTF-8 mojibake sequences
+		expect(
+			parseMessages({ a: 'Ã…r', b: 'â€”', c: '\uFFFD' }, 'app', 'da').issues
+		).toHaveLength(3)
+	})
+
+	test('parseMessages rejects non-object root values and __proto__ keys', () => {
+		for (const bad of ['just a string', [1, 2], null, 42]) {
+			const res = parseMessages(bad, 'app', 'en')
+			expect(res.messages).toBeUndefined()
+			expect('messages' in res).toBe(false)
+			expect(res.issues).toEqual([
+				{
+					catalog: 'app',
+					locale: 'en',
+					message: '"<root>" must be a JSON object'
+				}
+			])
+		}
+
+		const withProto = JSON.parse('{"__proto__":{"polluted":"yes"},"ok":"Hi"}')
+		const parsed = parseMessages(withProto, 'app', 'en')
+		expect(parsed.issues).toEqual([
+			{
+				catalog: 'app',
+				locale: 'en',
+				message: '"__proto__" has an invalid key segment'
+			}
+		])
+		expect(
+			(parsed.messages as Record<string, unknown> | undefined)?.polluted
+		).toBeUndefined()
+		expect(parsed.messages).toEqual({ ok: 'Hi' })
+	})
+
 	test('reports unused keys, keeping template families and dynamic prefixes', async () => {
 		const messages = await messagesOf(
 			fixture(
@@ -171,6 +215,96 @@ describe('validateCatalogs', () => {
 		)
 		expect(messages).toEqual([
 			'1 unused key(s) under "common" - nothing in src references them: common.dead'
+		])
+	})
+
+	test('findUnusedKeys handles i18next plurals, hyphens, top-level keys, external generatedTypes, ignored dirs and symlinks', async () => {
+		const root = tree({
+			'src/locales/en.json': {
+				greeting: 'Hello',
+				deadTop: 'Dead top',
+				'sign-in': { 'submit-btn': 'Submit', stepA: 'Step A', dead: 'Dead' },
+				items: {
+					cars_one: 'One car',
+					cars_other: '{{ count }} cars',
+					boats_one: 'One boat',
+					boats_other: '{{ count }} boats'
+				},
+				dogs_one: 'One dog',
+				dogs_other: '{{ count }} dogs'
+			},
+			'src/locales/da.json': {
+				greeting: 'Hej',
+				deadTop: 'Død top',
+				'sign-in': { 'submit-btn': 'Send', stepA: 'Trin A', dead: 'Død' },
+				items: {
+					cars_one: 'En bil',
+					cars_other: '{{count}} biler',
+					boats_one: 'En båd',
+					boats_other: '{{ count }} både'
+				},
+				dogs_one: 'En hund',
+				dogs_other: '{{ count }} hunde'
+			},
+			// External generatedTypes file inside sourceRoots must not count as a reference.
+			'src/types/i18n.generated.ts':
+				"export type T = { 'deadTop': never; 'sign-in.dead': never; 'items.boats': 'count' }",
+			// Ignored build output inside sourceRoots must not count as a reference.
+			'src/dist/bundle.js': "t('sign-in.dead'); t('deadTop')",
+			'src/app.ts': [
+				"t('greeting')",
+				"t('sign-in.submit-btn')",
+				`t(\`sign-in.\${step}\`)`,
+				"t('items.cars', { count })",
+				"t('dogs', { count })"
+			].join('\n')
+		})
+		// Create a symlink cycle inside sourceRoots to prove collectSourceFiles skips symlinks.
+		symlinkSync(join(root, 'src'), join(root, 'src/loop'))
+
+		const issues = await validateCatalogs(
+			{
+				baseLocale: 'en',
+				locales: ['en', 'da'],
+				catalogs: [
+					{
+						name: 'expo',
+						dir: 'src/locales/',
+						runtime: 'i18next',
+						generatedTypes: 'src/types/i18n.generated.ts',
+						sourceRoots: ['src']
+					}
+				]
+			},
+			{ root, checkGeneratedTypes: false }
+		)
+		expect(issues.map((i) => i.message)).toEqual([
+			'1 unused key(s) under "deadTop" - nothing in src references them: deadTop',
+			'2 unused key(s) under "items" - nothing in src references them: items.boats_one, items.boats_other'
+		])
+	})
+
+	test('checks i18next spaced placeholders for parity', async () => {
+		const root = tree({
+			'expo/en.json': {
+				ok: 'Hi {{ name }}',
+				bad: 'Hi {{ name }}'
+			},
+			'expo/da.json': {
+				ok: 'Hej {{name}}',
+				bad: 'Hej {{ person }}'
+			}
+		})
+		const issues = await validateCatalogs(
+			{
+				baseLocale: 'en',
+				locales: ['en', 'da'],
+				catalogs: [{ name: 'expo', dir: 'expo', runtime: 'i18next' }]
+			},
+			{ root, checkGeneratedTypes: false }
+		)
+		expect(issues.map((i) => i.message)).toEqual([
+			'placeholder mismatch on "bad" (en: "Hi {{ name }}" vs da: "Hej {{ person }}")'
 		])
 	})
 
@@ -451,7 +585,139 @@ describe('sameValues', () => {
 	})
 })
 
+describe('i18next plurals', () => {
+	const check = (files: Record<string, unknown>, locales: string[]) =>
+		validateCatalogs(
+			{
+				baseLocale: 'en',
+				locales,
+				catalogs: [{ name: 'expo', dir: 'expo', runtime: 'i18next' }]
+			},
+			{ root: tree(files), checkGeneratedTypes: false }
+		).then((issues) =>
+			issues.map((issue) => `${issue.locale ?? '-'}: ${issue.message}`)
+		)
+	const en = {
+		cars_one: 'One car',
+		cars_other: '{{ count }} cars',
+		title: 'Cars'
+	}
+
+	test("accepts each locale's own CLDR plural forms", async () => {
+		expect(
+			await check(
+				{
+					'expo/en.json': en,
+					'expo/pl.json': {
+						cars_one: 'Jeden samochód',
+						cars_few: '{{ count }} samochody',
+						cars_many: '{{ count }} samochodów',
+						cars_other: '{{ count }} samochodu',
+						title: 'Samochody'
+					},
+					'expo/ja.json': { cars_other: '{{ count }}台', title: '車' },
+					'expo/da.json': {
+						cars_zero: 'Ingen biler',
+						cars_one: 'En bil',
+						cars_other: '{{ count }} biler',
+						title: 'Biler'
+					}
+				},
+				['en', 'pl', 'ja', 'da']
+			)
+		).toEqual([])
+	})
+
+	test('flags forms the locale does not use, missing forms it does, and placeholders', async () => {
+		expect(
+			await check(
+				{
+					'expo/en.json': { ...en, dogs_one: 'One dog' },
+					'expo/da.json': {
+						cars_few: '{{ count }} biler',
+						cars_other: '{{ n }} biler',
+						dogs_one: 'En hund',
+						title_one: 'Bil'
+					},
+					'expo/ja.json': {
+						cars_one: '1台',
+						cars_two: '{{ count }}台',
+						dogs_other: '{{ count }}匹',
+						title: '車'
+					}
+				},
+				['en', 'da', 'ja']
+			)
+		).toEqual([
+			'en: plural key(s) without an _other form: dogs',
+			'da: stale key(s) not in en.json: cars_few, title_one',
+			'da: missing translation key(s): cars_one, title',
+			'da: placeholder mismatch on "cars_other" (en: "{{ count }} cars" vs da: "{{ n }} biler")',
+			'ja: stale key(s) not in en.json: cars_two',
+			'ja: missing translation key(s): cars_other'
+		])
+	})
+
+	test('compares a form the base lacks against its _other text', async () => {
+		expect(
+			await check(
+				{
+					'expo/en.json': {
+						cars_one: 'One car for {{ name }}',
+						cars_other: '{{ count }} cars for {{ name }}'
+					},
+					'expo/pl.json': {
+						cars_one: 'Jeden samochód dla {{ name }}',
+						cars_few: '{{ count }} samochody',
+						cars_many: '{{ count }} samochodów dla {{ name }}',
+						cars_other: '{{ count }} samochodu dla {{ name }}'
+					}
+				},
+				['en', 'pl']
+			)
+		).toEqual([
+			'pl: placeholder mismatch on "cars_few" (en: "{{ count }} cars for {{ name }}" vs pl: "{{ count }} samochody")'
+		])
+	})
+
+	test('vue-i18n catalogs keep exact key parity', async () => {
+		const issues = await validateCatalogs(
+			{
+				baseLocale: 'en',
+				locales: ['en', 'pl'],
+				catalogs: [{ name: 'web', dir: 'web', runtime: 'vue-i18n' }]
+			},
+			{
+				root: tree({
+					'web/en.json': { cars_one: 'One car', cars_other: 'Cars' },
+					'web/pl.json': {
+						cars_one: 'Samochód',
+						cars_few: 'Samochody',
+						cars_other: 'Samochodu'
+					}
+				}),
+				checkGeneratedTypes: false
+			}
+		)
+		expect(issues.map((issue) => issue.message)).toEqual([
+			'stale key(s) not in en.json: cars_few'
+		])
+	})
+})
+
 describe('generated types', () => {
+	test('sort keys by code unit, not by locale collation', () => {
+		const generated = generateCatalogTypes(
+			{ runtime: 'plain' },
+			{ b: 'b', B: 'B', a: 'a', ä: 'ä', A: 'A', _x: '_' }
+		)
+		const keys = generated
+			.split('\n')
+			.filter((line) => line.startsWith('\t'))
+			.map((line) => line.slice(1, line.indexOf(':')))
+		expect(keys).toEqual(["'A'", "'B'", "'_x'", "'a'", "'b'", "'ä'"])
+	})
+
 	test('include placeholders and runtime plural counts', () => {
 		expect(
 			generateCatalogTypes(
@@ -468,12 +734,105 @@ describe('generated types', () => {
 				{ runtime: 'i18next' },
 				{
 					items: {
-						vehicle_one: '{name} has one vehicle',
-						vehicle_other: '{name} has vehicles'
-					}
+						vehicle_one: '{{ name }} has one vehicle',
+						vehicle_other: '{{ name }} has vehicles'
+					},
+					greeting: 'Hi {{ user }}'
 				}
 			)
 		).toContain("'items.vehicle': 'count' | 'name'")
+		expect(
+			generateCatalogTypes(
+				{ runtime: 'i18next' },
+				{ greeting: 'Hi {{ user }}' }
+			)
+		).toContain("'greeting': 'user'")
+	})
+
+	test('does not treat escaped vue-i18n pipes as plurals and escapes newlines in keys', () => {
+		const generated = generateCatalogTypes(
+			{ runtime: 'vue-i18n' },
+			{
+				nav: {
+					escapedLiteral: "Home {'|'} Settings",
+					escapedBackslash: 'A \\| B',
+					realPlural: "{'|'} | {'||'}"
+				},
+				'line1\nline2\r\u2028\u2029': 'Hi'
+			}
+		)
+		expect(generated).toContain("\t'nav.escapedLiteral': never")
+		expect(generated).toContain("\t'nav.escapedBackslash': never")
+		expect(generated).toContain("\t'nav.realPlural': 'count'")
+		expect(generated).toContain("\t'line1\\nline2\\r\\u2028\\u2029': never")
+	})
+
+	test('writeCatalogTypes reports missing dirs, missing files, and empty locale dirs without overwriting', () => {
+		const root = tree({
+			'existing/out.ts': '// keep me'
+		})
+		mkdirSync(join(root, 'empty-dir/en'), { recursive: true })
+		mkdirSync(join(root, 'no-base'), { recursive: true })
+
+		const missingDir = writeCatalogTypes(
+			{
+				baseLocale: 'en',
+				locales: ['en'],
+				catalogs: [
+					{
+						name: 'a',
+						dir: 'does-not-exist',
+						runtime: 'plain',
+						generatedTypes: 'existing/out.ts'
+					}
+				]
+			},
+			{ root }
+		)
+		expect(missingDir.written).toEqual([])
+		expect(missingDir.issues[0]?.message).toContain(
+			'catalog directory does not exist'
+		)
+
+		const missingFile = writeCatalogTypes(
+			{
+				baseLocale: 'en',
+				locales: ['en'],
+				catalogs: [
+					{
+						name: 'b',
+						dir: 'no-base',
+						runtime: 'plain',
+						generatedTypes: 'existing/out.ts'
+					}
+				]
+			},
+			{ root }
+		)
+		expect(missingFile.written).toEqual([])
+		expect(missingFile.issues[0]?.message).toContain('missing locale file')
+		expect(missingFile.issues[0]?.message).not.toContain('invalid JSON')
+
+		const emptyFolder = writeCatalogTypes(
+			{
+				baseLocale: 'en',
+				locales: ['en'],
+				catalogs: [
+					{
+						name: 'c',
+						dir: 'empty-dir',
+						runtime: 'plain',
+						generatedTypes: 'existing/out.ts'
+					}
+				]
+			},
+			{ root }
+		)
+		expect(emptyFolder.written).toEqual([])
+		expect(emptyFolder.issues[0]?.message).toContain('contains no .json files')
+		expect(readFileSync(join(root, 'existing/out.ts'), 'utf8')).toBe(
+			'// keep me'
+		)
 	})
 
 	test('writeCatalogTypes writes what the check expects', async () => {
@@ -536,6 +895,35 @@ describe('banned vocabulary', () => {
 			'Videnshuller'
 		)
 	})
+
+	test('matches Unicode words and boundaries in wrongLanguage and bannedWords', () => {
+		const unicodeRules = createContentRules({
+			wrongLanguage: {
+				markers: ['på', 'är', 'für', 'og'],
+				letters: 'æøåäöüÆØÅÄÖÜ'
+			},
+			bannedWords: {
+				everywhere: ['naïve', 'køb']
+			},
+			identical: {
+				brands: ['Café']
+			}
+		})
+		expect(unicodeRules.wrongLanguage('k', 'Klik på knappen')).toBe('på')
+		expect(unicodeRules.wrongLanguage('k', 'Det är bra')).toBe('är')
+		expect(unicodeRules.wrongLanguage('k', 'Das ist für dich')).toBe('für')
+		// Does not match inside another word or inside placeholders
+		expect(unicodeRules.wrongLanguage('k', 'spå')).toBeNull()
+		expect(unicodeRules.wrongLanguage('k', 'Click {på} and {og}')).toBeNull()
+		// Banned Unicode words with suffixes
+		expect(unicodeRules.bannedWord('k', 'A naïve plan', true)).toBe('naïve')
+		expect(unicodeRules.bannedWord('k', 'Ny køber fundet', true)).toBe('køber')
+		expect(unicodeRules.bannedWord('k', 'skøb', true)).toBeNull()
+		// Unicode brand boundary
+		expect(
+			unicodeRules.identicalLabel('k', 'da', 'Café Noir', 'Café Noir')
+		).toBe(false)
+	})
 })
 
 describe('identical labels', () => {
@@ -545,6 +933,28 @@ describe('identical labels', () => {
 		).toBe(true)
 		expect(
 			rules.identicalLabel('doc.label', 'da', 'Document name', 'Dokumentnavn')
+		).toBe(false)
+	})
+
+	test('flags untranslated labels that contain placeholders', () => {
+		expect(
+			rules.identicalLabel(
+				'items.delete',
+				'da',
+				'Delete {count} items',
+				'Delete {count} items'
+			)
+		).toBe(true)
+		expect(
+			rules.identicalLabel(
+				'status.count',
+				'da',
+				'Status {count}',
+				'Status {count}'
+			)
+		).toBe(false)
+		expect(
+			rules.identicalLabel('pair', 'da', '{name}: {value}', '{name}: {value}')
 		).toBe(false)
 	})
 

@@ -86,13 +86,22 @@ any other CLI.
 | `.optional()`, `.default(x)` | may be left out |
 | `.describe('…')` | help text |
 | `.meta({ positional: true })` | positional, in key order; an array takes the rest |
-| `.meta({ alias: 'r' })` | `-r value`; longer aliases are flags: `alias: ['r', 'region-name']` |
+| `.meta({ alias: 'r' })` | `-r value`; longer aliases are flags: `alias: ['r', 'region-name']` (no leading dash) |
 | `.meta({ env: 'APP_REGION' })` | read from the environment when the flag is missing; a list is tried in order, and blank values count as unset |
 
 Keys are camelCase in the schema and kebab-case on the command line (`dryRun`
-→ `--dry-run`). These are the same `.meta()` keys as `trpc-cli`, plus `env`;
-importing `hanzio/cli` types them on Zod's `GlobalMeta`.
-Pipes read their input side, so `z.stringbool()` takes `--submit true`.
+→ `--dry-run`, `apiURL` → `--api-url`). These are the same `.meta()` keys as
+`trpc-cli`, plus `env`; importing `hanzio/cli` types them on Zod's
+`GlobalMeta`. Pipes read their input side, so `z.stringbool()` takes
+`--submit true`.
+
+A negative number such as `-5` is the value of a numeric flag
+(`--offset -5`), and a positional when the command has a numeric positional
+(`calc add -5 3`). Anything after `--` stays in `ctx.passthrough`.
+
+Two fields can't share a flag or alias, across globals and the command, and
+`-h`/`--help` are taken. A single-command CLI with `version` also takes
+`--version`. The CLI throws naming the clash the first time it runs.
 
 Every CLI gets `-h`/`--help` (root, groups and commands), `--version` and
 `-v` when you pass `version`, and "Did you mean …?" for mistyped commands and
@@ -156,8 +165,9 @@ for the root), to add sections such as the tasks a config defines.
 | `exitCode` | set it to fail without an error message |
 
 Whatever `run` returns goes to `output(result, ctx)`. The default prints
-strings as they are and anything else as indented JSON, or compact JSON with
-`--json`; `undefined` prints nothing.
+nothing for `undefined`. With `--json`, any other value (including strings)
+prints as compact JSON; otherwise strings print as they are and other values as
+indented JSON.
 
 ## Globals, context and guard
 
@@ -193,7 +203,8 @@ export const list = defineCommand({
 })
 ```
 
-`defineCli` rejects a command whose context type doesn't match `context`, and
+The context type comes only from what `context` returns. `defineCli` rejects
+a command, `guard` or `unknownCommand` result that needs a different one, and
 requires `context` once any command needs one.
 
 ## Errors and exit codes
@@ -205,19 +216,24 @@ requires `context` once any command needs one.
 | 2 | bad arguments: unknown command or flag, failed validation |
 
 Throw `new CliError(message, { exitCode })` for expected failures: the
-message is printed without a stack. Other errors print their stack. With
-`--json`, errors print as `{"error": "…"}`. Usage errors name the flag:
+message is printed without a stack. Other errors print their stack. Usage
+errors name the flag:
 
 ```
 --repeats: Invalid input: expected number, received string
 Run "better-mastra-evals run --help" for usage.
 ```
 
+Run without a command, a CLI or group prints `Missing command` followed by
+its help. When the globals or the command declare a boolean `json` flag and
+`--json` is passed, every error prints as `{"error":"…"}`, usage errors
+included.
+
 `onError(error, io)` sees every error first. Return the exit code, or
 `undefined` for the default output; `io.print()` writes that output and
-returns its code. Usage errors are `CliUsageError`s with a `kind`
-(`missing-command`, `unknown-command`, `invalid-arguments`), the command
-`path`, and the `help` for it:
+returns its code, and `io.json` says whether `--json` was passed. Usage errors
+are `CliUsageError`s with a `kind` (`missing-command`, `unknown-command`,
+`invalid-arguments`), the command `path`, and the `help` for it:
 
 ```ts
 defineCli({

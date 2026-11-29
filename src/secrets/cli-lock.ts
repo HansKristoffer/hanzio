@@ -1,4 +1,35 @@
+import { promiseTimeout } from '../promise'
+
 const STALE_LOCK_MS = 30_000
+const INITIAL_WAIT_MS = 25
+const MAX_WAIT_MS = 250
+
+type CliLockModules = readonly [
+	typeof import('node:fs/promises'),
+	typeof import('node:os'),
+	typeof import('node:path'),
+	typeof import('node:crypto')
+]
+
+type LockState = 'alive' | 'stale' | 'gone'
+
+let modulesPromise: Promise<CliLockModules> | undefined
+
+function loadCliLockModules(): Promise<CliLockModules> {
+	if (!modulesPromise) {
+		modulesPromise = Promise.all([
+			import('node:fs/promises'),
+			import('node:os'),
+			import('node:path'),
+			import('node:crypto')
+		]).catch((error) => {
+			modulesPromise = undefined
+			throw error
+		})
+	}
+
+	return modulesPromise
+}
 
 /**
  * Hold a machine-wide lock so concurrent processes run the Infisical CLI one
@@ -10,72 +41,84 @@ export async function acquireCliLock(
 	signal: AbortSignal,
 	file?: string
 ): Promise<() => Promise<void>> {
-	const [fs, os, path] = await Promise.all([
-		import('node:fs/promises'),
-		import('node:os'),
-		import('node:path')
-	])
-	const lock = file ?? path.join(os.homedir(), '.infisical', 'hanzio-cli.lock')
+	signal.throwIfAborted()
 
-	// The lock only prevents a hang; a home folder we cannot write to (a
-	// read-only container) runs the CLI unlocked rather than failing the load.
+	const [fs, os, path, crypto] = await loadCliLockModules()
+
+	signal.throwIfAborted()
+
+	// The lock only prevents a hang; a missing or read-only home folder
+	// (such as a container without HOME) runs the CLI unlocked rather than failing.
 	const unlocked = async () => {}
+	let lock: string
 
 	try {
+		lock = file ?? path.join(os.homedir(), '.infisical', 'hanzio-cli.lock')
 		await fs.mkdir(path.dirname(lock), { recursive: true, mode: 0o700 })
 	} catch {
 		return unlocked
 	}
+
+	let waitMs = INITIAL_WAIT_MS
 
 	for (;;) {
 		signal.throwIfAborted()
 
 		try {
 			const handle = await fs.open(lock, 'wx', 0o600)
+			const token = `${process.pid}:${crypto.randomUUID()}`
+			let wrote = false
 
 			try {
-				await handle.writeFile(String(process.pid))
+				await handle.writeFile(token)
+				wrote = true
 			} finally {
-				await handle.close()
+				await handle.close().catch(() => {})
+
+				if (!wrote) {
+					await fs.unlink(lock).catch(() => {})
+				}
 			}
 
-			// A waiter may have taken this lock over as stale already; a failed release must not fail the load.
-			return () => fs.unlink(lock).catch(() => {})
+			// A waiter may have taken this lock over as stale already; only remove
+			// the file when our ownership token is still in place.
+			return async () => {
+				try {
+					if ((await fs.readFile(lock, 'utf8')) === token) {
+						await fs.unlink(lock)
+					}
+				} catch {
+					// Already released or taken over; never fail the load.
+				}
+			}
 		} catch (error) {
 			if ((error as { code?: string }).code !== 'EEXIST') {
 				return unlocked
 			}
 		}
 
+		const state = await inspectLock(fs, lock)
+
+		if (state === 'gone') {
+			continue
+		}
+
 		// ponytail: two waiters can both judge a lock stale and both unlink it;
 		// harmless here, since the worst case is two CLI runs at once.
-		if (await isStale(fs, lock)) {
+		if (state === 'stale') {
 			await fs.unlink(lock).catch(() => {})
 			continue
 		}
 
-		await new Promise<void>((resolve, reject) => {
-			const done = () => {
-				clearTimeout(timer)
-				reject(signal.reason)
-			}
-			const timer = setTimeout(
-				() => {
-					signal.removeEventListener('abort', done)
-					resolve()
-				},
-				25 + Math.random() * 25
-			)
-
-			signal.addEventListener('abort', done, { once: true })
-		})
+		await promiseTimeout(waitMs * (0.5 + Math.random() * 0.5), { signal })
+		waitMs = Math.min(MAX_WAIT_MS, waitMs * 2)
 	}
 }
 
-async function isStale(
+async function inspectLock(
 	fs: typeof import('node:fs/promises'),
 	lock: string
-): Promise<boolean> {
+): Promise<LockState> {
 	try {
 		const [info, text] = await Promise.all([
 			fs.stat(lock),
@@ -83,23 +126,27 @@ async function isStale(
 		])
 
 		if (Date.now() - info.mtimeMs > STALE_LOCK_MS) {
-			return true
+			return 'stale'
 		}
 
-		const pid = Number(text)
+		const pid = Number(text.split(':', 1)[0])
 
 		// An empty file is a lock being written right now.
 		if (!Number.isInteger(pid) || pid <= 0) {
-			return false
+			return 'alive'
 		}
 
 		process.kill(pid, 0)
 
-		return false
+		return 'alive'
 	} catch (error) {
-		// ESRCH: no such process. ENOENT: released while we looked; retry at once.
 		const code = (error as { code?: string }).code
 
-		return code === 'ESRCH' || code === 'ENOENT'
+		if (code === 'ENOENT') {
+			return 'gone'
+		}
+
+		// ESRCH: no such process.
+		return code === 'ESRCH' ? 'stale' : 'alive'
 	}
 }

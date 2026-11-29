@@ -89,16 +89,23 @@ prismaMock.user.findUnique.mockResolvedValue({ id: 'u1' })
 ```
 
 Model and method names are checked against the client type; arguments and
-return values are not.
+return values are not. Methods that return a promise take `mockResolvedValue`;
+sync client methods such as `$on` and `$extends` take `mockReturnValue`. Every
+root property is either a delegate of mocks or a single mock, so a nested
+client API such as `$metrics.json()` cannot be mocked through it; assign your
+own object instead (`prismaMock.$metrics = { json: mock() } as never`).
 
 ## Window shim
 
 `installWindowShim(href?)` installs a minimal `window` (`location`,
 `localStorage`, no-op event listeners) for code that only probes for one, and
-returns a reset for `afterEach`. Tests may assign a partial `window`; the shim
-keeps the `location`, `localStorage` and listeners from it, because libraries
-such as axios and PostHog read them at import time. It deliberately installs no
-`document`, which Vue and PrismJS would treat as a full DOM.
+returns a reset for `afterEach` (with `.restore()` to restore the previous
+`globalThis.window` or delete it when none existed). Tests may assign a partial
+`window`; the shim keeps the `location`, `localStorage`, listeners and any extra
+own properties from it, because libraries such as axios and PostHog read them at
+import time. Assign `undefined` or `null` to simulate server rendering: `window`
+reads as that value until the reset puts the shim back. It deliberately
+installs no `document`, which Vue and PrismJS would treat as a full DOM.
 
 ```ts
 // test-setup.ts, preloaded through bunfig.toml
@@ -129,8 +136,10 @@ await connectionAuthContract({
 `create(fetch, variant)` builds a client. `variant` is one of
 `identityChanges` (must force a new login), `'settings'` (must reuse it),
 `'connection'` (another connection) or `'secret'` (a rotated secret). `read()`
-makes one request and, on a 401, calls `reject` and retries once; `login()`
-forces a fresh login.
+makes one request and, on a 401, calls `reject` and retries once; if the retry
+also returns 401, `read()` must reject with an error carrying `{ status: 401 }`.
+`login()` forces a fresh login. `tokenHeader` is matched case-insensitively, and
+`'authorization'` expects `Bearer <token>`.
 
 ## Small helpers
 

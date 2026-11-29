@@ -25,13 +25,14 @@ export function getErrorMessage(error: unknown, fallback = ''): string {
 	return message || fallback
 }
 
-/** Returns Errors unchanged, wraps anything else; a `prefix` always wraps as `${prefix}: ${message}` with `cause`. */
+/** Returns Errors unchanged, wraps anything else; a `prefix` always wraps as `${prefix}: ${message}` (or `prefix` when empty) with `cause`. */
 export function toError(error: unknown, prefix?: string): Error {
 	if (error instanceof Error && !prefix) return error
 	const message = getErrorMessage(error)
-	return new Error(prefix ? `${prefix}: ${message}` : message, {
-		cause: error
-	})
+	return new Error(
+		prefix ? (message ? `${prefix}: ${message}` : prefix) : message,
+		{ cause: error }
+	)
 }
 
 function fail(

@@ -4,26 +4,55 @@ export type UrlQueryParams = Record<
 	UrlQueryValue | readonly UrlQueryValue[]
 >
 
+const SCHEME_RE = /^[a-z][a-z\d+.-]*:\/\//i
+const RETRY_AFTER_SECONDS_RE = /^-?(?:\d+\.?\d*|\.\d+)$/
+
 /**
  * Serializes query params. Arrays repeat the key (`a=1&a=2`); `null` and
  * `undefined` are skipped. Returns the string without a leading `?`.
  */
-export function buildQueryString(
-	params: UrlQueryParams,
-	options: { encode?: boolean } = {}
-): string {
-	const pairs: [string, string][] = []
-	for (const [key, value] of Object.entries(params)) {
-		const values = Array.isArray(value) ? value : [value]
-		for (const item of values) {
-			if (item != null) pairs.push([key, String(item)])
+export function buildQueryString<
+	T extends object & {
+		[K in keyof T]: UrlQueryValue | readonly UrlQueryValue[]
+	}
+>(params: T, options: { encode?: boolean | undefined } = {}): string {
+	const record = params as Record<
+		string,
+		UrlQueryValue | readonly UrlQueryValue[]
+	>
+	if (options.encode === false) {
+		let out = ''
+		for (const key of Object.keys(record)) {
+			const value = record[key]
+			if (Array.isArray(value)) {
+				const items = value as readonly UrlQueryValue[]
+				for (let i = 0; i < items.length; i++) {
+					const item = items[i]
+					if (item != null) {
+						out += out ? `&${key}=${String(item)}` : `${key}=${String(item)}`
+					}
+				}
+			} else if (value != null) {
+				out += out ? `&${key}=${String(value)}` : `${key}=${String(value)}`
+			}
 		}
+		return out
 	}
 
-	if (options.encode === false) {
-		return pairs.map(([key, value]) => `${key}=${value}`).join('&')
+	const search = new URLSearchParams()
+	for (const key of Object.keys(record)) {
+		const value = record[key]
+		if (Array.isArray(value)) {
+			const items = value as readonly UrlQueryValue[]
+			for (let i = 0; i < items.length; i++) {
+				const item = items[i]
+				if (item != null) search.append(key, String(item))
+			}
+		} else if (value != null) {
+			search.append(key, String(value))
+		}
 	}
-	return new URLSearchParams(pairs).toString()
+	return search.toString()
 }
 
 /**
@@ -36,7 +65,7 @@ export function replacePathParams(
 	params: Record<string, string | number | boolean | undefined> = {}
 ): string {
 	return path.replace(/:([A-Za-z_]\w*)/g, (_, key: string) => {
-		const value = params[key]
+		const value = Object.hasOwn(params, key) ? params[key] : undefined
 		if (value === undefined) {
 			throw new Error(`Missing required path parameter: ${key}`)
 		}
@@ -45,21 +74,36 @@ export function replacePathParams(
 }
 
 /** Joins base and path with exactly one `/`, fills `:params`, appends query. */
-export function buildUrl(
+export function buildUrl<
+	Q extends object & {
+		[K in keyof Q]: UrlQueryValue | readonly UrlQueryValue[]
+	} = UrlQueryParams
+>(
 	base: string,
 	path = '',
 	options: {
-		params?: Record<string, string | number | boolean | undefined>
-		query?: UrlQueryParams
+		params?: Record<string, string | number | boolean | undefined> | undefined
+		query?: Q | undefined
 	} = {}
 ): string {
-	const joined = path
-		? `${trimTrailingSlash(base)}/${path.replace(/^\/+/, '')}`
-		: base
+	let joined: string
+	if (path) {
+		const baseHashIdx = base.indexOf('#')
+		const baseWithoutHash =
+			baseHashIdx === -1 ? base : base.slice(0, baseHashIdx)
+		const baseHash = baseHashIdx === -1 ? '' : base.slice(baseHashIdx)
+		const cleanPath = path.replace(/^\/+/, '')
+		joined = `${trimTrailingSlash(baseWithoutHash)}/${cleanPath}${cleanPath.includes('#') ? '' : baseHash}`
+	} else {
+		joined = base
+	}
 	const url = replacePathParams(joined, options.params)
 	const query = options.query ? buildQueryString(options.query) : ''
 	if (!query) return url
-	return `${url}${url.includes('?') ? '&' : '?'}${query}`
+	const hashIdx = url.indexOf('#')
+	const beforeHash = hashIdx === -1 ? url : url.slice(0, hashIdx)
+	const hash = hashIdx === -1 ? '' : url.slice(hashIdx)
+	return `${beforeHash}${beforeHash.includes('?') ? '&' : '?'}${query}${hash}`
 }
 
 /**
@@ -68,19 +112,26 @@ export function buildUrl(
  */
 export function normalizeDomain(input: string): string {
 	const trimmed = input.trim()
-	const withScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)
-		? trimmed
-		: `https://${trimmed}`
-	return new URL(withScheme).origin
+	if (trimmed.length === 0) {
+		throw new TypeError(`Invalid domain or URL: ${JSON.stringify(input)}`)
+	}
+	const withScheme = SCHEME_RE.test(trimmed) ? trimmed : `https://${trimmed}`
+	const { origin } = new URL(withScheme)
+	if (origin === 'null') {
+		throw new TypeError(`Invalid domain or URL: ${JSON.stringify(input)}`)
+	}
+	return origin
 }
 
 /** Accepts a bare domain (`example.com`) or a full URL. */
 export function getDomainFaviconUrl(domainOrUrl: string, size = 128): string {
-	let domain = domainOrUrl
+	const trimmed = domainOrUrl.trim()
+	let domain = trimmed
 	try {
-		if (/^[a-z][a-z\d+.-]*:\/\//i.test(domainOrUrl)) {
-			domain = new URL(domainOrUrl).hostname
-		}
+		const { hostname } = new URL(
+			SCHEME_RE.test(trimmed) ? trimmed : `https://${trimmed}`
+		)
+		if (hostname) domain = hostname
 	} catch {
 		// Not a URL; use the input as-is.
 	}
@@ -106,29 +157,39 @@ type MailtoRecipients = string | readonly string[]
  * show literally) and body line breaks become `%0D%0A`.
  */
 export function buildMailto(options: {
-	to?: MailtoRecipients
-	cc?: MailtoRecipients
-	bcc?: MailtoRecipients
-	subject?: string
-	body?: string
+	to?: MailtoRecipients | undefined
+	cc?: MailtoRecipients | undefined
+	bcc?: MailtoRecipients | undefined
+	subject?: string | undefined
+	body?: string | undefined
 }): string {
 	const { to, cc, bcc, subject, body } = options
-	const headers = Object.entries({
-		cc: cc && recipients(cc),
-		bcc: bcc && recipients(bcc),
-		subject: subject && encodeURIComponent(subject),
-		body: body && encodeURIComponent(body.replace(/\r?\n/g, '\r\n'))
-	})
-		.filter(([, value]) => value)
-		.map(([key, value]) => `${key}=${value}`)
-		.join('&')
-	return `mailto:${to ? recipients(to) : ''}${headers ? `?${headers}` : ''}`
+	let headers = ''
+	const append = (key: string, value: string) => {
+		if (!value) return
+		headers += headers ? `&${key}=${value}` : `${key}=${value}`
+	}
+	if (cc) append('cc', recipients(cc))
+	if (bcc) append('bcc', recipients(bcc))
+	if (subject) append('subject', encodeURIComponent(subject))
+	if (body) append('body', encodeURIComponent(body.replace(/\r?\n/g, '\r\n')))
+	const toPart = to ? recipients(to) : ''
+	return headers ? `mailto:${toPart}?${headers}` : `mailto:${toPart}`
 }
 
 function recipients(value: MailtoRecipients): string {
-	return (typeof value === 'string' ? [value] : value)
-		.map((address) => encodeURIComponent(address.trim()).replace(/%40/g, '@'))
-		.join(',')
+	if (typeof value === 'string') {
+		const trimmed = value.trim()
+		return trimmed ? encodeURIComponent(trimmed).replace(/%40/g, '@') : ''
+	}
+	let out = ''
+	for (let i = 0; i < value.length; i++) {
+		const trimmed = value[i]!.trim()
+		if (!trimmed) continue
+		const encoded = encodeURIComponent(trimmed).replace(/%40/g, '@')
+		out += out ? `,${encoded}` : encoded
+	}
+	return out
 }
 
 /**
@@ -142,9 +203,11 @@ export function parseRetryAfter(
 ): number | undefined {
 	const trimmed = value?.trim()
 	if (!trimmed) return undefined
-	if (/^-?\d*\.?\d+$/.test(trimmed)) {
-		return Math.max(0, Number(trimmed) * 1000)
+	if (RETRY_AFTER_SECONDS_RE.test(trimmed)) {
+		const ms = Number(trimmed) * 1000
+		return Number.isFinite(ms) ? Math.max(0, ms) : undefined
 	}
 	const date = Date.parse(trimmed)
-	return Number.isNaN(date) ? undefined : Math.max(0, date - now)
+	const ms = date - now
+	return Number.isFinite(ms) ? Math.max(0, ms) : undefined
 }

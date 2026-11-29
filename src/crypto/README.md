@@ -36,7 +36,7 @@ invalid input, and the message never contains the input.
 ## Compare and random
 
 ```ts
-safeEqual(providedToken, expectedToken) // string | Uint8Array, strings compared as UTF-8
+safeEqual(providedToken, expectedToken) // string | BytesLike, strings compared as UTF-8
 randomToken() // 32 random bytes as base64url (43 chars)
 randomToken(16) // 22 chars
 randomBytes(12) // Uint8Array
@@ -91,12 +91,14 @@ const ok = await verifySvixSignature({
 
 - Reads the `svix-id`, `svix-timestamp` and `svix-signature` headers. If they are
   missing, it reads `webhook-id`, `webhook-timestamp` and `webhook-signature`.
-  Header lookup ignores case, also for plain records.
+  Header lookup ignores case, also for plain records and Node `IncomingHttpHeaders`
+  (reading the first element of array values).
 - The signature header is a space-separated list. Every `v1,<base64>` entry is
   checked, so verification keeps working while the provider rotates the secret.
 - Returns `false` for missing headers, a non-integer timestamp, a timestamp more
   than `toleranceSec` from `now` in either direction, or no matching signature.
-  An invalid secret throws a `TypeError`.
+  An invalid secret throws a `TypeError`; an invalid `toleranceSec` or `now`
+  throws a `RangeError`.
 
 ## Sealing (AES-256-GCM)
 
@@ -126,11 +128,13 @@ await sealer.open(sealed)
   Error messages never contain the secret or the plaintext.
 - `sealJson` stores `JSON.stringify(value)`. It throws for `undefined` and for
   functions.
-- `fallbacks: [{ secret?, salt, info }]`: older contexts `open` also tries, so
+- `fallbacks: [{ secret?, salt?, info? }]`: older contexts `open` also tries, so
   values sealed before a rename or a secret rotation stay readable. `seal`
   always uses the primary `secret`, `salt` and `info`. A fallback without a
   `secret` property uses the primary secret. One whose `secret` is `undefined`
-  or empty is skipped, so it can read an optional env key:
+  or empty is skipped, so it can read an optional env key. Note that fallback
+  entries do **not** inherit `salt` or `info` from the primary options — they
+  reset to their defaults unless explicitly set on the fallback entry:
 
   ```ts
   const sealer = createSealer({

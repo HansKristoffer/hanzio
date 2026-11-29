@@ -1,7 +1,9 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import {
 	SimpleStateMachine,
+	type StateKey,
 	type StateMachineConfig,
+	type StateMachineFactory,
 	createStateMachine
 } from '.'
 
@@ -414,5 +416,367 @@ describe('derived transitions', () => {
 	test('sourcesForAction lists the states that have the action', () => {
 		expect(orders.sourcesForAction('cancel')).toEqual(['NEW', 'PAID'])
 		expect(orders.sourcesForAction('ship')).toEqual(['PAID'])
+	})
+
+	test('sourcesFor and sourcesForAction return fresh copies and deduplicate targets', () => {
+		const machine = createStateMachine<S, Act, Item, Data>({
+			...baseConfig,
+			stateTransitions: { A: ['B', 'B', 'C'], B: ['C'], C: [] }
+		})
+		const sources = machine.sourcesFor('B')
+		expect(sources).toEqual(['A'])
+		sources.push('C')
+		expect(machine.sourcesFor('B')).toEqual(['A'])
+
+		const actionSources = machine.sourcesForAction('toC')
+		expect(actionSources).toEqual(['A', 'B'])
+		actionSources.pop()
+		expect(machine.sourcesForAction('toC')).toEqual(['A', 'B'])
+	})
+})
+
+describe('SimpleStateMachine edge cases and types', () => {
+	test('supports partial data/result maps, optional data, and Awaited result types', async () => {
+		type Status = 'NEW' | 'PAID' | 'SHIPPED'
+		type Action = 'pay' | 'ship'
+		type Order = { status: Status }
+		type PayData = { pay: { amount: number } }
+		type PayResult = { pay: Promise<{ receiptId: string }>; ship: boolean }
+
+		const factory: StateMachineFactory<
+			Status,
+			Action,
+			Order,
+			PayData,
+			PayResult
+		> = createStateMachine<Status, Action, Order, PayData, PayResult>({
+			stateActionMap: {
+				NEW: { pay: 'PAID' },
+				PAID: { ship: 'SHIPPED' },
+				SHIPPED: {}
+			},
+			applyTransition: true,
+			actions: {
+				pay: async (_ctx, data) => {
+					expectTypeOf(data).toEqualTypeOf<{ amount: number }>()
+					return { receiptId: `r-${data.amount}` }
+				},
+				ship: () => true
+			}
+		})
+
+		const order: Order = { status: 'NEW' }
+		const sm = factory.for(order, 'status')
+
+		const paid = await sm.executeAction('pay', { amount: 42 })
+		expect(paid).toEqual({
+			success: true,
+			newState: 'PAID',
+			result: { receiptId: 'r-42' }
+		})
+		if (paid.success) {
+			expectTypeOf(paid.result).toEqualTypeOf<
+				{ receiptId: string } | undefined
+			>()
+		}
+
+		// Actions omitted from PayData do not require a dummy data argument
+		const shipped = await sm.executeAction('ship')
+		expect(shipped).toEqual({
+			success: true,
+			newState: 'SHIPPED',
+			result: true
+		})
+		if (shipped.success) {
+			expectTypeOf(shipped.result).toEqualTypeOf<boolean | undefined>()
+		}
+
+		const assertTypeErrors = () => {
+			// @ts-expect-error 'pay' requires { amount: number }
+			void sm.executeAction('pay')
+			// @ts-expect-error wrong payload shape for 'pay'
+			void sm.executeAction('pay', { amount: 'bad' })
+		}
+		expect(assertTypeErrors).toBeDefined()
+	})
+
+	test('supports empty-string state and action keys', async () => {
+		type EmptyState = '' | 'done'
+		type EmptyAction = '' | 'reset'
+		type Doc = { status: EmptyState }
+
+		const seen: string[] = []
+		const factory = createStateMachine<EmptyState, EmptyAction, Doc>({
+			stateActionMap: {
+				'': { '': 'done' },
+				done: { reset: '' }
+			},
+			applyTransition: true,
+			actionValidators: {
+				'': (_ctx, from, to, action) => {
+					seen.push(`${from}->${to}:${action}`)
+					return true
+				}
+			}
+		})
+
+		expect(factory.config.stateTransitions.done).toEqual([''])
+		expect(factory.sourcesFor('')).toEqual(['done'])
+		expect(factory.sourcesForAction('')).toEqual([''])
+		expect(factory.sourcesForAction('reset')).toEqual(['done'])
+
+		const doc: Doc = { status: '' }
+		const sm = factory.for(doc, 'status')
+		expect(await sm.getAvailableActions()).toEqual({ '': true })
+		expect(await sm.getPossibleTransitions()).toEqual({ done: true })
+		expect(await sm.executeAction('')).toEqual({
+			success: true,
+			newState: 'done',
+			result: undefined
+		})
+		expect(seen).toEqual(['->done:', '->done:', '->done:'])
+		expect(await sm.executeAction('reset')).toEqual({
+			success: true,
+			newState: '',
+			result: undefined
+		})
+	})
+
+	test('ignores inherited Object.prototype keys during lookup', async () => {
+		const sm = new SimpleStateMachine<S, Act, Item>(
+			baseConfig,
+			{ status: 'A' },
+			'status'
+		)
+		expect(await sm.canExecute('toString' as Act)).toBe(
+			"Action 'toString' not allowed in state 'A'"
+		)
+		expect(await sm.executeAction('constructor' as Act)).toEqual({
+			success: false,
+			error: "Action 'constructor' not allowed in state 'A'"
+		})
+
+		const badItem = { status: 'toString' as S }
+		const badSm = new SimpleStateMachine<S, Act, Item>(
+			baseConfig,
+			badItem,
+			'status'
+		)
+		expect(await badSm.canExecute('toB')).toBe(
+			"No actions defined for state 'toString'"
+		)
+		expect(await badSm.getAvailableActions()).toEqual({})
+		expect(await badSm.getPossibleTransitions()).toEqual({})
+	})
+
+	test('snapshots fromState once at the start of validateTransition', async () => {
+		const seenFrom: S[] = []
+		const item: Item = { status: 'A' }
+		const sm = new SimpleStateMachine<S, Act, Item>(
+			{
+				...baseConfig,
+				globalValidator: (ctx, from) => {
+					seenFrom.push(from)
+					ctx.status = 'B'
+					return true
+				},
+				validators: {
+					C: (_ctx, from) => {
+						seenFrom.push(from)
+						return true
+					}
+				},
+				actionValidators: {
+					toC: (_ctx, from) => {
+						seenFrom.push(from)
+						return true
+					}
+				}
+			},
+			item,
+			'status'
+		)
+
+		expect(await sm.validateTransition('C', { action: 'toC' })).toBe(true)
+		expect(seenFrom).toEqual(['A', 'A', 'A'])
+	})
+
+	test('self-transition actions run global, state, and action validators while action-less stays a no-op', async () => {
+		type SelfState = 'A' | 'B'
+		type SelfAction = 'retry' | 'advance'
+		type Job = { status: SelfState; attempts: number }
+
+		const calls: string[] = []
+		let handlerRuns = 0
+		const sm = new SimpleStateMachine<SelfState, SelfAction, Job>(
+			{
+				stateActionMap: {
+					A: { retry: 'A', advance: 'B' },
+					B: {}
+				},
+				globalValidator: (_ctx, from, to, action) => {
+					calls.push(`global:${from}->${to}:${action ?? 'none'}`)
+					return true
+				},
+				validators: {
+					A: (_ctx, from, to, action) => {
+						calls.push(`state:${from}->${to}:${action ?? 'none'}`)
+						return true
+					}
+				},
+				actionValidators: {
+					retry: (ctx, from, to, action) => {
+						calls.push(`action:${from}->${to}:${action ?? 'none'}`)
+						return ctx.attempts < 2 ? true : 'max retries reached'
+					}
+				},
+				actions: {
+					retry: (ctx) => {
+						handlerRuns++
+						ctx.attempts++
+						return ctx.attempts
+					}
+				}
+			},
+			{ status: 'A', attempts: 2 },
+			'status'
+		)
+
+		// Action-less self-transition still short-circuits without calling validators.
+		expect(await sm.validateTransition('A')).toBe(true)
+		expect(calls).toEqual([])
+
+		// Self-transition with an action runs global -> state -> action validators.
+		expect(await sm.canExecute('retry')).toBe('max retries reached')
+		expect(calls).toEqual([
+			'global:A->A:retry',
+			'state:A->A:retry',
+			'action:A->A:retry'
+		])
+		expect(await sm.getAvailableActions()).toEqual({
+			retry: 'max retries reached',
+			advance: true
+		})
+		expect(await sm.getPossibleTransitions()).toEqual({
+			A: 'max retries reached',
+			B: true
+		})
+		expect(await sm.executeAction('retry')).toEqual({
+			success: false,
+			error: 'max retries reached'
+		})
+		expect(handlerRuns).toBe(0)
+
+		// Also verify globalValidator and state validator can block self-actions.
+		const blockedByState = new SimpleStateMachine<SelfState, SelfAction, Job>(
+			{
+				stateActionMap: { A: { retry: 'A' }, B: {} },
+				validators: { A: () => 'state locked' }
+			},
+			{ status: 'A', attempts: 0 },
+			'status'
+		)
+		expect(await blockedByState.canExecute('retry')).toBe('state locked')
+
+		const blockedByGlobal = new SimpleStateMachine<SelfState, SelfAction, Job>(
+			{
+				stateActionMap: { A: { retry: 'A' }, B: {} },
+				globalValidator: () => 'frozen'
+			},
+			{ status: 'A', attempts: 0 },
+			'status'
+		)
+		expect(await blockedByGlobal.executeAction('retry')).toEqual({
+			success: false,
+			error: 'frozen'
+		})
+	})
+
+	test('declared self-actions stay allowed when explicit stateTransitions omits self-edges', async () => {
+		type SelfState = 'A' | 'B'
+		type SelfAction = 'retry' | 'advance'
+		type Job = { status: SelfState; allowed: boolean }
+
+		const order: string[] = []
+		const item: Job = { status: 'A', allowed: true }
+		const sm = new SimpleStateMachine<SelfState, SelfAction, Job>(
+			{
+				stateActionMap: {
+					A: { retry: 'A', advance: 'B' },
+					B: {}
+				},
+				// Explicit transitions table omits A -> A
+				stateTransitions: {
+					A: ['B'],
+					B: []
+				},
+				globalValidator: () => {
+					order.push('global')
+					return true
+				},
+				validators: {
+					A: () => {
+						order.push('state')
+						return true
+					}
+				},
+				actionValidators: {
+					retry: (ctx) => {
+						order.push('action')
+						return ctx.allowed ? true : 'retry disabled'
+					}
+				},
+				actions: {
+					retry: () => 'retried'
+				}
+			},
+			item,
+			'status'
+		)
+
+		expect(await sm.executeAction('retry')).toEqual({
+			success: true,
+			newState: 'A',
+			result: 'retried'
+		})
+		expect(order).toEqual(['global', 'state', 'action'])
+
+		item.allowed = false
+		expect(await sm.canExecute('retry')).toBe('retry disabled')
+		expect(await sm.getAvailableActions()).toEqual({
+			retry: 'retry disabled',
+			advance: true
+		})
+
+		// An action that does NOT declare a self-transition is rejected if self-edge is absent.
+		expect(await sm.validateTransition('A', { action: 'advance' })).toBe(
+			"Invalid transition from 'A' to 'A'"
+		)
+	})
+
+	test('StateKey rejects narrowed literal properties', () => {
+		type NarrowState = 'A' | 'B'
+		type NarrowAction = 'toB'
+		type NarrowItem = { kind: 'A'; status: NarrowState; label: string }
+
+		expectTypeOf<StateKey<NarrowItem, NarrowState>>().toEqualTypeOf<'status'>()
+
+		const machine = createStateMachine<NarrowState, NarrowAction, NarrowItem>({
+			stateActionMap: {
+				A: { toB: 'B' },
+				B: {}
+			}
+		})
+
+		const item: NarrowItem = { kind: 'A', status: 'A', label: 'item' }
+		expect(machine.for(item, 'status').getCurrentStatus()).toBe('A')
+
+		const assertTypeErrors = () => {
+			// @ts-expect-error narrowed literal 'kind' ('A') cannot hold full state union ('A' | 'B')
+			machine.for(item, 'kind')
+			// @ts-expect-error narrowed literal 'kind' ('A') cannot hold full state union ('A' | 'B')
+			new SimpleStateMachine(machine.config, item, 'kind')
+		}
+		expect(assertTypeErrors).toBeDefined()
 	})
 })

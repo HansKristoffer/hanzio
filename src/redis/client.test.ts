@@ -4,22 +4,51 @@ import { createManagedRedis, type RedisMessageHandler } from './client'
 import { createLuaScript, RedisUnavailableError } from './lua-script'
 
 /** A connection whose `unsubscribe` stays pending until settled or `close()` rejects it. */
-function fakeConnection() {
+function fakeConnection(options: { connected?: boolean } = {}) {
 	const listeners = new Map<string, RedisMessageHandler>()
 	let rejectUnsubscribe: (error: Error) => void = () => {}
+	const pendingSubscribes = new Map<
+		string,
+		{ resolve: (value: number) => void; reject: (error: Error) => void }
+	>()
 	const connection = {
-		connected: true,
+		connected: options.connected ?? true,
 		onconnect: null as (() => void) | null,
 		onclose: null as ((error: Error) => void) | null,
 		subscribeCalls: 0,
+		unsubscribeCalls: 0,
 		failSubscribe: null as Error | null,
-		async subscribe(channel: string, listener: RedisMessageHandler) {
+		holdSubscribe: false,
+		subscribe(channel: string, listener: RedisMessageHandler) {
 			connection.subscribeCalls++
-			if (connection.failSubscribe) throw connection.failSubscribe
+			if (connection.failSubscribe)
+				return Promise.reject(connection.failSubscribe)
+			if (connection.holdSubscribe) {
+				return new Promise<number>((resolve, reject) => {
+					pendingSubscribes.set(channel, {
+						resolve: (value) => {
+							listeners.set(channel, listener)
+							resolve(value)
+						},
+						reject
+					})
+				})
+			}
 			listeners.set(channel, listener)
-			return 1
+			return Promise.resolve(1)
+		},
+		resolveSubscribe(channel: string) {
+			const pending = pendingSubscribes.get(channel)
+			pendingSubscribes.delete(channel)
+			pending?.resolve(1)
+		},
+		rejectSubscribe(channel: string, error: Error) {
+			const pending = pendingSubscribes.get(channel)
+			pendingSubscribes.delete(channel)
+			pending?.reject(error)
 		},
 		unsubscribe(channel: string) {
+			connection.unsubscribeCalls++
 			return new Promise<void>((resolve, reject) => {
 				rejectUnsubscribe = reject
 				listeners.delete(channel)
@@ -34,8 +63,11 @@ function fakeConnection() {
 			return connection.reply()
 		},
 		close() {
-			rejectUnsubscribe(new Error('Connection closed'))
-			connection.onclose?.(new Error('Connection closed'))
+			const error = new Error('Connection closed')
+			for (const pending of pendingSubscribes.values()) pending.reject(error)
+			pendingSubscribes.clear()
+			rejectUnsubscribe(error)
+			connection.onclose?.(error)
 		},
 		failUnsubscribe: (error: Error) => rejectUnsubscribe(error),
 		publish: (channel: string, message: string) =>
@@ -173,6 +205,216 @@ describe('createManagedRedis', () => {
 			role: 'subscriber',
 			stage: 'close'
 		})
+	})
+
+	test('reports a command client close without an error as an Error', () => {
+		const { redis, connections, onError } = setup()
+		const first = redis.getClient()
+
+		;(connections[0]!.onclose as (error?: Error) => void)(undefined)
+		expect(onError).toHaveBeenCalledWith(expect.any(Error), {
+			role: 'client',
+			stage: 'close'
+		})
+		expect(redis.getClient()).not.toBe(first)
+	})
+
+	test('rolls back channel state and reports when url() throws synchronously in subscribe', async () => {
+		let secretReady = false
+		const missing = new Error('missing REDIS_URL')
+		const onError = mock((_error: unknown, _context: unknown) => {})
+		const connections: ReturnType<typeof fakeConnection>[] = []
+		const redis = createManagedRedis({
+			url: () => {
+				if (!secretReady) throw missing
+				return 'redis://test'
+			},
+			onError,
+			createClient: () => {
+				const connection = fakeConnection()
+				connections.push(connection)
+				return connection as unknown as RedisClient
+			}
+		})
+
+		await expect(redis.subscribe('events', () => {})).rejects.toBe(missing)
+		expect(redis.getStats().channelCount).toBe(0)
+		expect(onError).toHaveBeenCalledWith(missing, {
+			role: 'subscriber',
+			stage: 'subscribe',
+			channel: 'events'
+		})
+
+		secretReady = true
+		const received: string[] = []
+		await redis.subscribe('events', (msg) => {
+			received.push(msg)
+		})
+		connections[0]!.publish('events', 'after-recovery')
+		expect(received).toEqual(['after-recovery'])
+	})
+
+	test('does not double-SUBSCRIBE on initial connect of a fresh subscriber, but resubscribes on reconnect', async () => {
+		const connections: ReturnType<typeof fakeConnection>[] = []
+		const redis = createManagedRedis({
+			url: 'redis://test',
+			onError: () => {},
+			createClient: () => {
+				const connection = fakeConnection({ connected: false })
+				connection.holdSubscribe = true
+				connections.push(connection)
+				return connection as unknown as RedisClient
+			}
+		})
+
+		const sub = redis.subscribe('events', () => {})
+		const subscriber = connections[0]!
+		expect(subscriber.subscribeCalls).toBe(1)
+
+		// Initial onconnect while the first SUBSCRIBE is queued/in-flight.
+		subscriber.connected = true
+		subscriber.onconnect?.()
+		await Bun.sleep(0)
+		expect(subscriber.subscribeCalls).toBe(1)
+
+		subscriber.resolveSubscribe('events')
+		await sub
+		expect(subscriber.subscribeCalls).toBe(1)
+
+		// Subsequent reconnect must resubscribe.
+		subscriber.holdSubscribe = false
+		subscriber.onconnect?.()
+		await Bun.sleep(0)
+		expect(subscriber.subscribeCalls).toBe(2)
+	})
+
+	test('does not leak error reports when close() aborts in-flight subscribe or resubscribe', async () => {
+		const { redis, connections, onError } = setup()
+		const first = fakeConnection()
+		first.holdSubscribe = true
+		const localOnError = mock((_error: unknown, _context: unknown) => {})
+		const managed = createManagedRedis({
+			url: 'redis://test',
+			onError: localOnError,
+			createClient: () => first as unknown as RedisClient
+		})
+
+		const pendingSub = managed.subscribe('events', () => {})
+		managed.close()
+		await expect(pendingSub).rejects.toThrow('Connection closed')
+		expect(localOnError).not.toHaveBeenCalled()
+
+		// Now test in-flight resubscribe aborted by close().
+		await redis.subscribe('a', () => {})
+		connections[0]!.holdSubscribe = true
+		connections[0]!.onconnect?.()
+		redis.close()
+		await Bun.sleep(0)
+		expect(onError).not.toHaveBeenCalled()
+	})
+
+	test('unsubscribes if last handler leaves mid-resubscribe', async () => {
+		const { redis, connections, onError } = setup()
+		const leave = await redis.subscribe('events', () => {})
+		const subscriber = connections[0]!
+		subscriber.listeners.clear()
+		subscriber.holdSubscribe = true
+
+		subscriber.onconnect?.()
+		await leave()
+		const unsubBefore = subscriber.unsubscribeCalls
+
+		subscriber.resolveSubscribe('events')
+		await Bun.sleep(0)
+		expect(subscriber.unsubscribeCalls).toBe(unsubBefore + 1)
+		expect(subscriber.listeners.has('events')).toBe(false)
+		expect(onError).not.toHaveBeenCalled()
+	})
+
+	test('resubscribes channels concurrently instead of serially', async () => {
+		const { redis, connections } = setup()
+		await redis.subscribe('a', () => {})
+		await redis.subscribe('b', () => {})
+		const subscriber = connections[0]!
+		subscriber.listeners.clear()
+		subscriber.holdSubscribe = true
+
+		subscriber.onconnect?.()
+		// Resolve 'b' while 'a' is still pending — proves 'b' was started concurrently.
+		subscriber.resolveSubscribe('b')
+		await Bun.sleep(0)
+		expect(subscriber.listeners.has('b')).toBe(true)
+		expect(subscriber.listeners.has('a')).toBe(false)
+
+		subscriber.resolveSubscribe('a')
+		await Bun.sleep(0)
+		expect(subscriber.listeners.has('a')).toBe(true)
+	})
+
+	test('onclose clears subscribing and does not recreate subscriber when only initial subscribe was pending', async () => {
+		const connections: ReturnType<typeof fakeConnection>[] = []
+		const onError = mock((_error: unknown, _context: unknown) => {})
+		const redis = createManagedRedis({
+			url: 'redis://test',
+			onError,
+			createClient: () => {
+				const connection = fakeConnection({ connected: false })
+				connection.holdSubscribe = true
+				connections.push(connection)
+				return connection as unknown as RedisClient
+			}
+		})
+
+		const pending = redis.subscribe('events', () => {})
+		expect(connections).toHaveLength(1)
+
+		connections[0]!.close()
+		await expect(pending).rejects.toThrow('Connection closed')
+		expect(connections).toHaveLength(1)
+		expect(onError).toHaveBeenCalledTimes(1)
+		expect(onError).toHaveBeenCalledWith(expect.any(Error), {
+			role: 'subscriber',
+			stage: 'close'
+		})
+
+		// A fresh subscribe creates a brand new connection cleanly.
+		const next = redis.subscribe('events', () => {})
+		expect(connections).toHaveLength(2)
+		connections[1]!.resolveSubscribe('events')
+		await next
+	})
+
+	test('catches async handler rejections and keeps fan-out safe when a handler unsubscribes', async () => {
+		const { redis, connections, onError } = setup()
+		const asyncFailure = new Error('async boom')
+		const seen: string[] = []
+		let leaveSecond: (() => Promise<void>) | undefined
+
+		await redis.subscribe('events', async (msg) => {
+			seen.push(`async:${msg}`)
+			throw asyncFailure
+		})
+		await redis.subscribe('events', (msg) => {
+			seen.push(`unsub:${msg}`)
+			void leaveSecond?.()
+		})
+		leaveSecond = await redis.subscribe('events', (msg) => {
+			seen.push(`second:${msg}`)
+		})
+
+		connections[0]!.publish('events', 'm1')
+		await Bun.sleep(0)
+		expect(seen).toEqual(['async:m1', 'unsub:m1', 'second:m1'])
+		expect(onError).toHaveBeenCalledWith(asyncFailure, {
+			role: 'subscriber',
+			stage: 'handler',
+			channel: 'events'
+		})
+
+		seen.length = 0
+		connections[0]!.publish('events', 'm2')
+		await Bun.sleep(0)
+		expect(seen).toEqual(['async:m2', 'unsub:m2'])
 	})
 })
 

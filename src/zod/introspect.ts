@@ -1,12 +1,19 @@
 import type { z } from 'zod'
-import { type Def, defOf, type Schema, walk } from './zodToTypeString'
+import {
+	type Def,
+	defOf,
+	enumValues,
+	lazyInner,
+	type Schema,
+	walk
+} from './zodToTypeString'
 
 // Pipes are read from their input side, except preprocess (`in` is a transform)
 function pipeInput(def: z.core.$ZodPipeDef): Schema {
 	return defOf(def.in).type === 'transform' ? def.out : def.in
 }
 
-export function unwrapOnce(def: Def): Schema | undefined {
+export function unwrapOnce(def: Def, schema?: Schema): Schema | undefined {
 	switch (def.type) {
 		case 'optional':
 		case 'nullable':
@@ -17,7 +24,7 @@ export function unwrapOnce(def: Def): Schema | undefined {
 		case 'readonly':
 			return def.innerType
 		case 'lazy':
-			return def.getter()
+			return schema ? lazyInner(schema) : def.getter()
 		case 'pipe':
 			return pipeInput(def)
 		default:
@@ -30,16 +37,22 @@ export function unwrapOnce(def: Def): Schema | undefined {
  * wrappers and pipes (input side) until the schema that carries the shape.
  */
 export function unwrapSchema(schema: Schema): Schema {
-	const inner = unwrapOnce(defOf(schema))
-	return inner ? unwrapSchema(inner) : schema
+	let current = schema
+	let seen: Set<Schema> | undefined
+	for (;;) {
+		const inner = unwrapOnce(defOf(current), current)
+		if (!inner) return current
+		seen ??= new Set()
+		if (seen.has(current)) return current
+		seen.add(current)
+		current = inner
+	}
 }
 
 /** Values of a (possibly wrapped) `z.enum`, stringified; `undefined` for other schemas. */
 export function getEnumValues(schema: Schema): string[] | undefined {
 	const def = defOf(unwrapSchema(schema))
-	return def.type === 'enum'
-		? Object.values(def.entries).map(String)
-		: undefined
+	return def.type === 'enum' ? enumValues(def.entries).map(String) : undefined
 }
 
 /** Shape of a (possibly wrapped) `z.object`; `undefined` for other schemas. */
@@ -58,11 +71,11 @@ export function getObjectShape(
  * `.min(1)`, dates stay `undefined`).
  */
 export function zodDefaults<S extends Schema>(schema: S): z.output<S> {
-	return defaultFor(schema) as z.output<S>
+	return defaultFor(schema, new Set()) as z.output<S>
 }
 
-function defaultFor(schema: Schema): unknown {
-	return walk(schema, undefined, (def): unknown => {
+function defaultFor(schema: Schema, visiting: Set<Schema>): unknown {
+	return walk(schema, visiting, undefined, (def): unknown => {
 		switch (def.type) {
 			case 'default':
 			case 'prefault':
@@ -74,7 +87,7 @@ function defaultFor(schema: Schema): unknown {
 			case 'object': {
 				const result: Record<string, unknown> = {}
 				for (const [key, child] of Object.entries(def.shape)) {
-					result[key] = defaultFor(child)
+					result[key] = defaultFor(child, visiting)
 				}
 				return result
 			}
@@ -87,16 +100,17 @@ function defaultFor(schema: Schema): unknown {
 			case 'bigint':
 				return 0n
 			case 'boolean':
+			case 'success':
 				return false
 			case 'enum':
-				return Object.values(def.entries)[0]
+				return enumValues(def.entries)[0]
 			case 'literal':
 				return def.values[0]
 			case 'union':
-				return def.options[0] && defaultFor(def.options[0])
+				return def.options[0] && defaultFor(def.options[0], visiting)
 			default: {
-				const inner = unwrapOnce(def)
-				return inner && defaultFor(inner)
+				const inner = unwrapOnce(def, schema)
+				return inner && defaultFor(inner, visiting)
 			}
 		}
 	})

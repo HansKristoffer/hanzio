@@ -23,6 +23,8 @@ import {
 	processEnvLoader
 } from '.'
 import { readInfisicalCliToken } from './infisical-cli'
+import { readInfisicalIdentityFile } from './infisical-identity-file'
+import { parseInfisicalSessionToken } from './infisical-session'
 
 const envKeys = [
 	'INFISICAL_CLIENT_ID',
@@ -68,13 +70,18 @@ let home: string
 let identityFile: string
 const endInput = mock(() => {})
 const kill = mock((_signal?: string) => {})
+const destroyStream = mock(() => {})
 const execute = mock(
 	(
 		_file: string,
 		_args: readonly string[],
 		_options: childProcess.SpawnOptions
 	) => {
-		const stream = () => Object.assign(new EventEmitter(), { setEncoding() {} })
+		const stream = () =>
+			Object.assign(new EventEmitter(), {
+				setEncoding() {},
+				destroy: destroyStream
+			})
 		const child = Object.assign(new EventEmitter(), {
 			stdout: stream(),
 			stderr: stream(),
@@ -141,6 +148,7 @@ beforeEach(() => {
 	execute.mockClear()
 	endInput.mockClear()
 	kill.mockClear()
+	destroyStream.mockClear()
 	spawnSpy = spyOn(childProcess, 'spawn').mockImplementation(
 		execute as unknown as typeof childProcess.spawn
 	)
@@ -1399,12 +1407,16 @@ describe('Infisical errors say what to fix', () => {
 
 	test.each([
 		[{ projectId: '' }, 'Infisical projectId is required'],
+		[{ projectId: 'project id' }, 'Infisical projectId is required'],
 		[{ environment: ' ' }, 'Infisical environment is required'],
+		[{ environment: 'dev staging' }, 'Infisical environment is required'],
+		[{ siteUrl: 'https://eu.infisical.com/?q=1' }, 'Infisical siteUrl'],
+		[{ auth: 'machine' }, "Infisical auth must be 'auto', 'http' or 'cli'"],
 		[{ secretPath: 'backend' }, 'Infisical secretPath must start with /']
 	])('names the bad scope field (%j)', async (bad, message) => {
-		await expect(loadInfisicalSecrets({ ...options, ...bad })).rejects.toThrow(
-			message
-		)
+		await expect(
+			loadInfisicalSecrets({ ...options, ...(bad as { auth?: 'auto' }) })
+		).rejects.toThrow(message)
 		expect(execute).not.toHaveBeenCalled()
 	})
 
@@ -1422,5 +1434,254 @@ describe('Infisical errors say what to fix', () => {
 				clientSecret: 'secret'
 			})
 		).toThrow('Infisical projectId is required')
+	})
+
+	test('merges Infisical imports with native secrets winning and ignores hidden null values', async () => {
+		globalThis.fetch = mock(async () =>
+			Response.json({
+				imports: [
+					{
+						secrets: [
+							{ secretKey: 'TEST_CLI_SECRET', secretValue: 'from-import' },
+							{ secretKey: 'TEST_CLI_OTHER', secretValue: 'imported-only' },
+							{ secretKey: 'IMPORTED_HIDDEN', secretValue: null },
+							{ secretKey: 'TEST_CLI_IGNORED', secretValue: 'ignored' }
+						]
+					}
+				],
+				secrets: [
+					{ secretKey: 'TEST_CLI_SECRET', secretValue: 'from-native' },
+					{ secretKey: 'UNRELATED_HIDDEN', secretValue: null },
+					{ secretKey: 'UNRELATED_OMITTED' }
+				]
+			})
+		) as unknown as typeof fetch
+
+		const secrets = await loadInfisicalSecrets({
+			...options,
+			keys: ['TEST_CLI_SECRET', 'TEST_CLI_OTHER', 'IMPORTED_HIDDEN'] as const
+		})
+
+		expect(secrets).toEqual({
+			TEST_CLI_SECRET: 'from-native',
+			TEST_CLI_OTHER: 'imported-only'
+		})
+	})
+
+	test('reports MFA AUTHENTICATION even when selectOrganization omits or empties token', async () => {
+		for (const payload of [
+			{ isMfaEnabled: true },
+			{ isMfaEnabled: true, token: '' }
+		]) {
+			globalThis.fetch = mock(async () =>
+				Response.json(payload)
+			) as unknown as typeof fetch
+
+			const error = await rejection(
+				loadInfisicalSecrets({ ...options, organizationId: 'org-b' })
+			)
+
+			expect(error).toMatchObject({
+				code: 'AUTHENTICATION',
+				operation: 'selectOrganization'
+			})
+			expect(error.message).toContain('MFA')
+		}
+
+		for (const payload of [{ isMfaEnabled: false, token: '' }, {}]) {
+			globalThis.fetch = mock(async () =>
+				Response.json(payload)
+			) as unknown as typeof fetch
+
+			const error = await rejection(
+				loadInfisicalSecrets({ ...options, organizationId: 'org-b' })
+			)
+
+			expect(error).toMatchObject({
+				code: 'AUTHENTICATION',
+				operation: 'selectOrganization'
+			})
+		}
+	})
+
+	test('decodes UTF-8 session claims and ignores empty subOrganizationId', () => {
+		const payload = Buffer.from(
+			JSON.stringify({
+				organizationId: 'org-åäö-🚀',
+				subOrganizationId: '',
+				name: 'Åsa Öberg',
+				exp: Date.now() / 1000 + 3600
+			}),
+			'utf8'
+		).toString('base64url')
+		const token = `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`
+
+		expect(parseInfisicalSessionToken(token)).toEqual({
+			organizationId: 'org-åäö-🚀'
+		})
+
+		const emptyPayload = Buffer.from(
+			JSON.stringify({
+				organizationId: '',
+				subOrganizationId: '',
+				exp: Date.now() / 1000 + 3600
+			}),
+			'utf8'
+		).toString('base64url')
+
+		expect(
+			Object.hasOwn(
+				parseInfisicalSessionToken(`eyJhbGciOiJIUzI1NiJ9.${emptyPayload}.sig`),
+				'organizationId'
+			)
+		).toBe(false)
+	})
+
+	test('fails fast with AUTHENTICATION on empty client credentials', async () => {
+		expect(() =>
+			infisicalLoader({
+				organizationId: 'org-a',
+				projectId: 'project-id',
+				clientId: '',
+				clientSecret: 'secret'
+			})
+		).toThrow('Infisical HTTP authentication requires both')
+
+		expect(() =>
+			infisicalLoader({
+				organizationId: 'org-a',
+				projectId: 'project-id',
+				clientId: 'id',
+				clientSecret: '   '
+			})
+		).toThrow('Infisical HTTP authentication requires both')
+
+		await expect(
+			fetchInfisicalSecrets({
+				...options,
+				clientId: '',
+				clientSecret: 'secret'
+			})
+		).rejects.toMatchObject({ code: 'AUTHENTICATION' })
+
+		expect(globalThis.fetch).not.toHaveBeenCalled()
+	})
+
+	test('HTTP mode names missing credential env keys; 401/403 messages include domain and guidance', async () => {
+		const bothMissing = await rejection(
+			loadInfisicalSecrets({
+				...options,
+				auth: 'http',
+				clientIdEnvKey: 'TEST_INFISICAL_ID',
+				clientSecretEnvKey: 'TEST_INFISICAL_SECRET'
+			})
+		)
+
+		expect(bothMissing).toMatchObject({ code: 'AUTHENTICATION' })
+		expect(bothMissing.message).toBe(
+			'Infisical HTTP authentication requires both client credentials. Missing TEST_INFISICAL_ID and TEST_INFISICAL_SECRET.'
+		)
+
+		process.env.TEST_INFISICAL_ID = 'only-id'
+
+		const secretMissing = await rejection(
+			loadInfisicalSecrets({
+				...options,
+				auth: 'http',
+				clientIdEnvKey: 'TEST_INFISICAL_ID',
+				clientSecretEnvKey: 'TEST_INFISICAL_SECRET'
+			})
+		)
+
+		expect(secretMissing.message).toBe(
+			'Infisical HTTP authentication requires both client credentials. Missing TEST_INFISICAL_SECRET.'
+		)
+
+		// CLI listSecrets 401 includes login guidance with --domain.
+		globalThis.fetch = mock(async () =>
+			Response.json({}, { status: 401 })
+		) as unknown as typeof fetch
+
+		const cli401 = await rejection(
+			loadInfisicalSecrets({ ...options, auth: 'cli' })
+		)
+
+		expect(cli401).toMatchObject({
+			code: 'HTTP',
+			operation: 'listSecrets',
+			status: 401
+		})
+		expect(cli401.message).toContain(
+			'Run infisical login --domain=https://eu.infisical.com'
+		)
+
+		// selectOrganization 401 includes --domain.
+		const select401 = await rejection(
+			loadInfisicalSecrets({
+				...options,
+				organizationId: 'org-b',
+				auth: 'cli'
+			})
+		)
+
+		expect(select401).toMatchObject({
+			code: 'HTTP',
+			operation: 'selectOrganization',
+			status: 401
+		})
+		expect(select401.message).toContain(
+			'infisical login --domain=https://eu.infisical.com'
+		)
+	})
+
+	test('deduplicates concurrent CLI reads across equivalent siteUrl forms and destroys streams on stop', async () => {
+		cli = { delayMs: 15 }
+
+		const [first, second, third] = await Promise.all([
+			readInfisicalCliToken({
+				siteUrl: 'https://eu.infisical.com',
+				signal: new AbortController().signal
+			}),
+			readInfisicalCliToken({
+				siteUrl: 'https://eu.infisical.com/',
+				signal: new AbortController().signal
+			}),
+			readInfisicalCliToken({
+				siteUrl: 'https://EU.INFISICAL.COM:443/',
+				signal: new AbortController().signal
+			})
+		])
+
+		expect(first).toBe(output)
+		expect(second).toBe(output)
+		expect(third).toBe(output)
+		expect(execute).toHaveBeenCalledTimes(1)
+
+		cli = { stderr: '? Enter your email address: ', hang: true }
+		await rejection(
+			readInfisicalCliToken({
+				siteUrl: 'https://eu.infisical.com',
+				signal: new AbortController().signal
+			})
+		)
+		expect(destroyStream).toHaveBeenCalledTimes(2)
+	})
+
+	test('identity file respects abort signal and handles throwing os.homedir', async () => {
+		const reason = new Error('aborted-before-read')
+
+		await expect(
+			readInfisicalIdentityFile(
+				{ INFISICAL_UNIVERSAL_AUTH_FILE: identityFile },
+				options.siteUrl,
+				AbortSignal.abort(reason)
+			)
+		).rejects.toBe(reason)
+
+		homeSpy.mockImplementation(() => {
+			throw new Error('no home dir')
+		})
+
+		expect(await readInfisicalIdentityFile({}, options.siteUrl)).toBeUndefined()
 	})
 })

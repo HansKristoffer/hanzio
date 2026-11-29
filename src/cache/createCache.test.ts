@@ -95,4 +95,119 @@ describe('createCache', () => {
 		time += 5
 		expect(cache.has('n')).toBe(false)
 	})
+
+	test('validates options and per-call ttlMs/staleMarginMs naming bad values', async () => {
+		expect(() => createCache({ maxEntries: 0 })).toThrow('0')
+		expect(() => createCache({ maxEntries: -1 })).toThrow('-1')
+		expect(() => createCache({ maxEntries: 1.5 })).toThrow('1.5')
+		expect(() => createCache({ maxEntries: Number.NaN })).toThrow('NaN')
+		expect(() => createCache({ defaultTtlMs: -5 })).toThrow('-5')
+		expect(() => createCache({ defaultTtlMs: Number.NaN })).toThrow('NaN')
+		expect(() => createCache({ staleMarginMs: -1 })).toThrow('-1')
+		expect(() => createCache({ staleMarginMs: Number.NaN })).toThrow('NaN')
+		expect(() =>
+			createCache({ staleMarginMs: Number.POSITIVE_INFINITY })
+		).toThrow('Infinity')
+
+		const cache = createCache()
+		expect(() => cache.set('a', 1, { ttlMs: -10 })).toThrow('-10')
+		expect(() => cache.set('a', 1, { ttlMs: Number.NaN })).toThrow('NaN')
+		expect(() => cache.set('a', 1, { staleMarginMs: -2 })).toThrow('-2')
+		await expect(
+			cache.getOrSet('a', async () => 1, { ttlMs: -3 })
+		).rejects.toThrow('-3')
+		await expect(
+			cache.getOrSet('a', async () => 1, { ttlMs: () => Number.NaN })
+		).rejects.toThrow('NaN')
+		expect(cache.has('a')).toBe(false)
+	})
+
+	test('concurrent getOrSet waiters observe ttlMs(value) errors and filled entries identically', async () => {
+		const cache = createCache()
+		const gate = Promise.withResolvers<string>()
+		const p1 = cache.getOrSet('k', () => gate.promise, {
+			ttlMs: () => {
+				throw new Error('bad derived ttl')
+			}
+		})
+		const p2 = cache.getOrSet('k', () => gate.promise)
+		gate.resolve('val')
+
+		const [r1, r2] = await Promise.allSettled([p1, p2])
+		expect(r1.status).toBe('rejected')
+		expect(r2.status).toBe('rejected')
+		expect((r1 as PromiseRejectedResult).reason).toBe(
+			(r2 as PromiseRejectedResult).reason
+		)
+		expect(cache.has('k')).toBe(false)
+
+		// Also verify concurrent waiters see the cached entry immediately upon resolution.
+		const gate2 = Promise.withResolvers<string>()
+		const w1 = cache.getOrSet('k2', () => gate2.promise, { ttlMs: 1000 })
+		const w2 = cache.getOrSet('k2', () => gate2.promise)
+		gate2.resolve('ready')
+		expect(await w2).toBe('ready')
+		expect(cache.get<string>('k2')).toBe('ready')
+		expect(await w1).toBe('ready')
+	})
+
+	test('has() does not promote LRU order and eviction drops expired entries before live ones', () => {
+		let time = 0
+		const cache = createCache({ maxEntries: 2, now: () => time })
+		cache.set('a', 1, { ttlMs: 1000 })
+		cache.set('b', 2, { ttlMs: 1000 })
+		// has('a') must NOT promote 'a' ahead of 'b'.
+		expect(cache.has('a')).toBe(true)
+		cache.set('c', 3, { ttlMs: 1000 })
+		expect(cache.has('a')).toBe(false)
+		expect(cache.has('b')).toBe(true)
+		expect(cache.has('c')).toBe(true)
+
+		// Expired entry is dropped before evicting a live entry.
+		const cache2 = createCache({ maxEntries: 2, now: () => time })
+		cache2.set('live', 'keep', { ttlMs: 1000 })
+		cache2.set('short', 'drop', { ttlMs: 10 })
+		time = 20
+		cache2.set('fresh', 'new', { ttlMs: 1000 })
+		expect(cache2.get<string>('live')).toBe('keep')
+		expect(cache2.get<string>('fresh')).toBe('new')
+		expect(cache2.has('short')).toBe(false)
+		expect(cache2.size).toBe(2)
+	})
+
+	test('supports typed createCache<V>() and preserves untyped ergonomics', async () => {
+		type User = { id: number; name: string }
+		const users = createCache<User>()
+		users.set('1', { id: 1, name: 'Ada' })
+		const found: User | undefined = users.get('1')
+		expect(found).toEqual({ id: 1, name: 'Ada' })
+		const computed: User = await users.getOrSet('2', async () => ({
+			id: 2,
+			name: 'Grace'
+		}))
+		expect(computed.name).toBe('Grace')
+
+		const _typeCheck = async () => {
+			const u: User | undefined = users.get('1')
+			// @ts-expect-error value must conform to User
+			users.set('bad', 'not-a-user')
+			// @ts-expect-error get type argument must extend User
+			users.get<string>('1')
+			// @ts-expect-error getOrSet return must conform to User
+			await users.getOrSet('bad', async () => 123)
+			// @ts-expect-error inferred get return is User | undefined, not string
+			const _s: string | undefined = u
+			void _s
+
+			const anyCache = createCache({
+				defaultTtlMs: undefined,
+				staleMarginMs: undefined,
+				maxEntries: undefined,
+				now: undefined
+			})
+			const n: number | undefined = anyCache.get<number>('n')
+			void n
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
 })

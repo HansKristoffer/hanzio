@@ -34,7 +34,7 @@ describe('object guards', () => {
 		expect(isPlainObject([])).toBe(false)
 	})
 
-	test('hasKey checks own properties and narrows the key', () => {
+	test('hasKey checks own properties and narrows unknown keys', () => {
 		const labels = { draft: 'Draft', sent: 'Sent' }
 		const key: string = 'draft'
 		expect(hasKey(labels, 'toString')).toBe(false)
@@ -45,6 +45,22 @@ describe('object guards', () => {
 		}
 		// @ts-expect-error string cannot index labels without narrowing
 		const _unsafe: string = labels[key]
+
+		const unknownKey: unknown = 'sent'
+		if (hasKey(labels, unknownKey)) {
+			const _narrowed: 'draft' | 'sent' = unknownKey
+			expect(labels[_narrowed]).toBe('Sent')
+		}
+
+		const tricky = { null: 1, undefined: 2, '[object Object]': 3 }
+		expect(hasKey(tricky, null)).toBe(false)
+		expect(hasKey(tricky, undefined)).toBe(false)
+		expect(hasKey(tricky, {})).toBe(false)
+
+		const sym = Symbol('k')
+		const withSym = { [sym]: 'ok', 1: 'one' }
+		expect(hasKey(withSym, sym)).toBe(true)
+		expect(hasKey(withSym, 1)).toBe(true)
 	})
 })
 
@@ -75,11 +91,30 @@ describe('primitive guards', () => {
 		expect(isFunction(class {})).toBe(true)
 		expect(isFunction({})).toBe(false)
 
-		const value: string | ((n: number) => string) = (n: number) => `${n}`
-		if (isFunction(value)) {
-			const _fn: (n: number) => string = value
-			expect(_fn(1)).toBe('1')
+		const format = (value: string | ((n: number) => string)) =>
+			isFunction(value) ? value(1) : value
+		expect(format((n) => `${n}`)).toBe('1')
+		expect(format('x')).toBe('x')
+	})
+
+	test('isFunction keeps exact signatures and never narrows to any', () => {
+		function _types(union: string | ((n: number) => string), input: unknown) {
+			if (isFunction(union)) {
+				const _exact: (n: number) => string = union
+				// @ts-expect-error the exact signature takes a number
+				union('x')
+			} else {
+				const _rest: string = union
+			}
+			if (isFunction(input)) {
+				const result = input()
+				// @ts-expect-error the result is unknown, not any
+				result.toFixed()
+				// @ts-expect-error a narrowed unknown takes no arguments
+				input(1)
+			}
 		}
+		expect(isFunction(_types)).toBe(true)
 	})
 })
 
@@ -98,23 +133,43 @@ describe('isOneOf', () => {
 		expect(isOneOf([undefined], undefined)).toBe(true)
 	})
 
-	test('curried form returns a guard', () => {
+	test('curried form returns a guard for both small and large lists', () => {
 		const isStatus = isOneOf(STATUSES)
 		const filtered: ('draft' | 'sent')[] = ['draft', 'x', 'sent'].filter(
 			isStatus
 		)
 		expect(filtered).toEqual(['draft', 'sent'])
 		expect(isStatus(undefined)).toBe(false)
+
+		const many = ['a', 'b', 'c', 'd', 'e', Number.NaN] as const
+		const isMany = isOneOf(many)
+		expect(isMany('e')).toBe(true)
+		expect(isMany(Number.NaN)).toBe(true)
+		expect(isMany('z')).toBe(false)
+		expect(isOneOf(many, 'a')).toBe(true)
+		expect(isOneOf(many, undefined)).toBe(false)
 	})
 })
 
 describe('non-empty arrays', () => {
-	test('isNonEmpty narrows to a tuple with a first element', () => {
-		const items: readonly number[] = [1]
+	test('isNonEmpty narrows readonly and mutable arrays appropriately', () => {
+		const readonlyItems: readonly number[] = [1]
 		expect(isNonEmpty([])).toBe(false)
-		if (isNonEmpty(items)) {
-			const _first: number = items[0]
+		if (isNonEmpty(readonlyItems)) {
+			const _first: number = readonlyItems[0]
 			expect(_first).toBe(1)
+			const _typeCheck = () => {
+				// @ts-expect-error readonly input stays readonly
+				readonlyItems.push(2)
+			}
+			expect(_typeCheck).toBeInstanceOf(Function)
+		}
+
+		const mutableItems: number[] = [1]
+		if (isNonEmpty(mutableItems)) {
+			const _tuple: [number, ...number[]] = mutableItems
+			mutableItems.push(2)
+			expect(_tuple).toEqual([1, 2])
 		}
 	})
 

@@ -1,26 +1,31 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import {
+	type DateInput,
+	type DatePreset,
+	type FormatBytesOptions,
+	type FormatDurationOptions,
+	type FormatRelativeTimeOptions,
 	formatBytes,
 	formatCappedCount,
 	formatClockDuration,
 	formatCompactNumber,
-	formatCurrency,
 	formatCompactTime,
+	formatCurrency,
 	formatDate,
 	formatDateRange,
 	formatDateTime,
 	formatDayDivider,
-	formatPrice,
-	withLocale,
 	formatDuration,
 	formatList,
 	formatNumber,
 	formatPercent,
+	formatPrice,
 	formatRelativeTime,
 	formatWait,
 	getNumberFormat,
 	pluralize,
-	splitDuration
+	splitDuration,
+	withLocale
 } from '.'
 import * as format from '.'
 
@@ -43,6 +48,15 @@ describe('cached formatters', () => {
 		})
 		expect(a).toBe(b)
 		expect(getNumberFormat('da-DK')).not.toBe(getNumberFormat('en-US'))
+	})
+
+	test('treats empty options, undefined, and undefined properties identically', () => {
+		const plain = getNumberFormat('en-US')
+		expect(getNumberFormat('en-US', undefined)).toBe(plain)
+		expect(getNumberFormat('en-US', {})).toBe(plain)
+		expect(getNumberFormat('en-US', { notation: undefined })).toBe(plain)
+		// Consecutive identical call hits MRU fast path
+		expect(getNumberFormat('en-US')).toBe(plain)
 	})
 })
 
@@ -86,10 +100,32 @@ describe('formatBytes', () => {
 	})
 
 	test('options', () => {
+		expect(formatBytes(-0)).toBe('0 B')
 		expect(formatBytes(1500, { binary: false })).toBe('2 KB')
 		expect(formatBytes(1500, { binary: false, decimals: 2 })).toBe('1.5 KB')
 		expect(formatBytes(3.45 * 1024 * 1024, { locale: 'da-DK' })).toBe('3,5 MB')
 		expect(formatBytes(1024 ** 6)).toBe('1,024 PB')
+	})
+
+	test('non-finite input is empty', () => {
+		expect(formatBytes(Number.NaN)).toBe('')
+		expect(formatBytes(Number.POSITIVE_INFINITY)).toBe('')
+		expect(formatBytes(Number.NEGATIVE_INFINITY)).toBe('')
+	})
+
+	test('a value that rounds up to the base moves to the next unit', () => {
+		expect(formatBytes(1023.9)).toBe('1 KB')
+		expect(formatBytes(1023.99 * 1024)).toBe('1 MB')
+		expect(formatBytes(-1023.9)).toBe('-1 KB')
+		expect(formatBytes(999.6, { binary: false })).toBe('1 KB')
+		expect(formatBytes(1023.94, { decimals: 1 })).toBe('1,023.9 B')
+		expect(formatBytes(1023.96, { decimals: 1 })).toBe('1 KB')
+		expect(formatBytes(1023.96 * 1024 ** 5)).toBe('1,024 PB')
+	})
+
+	test('explicit decimals apply to bytes too', () => {
+		expect(formatBytes(512.25)).toBe('512 B')
+		expect(formatBytes(512.25, { decimals: 1 })).toBe('512.3 B')
 	})
 })
 
@@ -132,6 +168,19 @@ describe('durations', () => {
 		)
 	})
 
+	test('formatDuration rejects a maxUnits that is not a whole number >= 1', () => {
+		expect(() => formatDuration(HOUR, 'en-US', { maxUnits: 0 })).toThrow(
+			new RangeError('maxUnits must be an integer >= 1, got 0')
+		)
+		expect(() => formatDuration(HOUR, 'en-US', { maxUnits: 1.5 })).toThrow(
+			RangeError
+		)
+		expect(() =>
+			formatDuration(HOUR, 'en-US', { maxUnits: Number.NaN })
+		).toThrow('got NaN')
+		expect(formatDuration(HOUR + MINUTE, 'en-US', { maxUnits: 1 })).toBe('1 hr')
+	})
+
 	test('formatDuration units stay adjacent', () => {
 		expect(formatDuration(DAY + 5 * MINUTE, 'en-US')).toBe('1 day')
 		expect(formatDuration(250, 'en-US')).toBe('250 ms')
@@ -163,6 +212,29 @@ describe('formatRelativeTime', () => {
 		expect(
 			formatRelativeTime(ago(DAY), 'da-DK', { now: NOW, numeric: 'auto' })
 		).toBe('i går')
+	})
+
+	test('never shows a rounded amount that equals the next unit', () => {
+		const always = { numeric: 'always' }
+		expect(rel(59_600, always)).toBe('1 minute ago')
+		expect(rel(59_400, always)).toBe('59 seconds ago')
+		expect(rel(59.6 * MINUTE, always)).toBe('1 hour ago')
+		expect(rel(23.6 * HOUR, always)).toBe('1 day ago')
+		expect(rel(29.6 * DAY, always)).toBe('1 month ago')
+		expect(rel(11.6 * 30 * DAY, always)).toBe('1 year ago')
+		expect(rel(-59_600, always)).toBe('in 1 minute')
+	})
+
+	test('past and future round alike', () => {
+		expect(rel(345 * DAY, { numeric: 'always' })).toBe('1 year ago')
+		expect(rel(-345 * DAY, { numeric: 'always' })).toBe('in 1 year')
+	})
+
+	test('a moment ago keeps its sign and never prints -0', () => {
+		expect(rel(400)).toBe('now')
+		expect(rel(400, { numeric: 'always' })).toBe('0 seconds ago')
+		expect(rel(-400, { numeric: 'always' })).toBe('in 0 seconds')
+		expect(rel(400, { withSuffix: false })).toBe('0 seconds')
 	})
 
 	test('accepts strings and epoch numbers; garbage is empty', () => {
@@ -215,6 +287,8 @@ describe('formatWait', () => {
 	test('unparseable input is empty', () => {
 		expect(formatWait('nope', 'en-US', { now: NOW })).toBe('')
 		expect(formatWait(Number.NaN, 'en-US')).toBe('')
+		expect(formatWait(Number.POSITIVE_INFINITY, 'en-US')).toBe('')
+		expect(formatWait(Number.NEGATIVE_INFINITY, 'en-US')).toBe('')
 	})
 
 	test('other locales get their own words', () => {
@@ -268,6 +342,17 @@ describe('formatCappedCount', () => {
 		expect(formatCappedCount(12, 9)).toBe('9+')
 		expect(formatCappedCount(-3)).toBe('0')
 		expect(formatCappedCount(Number.NaN)).toBe('0')
+		expect(formatCappedCount(3, 0)).toBe('0+')
+	})
+
+	test('rejects a negative or non-finite max', () => {
+		expect(() => formatCappedCount(3, -1)).toThrow(
+			new RangeError('max must be a finite number >= 0, got -1')
+		)
+		expect(() => formatCappedCount(3, Number.NaN)).toThrow('got NaN')
+		expect(() => formatCappedCount(3, Number.POSITIVE_INFINITY)).toThrow(
+			RangeError
+		)
 	})
 })
 
@@ -296,6 +381,17 @@ describe('date presets', () => {
 		expect(formatDate(date, 'HH:mm', 'en-US')).toBe('07:04')
 		expect(formatDate(date, 'DD/MM/YYYY', 'da-DK')).toBe('05.03.2026')
 		expect(formatDate(date, 'MMMM YYYY', 'en-US')).toBe('March 2026')
+	})
+
+	test('formatDate rejects a string that is not a preset', () => {
+		// Untyped callers (JSON config, JS) can still pass any string.
+		const unknownPreset = 'YYYY-MM-DD' as DatePreset
+		expect(() => formatDate(date, unknownPreset, 'en-US')).toThrow(
+			new RangeError('Unknown date preset: "YYYY-MM-DD"')
+		)
+		expect(() => formatDate(date, 'toString' as DatePreset, 'en-US')).toThrow(
+			RangeError
+		)
 	})
 
 	test('formatDate takes Intl.DateTimeFormat options instead of a preset', () => {
@@ -336,6 +432,7 @@ describe('date presets', () => {
 			'2 Jan 2025'
 		)
 		expect(formatCompactTime('nope', 'en-GB', { now })).toBe('')
+		expect(formatCompactTime(date, 'en-GB', { now: 'nope' })).toBe('')
 	})
 
 	test('formatDayDivider: today, yesterday, then weekday and date', () => {
@@ -350,6 +447,7 @@ describe('date presets', () => {
 		expect(formatDayDivider(new Date(2025, 2, 2), 'en-GB', { now })).toBe(
 			'2 Mar 2025'
 		)
+		expect(formatDayDivider(date, 'en-US', { now: Number.NaN })).toBe('')
 	})
 })
 
@@ -369,8 +467,11 @@ test('withLocale reads the locale on every call', () => {
 	let locale = 'en-US'
 	const fmt = withLocale(() => locale)
 	expect(fmt.formatNumber(1234.5)).toBe('1,234.5')
+	expect(fmt.formatBytes(3.45 * 1024 * 1024)).toBe('3.5 MB')
 	locale = 'da-DK'
 	expect(fmt.formatNumber(1234.5)).toBe('1.234,5')
+	expect(fmt.formatBytes(3.45 * 1024 * 1024)).toBe('3,5 MB')
+	expect(fmt.formatBytes(1500, { binary: false, decimals: 2 })).toBe('1,5 KB')
 	expect(plain(fmt.formatPrice(10, 'EUR'))).toBe('10 €')
 	expect(fmt.formatDate(new Date(2026, 2, 5), 'D MMM YYYY')).toBe(
 		'5. mar. 2026'
@@ -380,29 +481,69 @@ test('withLocale reads the locale on every call', () => {
 test('withLocale accepts a locale tag', () => {
 	const fmt = withLocale('da-DK')
 	expect(fmt.formatList(['a', 'b'])).toBe('a og b')
+	expect(fmt.formatBytes(3.45 * 1024 * 1024)).toBe('3,5 MB')
 	expect(
 		fmt.pluralize(2, { one: '{count} vare', other: '{count} varer' })
 	).toBe('2 varer')
 })
 
-test('withLocale binds every exported function with a locale parameter', () => {
-	// The cached Intl getters build formatters rather than format a value.
-	const notFormatters = new Set([
+test('withLocale binds every exported locale-aware formatter', () => {
+	// Cached Intl getters build formatters rather than format a value; the rest
+	// of this set are locale-independent helpers.
+	const notBound = new Set([
 		'withLocale',
 		'getNumberFormat',
 		'getDateTimeFormat',
 		'getRelativeTimeFormat',
 		'getListFormat',
-		'getPluralRules'
+		'getPluralRules',
+		'splitDuration',
+		'formatClockDuration',
+		'formatCappedCount'
 	])
-	const takesLocale = Object.entries(format)
-		.filter(([name, value]) => {
-			if (typeof value !== 'function' || notFormatters.has(name)) return false
-			const params = /\(([^)]*)\)/.exec(value.toString())?.[1] ?? ''
-			return /\blocale\b/.test(params)
-		})
+	const localeFormatters = Object.entries(format)
+		.filter(
+			([name, value]) => typeof value === 'function' && !notBound.has(name)
+		)
 		.map(([name]) => name)
 	const bound = withLocale('en-US')
-	expect(takesLocale.length).toBeGreaterThan(10)
-	expect(takesLocale.filter((name) => !(name in bound))).toEqual([])
+	expect(localeFormatters.length).toBeGreaterThan(10)
+	expect(localeFormatters).toContain('formatBytes')
+	expect(Object.keys(bound).sort()).toEqual(localeFormatters.sort())
+})
+
+test('types: DateInput, exactOptionalPropertyTypes options, and withLocale', () => {
+	expectTypeOf<DateInput>().toEqualTypeOf<Date | string | number>()
+	expectTypeOf<'D MMM'>().toExtend<DatePreset>()
+
+	const bytesOpts: FormatBytesOptions = {
+		locale: undefined,
+		decimals: undefined,
+		binary: undefined
+	}
+	const durationOpts: FormatDurationOptions = {
+		style: undefined,
+		maxUnits: undefined
+	}
+	const relOpts: FormatRelativeTimeOptions = {
+		now: undefined,
+		numeric: undefined,
+		style: undefined,
+		withSuffix: undefined
+	}
+	expect(formatBytes(0, bytesOpts)).toBe('0 B')
+	expect(formatDuration(0, 'en-US', durationOpts)).toBe('0 sec')
+	expect(formatRelativeTime(NOW, 'en-US', { ...relOpts, now: NOW })).toBe('now')
+	expect(formatWait(MINUTE, 'en-US', { now: undefined })).toBe('1 min')
+	expect(formatCompactTime('nope', 'en-US', { now: undefined })).toBe('')
+	expect(formatDayDivider('nope', 'en-US', { now: undefined })).toBe('')
+
+	const fmt = withLocale('en-US')
+	const _typeCheck = () => {
+		// @ts-expect-error locale is bound by withLocale
+		fmt.formatBytes(1024, { locale: 'da-DK' })
+		// @ts-expect-error invalid DatePreset
+		formatDate(NOW, 'YYYY-MM-DD', 'en-US')
+	}
+	expect(_typeCheck).toBeInstanceOf(Function)
 })

@@ -8,7 +8,7 @@ export type ViteSecretSetPlugin = {
 
 export type ViteSecretSetOptions<K extends string> = {
 	/** Explicit acknowledgement that these values may be shipped to browsers. */
-	readonly publicKeys?: readonly K[]
+	readonly publicKeys?: readonly K[] | undefined
 }
 
 /** A secret set or `readPublicConfig` result. `sources` lists optional keys that have a value. */
@@ -20,7 +20,7 @@ export type ViteSecretSource<K extends string, O extends string = never> = Pick<
 
 export function getViteDefine<K extends string, O extends string = never>(
 	secretSet: ViteSecretSource<K, O>,
-	options: ViteSecretSetOptions<K | O> = {}
+	options: ViteSecretSetOptions<NoInfer<K | O>> = {}
 ): Record<string, string> {
 	const values = secretSet.secrets()
 	const keys =
@@ -28,29 +28,33 @@ export function getViteDefine<K extends string, O extends string = never>(
 		(Object.keys(secretSet.sources?.() ?? values) as (K | O)[])
 
 	// An explicit allowlist is required before exposing non-prefixed values.
-	if (!options.publicKeys && keys.some((key) => !key.startsWith('VITE_'))) {
-		throw new SecretLoadError(
-			'CONFIGURATION',
-			'Vite secret sets must contain only VITE_ keys, or provide an explicit publicKeys list.'
-		)
+	if (!options.publicKeys) {
+		const nonViteKeys = keys.filter((key) => !key.startsWith('VITE_'))
+
+		if (nonViteKeys.length) {
+			throw new SecretLoadError(
+				'CONFIGURATION',
+				`Vite secret sets must contain only VITE_ keys, or provide an explicit publicKeys list. Non-VITE_ keys: ${nonViteKeys.join(', ')}.`
+			)
+		}
 	}
 
-	const unknownKey = () =>
+	const unknownKey = (key: string) =>
 		new SecretLoadError(
 			'CONFIGURATION',
-			'Vite publicKeys must reference configured keys with valid JavaScript identifiers.'
+			`Vite publicKeys must reference configured keys with valid JavaScript identifiers: ${JSON.stringify(key)}.`
 		)
 	const define: Record<string, string> = {}
 
 	for (const key of keys) {
 		if (!/^[A-Za-z_$][\w$]*$/.test(key)) {
-			throw unknownKey()
+			throw unknownKey(key)
 		}
 
 		if (['MODE', 'BASE_URL', 'PROD', 'DEV', 'SSR'].includes(key)) {
 			throw new SecretLoadError(
 				'CONFIGURATION',
-				'Vite built-in environment constants cannot be overridden by secrets.'
+				`Vite built-in environment constants cannot be overridden by secrets: ${key}.`
 			)
 		}
 
@@ -60,13 +64,13 @@ export function getViteDefine<K extends string, O extends string = never>(
 			value = values[key as K]
 		} else {
 			if (!secretSet.optional) {
-				throw unknownKey()
+				throw unknownKey(key)
 			}
 
 			try {
 				value = secretSet.optional(key as O)
 			} catch {
-				throw unknownKey()
+				throw unknownKey(key)
 			}
 		}
 
@@ -81,7 +85,7 @@ export function getViteDefine<K extends string, O extends string = never>(
 
 export function viteSecretSetPlugin<K extends string, O extends string = never>(
 	secretSet: ViteSecretSource<K, O>,
-	options: ViteSecretSetOptions<K | O> = {}
+	options: ViteSecretSetOptions<NoInfer<K | O>> = {}
 ): ViteSecretSetPlugin {
 	return {
 		name: 'hanzio-secret-set',

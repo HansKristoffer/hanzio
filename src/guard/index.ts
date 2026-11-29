@@ -38,8 +38,14 @@ export function isBoolean(value: unknown): value is boolean {
 	return typeof value === 'boolean'
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: `any` params so every function signature narrows
-export function isFunction(value: unknown): value is (...args: any[]) => any {
+/**
+ * Whether `value` is callable. A union keeps its exact function member;
+ * `unknown` narrows to a function you can call with no arguments, returning
+ * `unknown`.
+ */
+export function isFunction(
+	value: unknown
+): value is (...args: never[]) => unknown {
 	return typeof value === 'function'
 }
 
@@ -51,19 +57,35 @@ export function isOneOf<const T extends readonly unknown[]>(
 	list: T,
 	value: unknown
 ): value is T[number]
-export function isOneOf(list: readonly unknown[], ...value: unknown[]) {
-	if (value.length === 0) return (item: unknown) => list.includes(item)
-	return list.includes(value[0])
+export function isOneOf(list: readonly unknown[], value?: unknown) {
+	// biome-ignore lint/complexity/noArguments: avoids rest-array allocation while distinguishing explicit undefined
+	if (arguments.length === 1) {
+		if (list.length > 4) {
+			const allowed = new Set<unknown>(list)
+			return (item: unknown) => allowed.has(item)
+		}
+		return (item: unknown) => list.includes(item)
+	}
+	return list.includes(value)
 }
 
 /** Own-property check that narrows `key` to `keyof O`. */
 export function hasKey<O extends object>(
 	object: O,
-	key: PropertyKey
+	key: unknown
 ): key is keyof O {
-	return Object.hasOwn(object, key)
+	return (
+		(typeof key === 'string' ||
+			typeof key === 'number' ||
+			typeof key === 'symbol') &&
+		Object.hasOwn(object, key)
+	)
 }
 
+export function isNonEmpty<T>(array: T[]): array is NonEmptyArray<T>
+export function isNonEmpty<T>(
+	array: readonly T[]
+): array is readonly [T, ...T[]]
 export function isNonEmpty<T>(
 	array: readonly T[]
 ): array is readonly [T, ...T[]] {

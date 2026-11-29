@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import PQueue, { TimeoutError } from '.'
+import PQueue, {
+	PriorityQueue,
+	type Queue,
+	type QueueAddOptions,
+	type RunFunction,
+	TimeoutError
+} from '.'
 import { promiseTimeout } from '../promise'
 
 describe('PQueue', () => {
@@ -224,5 +230,310 @@ describe('PQueue', () => {
 			.catch(() => {})
 
 		await expect(onError).rejects.toBe(error)
+	})
+
+	test('PriorityQueue heap preserves priority order, strict FIFO ties, setPriority, remove, and filter options', () => {
+		const pq = new PriorityQueue()
+		const order: string[] = []
+		const make = (label: string) => () => order.push(label)
+
+		pq.enqueue(make('p0-1'), { id: 'a', priority: 0, timeout: 100 })
+		pq.enqueue(make('p0-2'), { id: 'b', priority: 0, timeout: 200 })
+		pq.enqueue(make('p5-1'), { id: 'c', priority: 5, timeout: 100 })
+		pq.enqueue(make('p5-2'), { id: 'd', priority: 5, timeout: 200 })
+		pq.enqueue(make('p-1'), { id: 'e', priority: -1, timeout: 100 })
+
+		expect(pq.size).toBe(5)
+		expect(pq.filter({ timeout: 100 })).toHaveLength(3)
+		expect(pq.filter({ priority: 5, timeout: 200 })).toHaveLength(1)
+
+		// Demote c to 0 -> lands after existing priority-0 items (a, b).
+		pq.setPriority('c', 0)
+		// Remove middle item b.
+		pq.remove('b')
+		// Promote e to 10 -> runs first.
+		pq.setPriority('e', 10)
+		expect(() => pq.setPriority('missing', 1)).toThrow(ReferenceError)
+
+		while (pq.size > 0) {
+			pq.dequeue()?.()
+		}
+		expect(order).toEqual(['p-1', 'p5-2', 'p0-1', 'p5-1'])
+		expect(pq.dequeue()).toBeUndefined()
+	})
+
+	test('PriorityQueue matches reference ordering across randomized enqueue/setPriority/remove/dequeue', () => {
+		const pq = new PriorityQueue()
+		const ref: {
+			id: string
+			priority: number
+			seq: number
+			run: RunFunction
+		}[] = []
+		let seq = 0
+		let state = 42
+		const nextInt = (max: number) => {
+			state = (state * 1103515245 + 12345) & 0x7fffffff
+			return state % max
+		}
+
+		for (let step = 0; step < 300; step++) {
+			const op = nextInt(10)
+			if (op < 5 || ref.length === 0) {
+				const id = `id-${step}`
+				const priority = nextInt(11) - 5
+				const run = () => id
+				pq.enqueue(run, { id, priority })
+				ref.push({ id, priority, seq: seq++, run })
+			} else if (op < 7) {
+				const pick = ref[nextInt(ref.length)]!
+				const priority = nextInt(11) - 5
+				pq.setPriority(pick.id, priority)
+				pick.priority = priority
+				pick.seq = seq++
+			} else if (op < 8) {
+				const idx = nextInt(ref.length)
+				const [removed] = ref.splice(idx, 1)
+				pq.remove(removed!.id)
+			} else {
+				ref.sort((a, b) =>
+					a.priority !== b.priority ? b.priority - a.priority : a.seq - b.seq
+				)
+				const expected = ref.shift()!.run
+				expect(pq.dequeue()).toBe(expected)
+			}
+			expect(pq.size).toBe(ref.length)
+		}
+
+		ref.sort((a, b) =>
+			a.priority !== b.priority ? b.priority - a.priority : a.seq - b.seq
+		)
+		while (ref.length > 0) {
+			expect(pq.dequeue()).toBe(ref.shift()!.run)
+		}
+		expect(pq.size).toBe(0)
+	})
+
+	test('sizeBy supports filtering by timeout', () => {
+		const queue = new PQueue({ autoStart: false, timeout: 250 })
+		void queue.add(() => 'a')
+		void queue.add(() => 'b', { timeout: 500 })
+		void queue.add(() => 'c', { timeout: 500, priority: 2 })
+
+		expect(queue.sizeBy({ timeout: 250 })).toBe(1)
+		expect(queue.sizeBy({ timeout: 500 })).toBe(2)
+		expect(queue.sizeBy({ timeout: 500, priority: 2 })).toBe(1)
+		queue.clear()
+	})
+
+	test('clear() detaches queued AbortSignal listeners and prevents phantom aborts', () => {
+		const queue = new PQueue({ autoStart: false })
+		const controller = new AbortController()
+		let removed = 0
+		const origRemove = controller.signal.removeEventListener.bind(
+			controller.signal
+		)
+		controller.signal.removeEventListener = (
+			...args: Parameters<AbortSignal['removeEventListener']>
+		) => {
+			if (args[0] === 'abort') removed++
+			origRemove(...args)
+		}
+
+		let nextAfterClear = 0
+		void queue.add(() => 'discarded', { signal: controller.signal })
+		queue.clear()
+		expect(removed).toBe(1)
+
+		queue.on('next', () => {
+			nextAfterClear++
+		})
+		controller.abort(new Error('late abort'))
+		expect(nextAfterClear).toBe(0)
+	})
+
+	test('aborting the last rate-limited queued task clears isRateLimited and resolves onRateLimitCleared', async () => {
+		const queue = new PQueue({ intervalCap: 1, interval: 5000 })
+		const controller = new AbortController()
+
+		await queue.add(() => 'first')
+		const second = queue.add(() => 'second', { signal: controller.signal })
+
+		expect(queue.isRateLimited).toBe(true)
+		const cleared = queue.onRateLimitCleared()
+
+		controller.abort(new Error('cancelled while rate-limited'))
+		await expect(second).rejects.toThrow('cancelled while rate-limited')
+		await cleared
+		expect(queue.isRateLimited).toBe(false)
+		queue.clear()
+	})
+
+	test('custom queue without remove skips aborted queued tasks cleanly', async () => {
+		class SimpleQueue implements Queue<RunFunction, QueueAddOptions> {
+			readonly #items: RunFunction[] = []
+			enqueue(run: RunFunction) {
+				this.#items.push(run)
+			}
+			dequeue() {
+				return this.#items.shift()
+			}
+			filter() {
+				return [...this.#items]
+			}
+			setPriority() {}
+			get size() {
+				return this.#items.length
+			}
+		}
+
+		const queue = new PQueue({ concurrency: 1, queueClass: SimpleQueue })
+		const gate = Promise.withResolvers<void>()
+		const controller = new AbortController()
+		const ran: string[] = []
+		let activeEvents = 0
+		queue.on('active', () => {
+			activeEvents++
+		})
+
+		const first = queue.add(async () => {
+			ran.push('first')
+			await gate.promise
+			return 'first'
+		})
+		const aborted = queue.add(
+			() => {
+				ran.push('aborted')
+				return 'aborted'
+			},
+			{ signal: controller.signal }
+		)
+		const third = queue.add(() => {
+			ran.push('third')
+			return 'third'
+		})
+
+		controller.abort(new Error('skip me'))
+		await expect(aborted).rejects.toThrow('skip me')
+
+		gate.resolve()
+		expect(await Promise.all([first, third])).toEqual(['first', 'third'])
+		await queue.onIdle()
+		expect(ran).toEqual(['first', 'third'])
+		expect(activeEvents).toBe(2)
+	})
+
+	test('onSizeLessThan resolves on active when paused queue starts and validates limit', async () => {
+		const queue = new PQueue({ concurrency: 2, autoStart: false })
+		await expect(queue.onSizeLessThan(0)).rejects.toThrow('0')
+		await expect(queue.onSizeLessThan(-1)).rejects.toThrow('-1')
+		await expect(queue.onSizeLessThan(Number.NaN)).rejects.toThrow('NaN')
+
+		const gate = Promise.withResolvers<void>()
+		const t1 = queue.add(() => gate.promise)
+		const t2 = queue.add(() => gate.promise)
+		expect(queue.size).toBe(2)
+
+		let resolved = false
+		const waiting = queue.onSizeLessThan(2).then(() => {
+			resolved = true
+		})
+
+		// Starting dequeues both tasks (emitting 'active') while both are still pending.
+		queue.start()
+		await waiting
+		expect(resolved).toBe(true)
+		expect(queue.size).toBe(0)
+		expect(queue.pending).toBe(2)
+
+		gate.resolve()
+		await Promise.all([t1, t2])
+	})
+
+	test('rejects immediately when task synchronously aborts its signal before settling', async () => {
+		const queue = new PQueue()
+		const controller = new AbortController()
+		const reason = new Error('sync abort inside fn')
+
+		const task = queue.add(
+			() => {
+				controller.abort(reason)
+				return new Promise<never>(() => {})
+			},
+			{ signal: controller.signal }
+		)
+
+		await expect(task).rejects.toBe(reason)
+	})
+
+	test('validates priority, timeout getter/setter, and names bad values in all validation errors', async () => {
+		expect(() => new PQueue({ concurrency: 0 })).toThrow('0')
+		expect(() => new PQueue({ intervalCap: 0 })).toThrow('0')
+		expect(() => new PQueue({ interval: -5 })).toThrow('-5')
+		expect(() => new PQueue({ strict: true, interval: 0 })).toThrow('0')
+		expect(() => new PQueue({ strict: true, interval: 10 })).toThrow('Infinity')
+		expect(() => new PQueue({ timeout: 0 })).toThrow('0')
+		expect(() => new PQueue({ timeout: Number.NaN })).toThrow('NaN')
+		expect(() => new PQueue({ timeout: Number.POSITIVE_INFINITY })).toThrow(
+			'Infinity'
+		)
+
+		const queue = new PQueue({ timeout: 100 })
+		expect(queue.timeout).toBe(100)
+		expect(() => {
+			queue.concurrency = Number.NaN
+		}).toThrow('NaN')
+		expect(() => {
+			queue.timeout = -1
+		}).toThrow('-1')
+		expect(() => {
+			queue.timeout = Number.NaN
+		}).toThrow('NaN')
+		expect(() => {
+			queue.timeout = Number.POSITIVE_INFINITY
+		}).toThrow('Infinity')
+		queue.timeout = undefined
+		expect(queue.timeout).toBeUndefined()
+
+		await expect(
+			queue.add(() => 'x', { priority: Number.NaN })
+		).rejects.toThrow('NaN')
+		await expect(
+			queue.add(() => 'x', { priority: Number.POSITIVE_INFINITY })
+		).rejects.toThrow('Infinity')
+		await expect(queue.add(() => 'x', { timeout: -2 })).rejects.toThrow('-2')
+		expect(() => queue.setPriority('x', Number.NaN)).toThrow('NaN')
+	})
+
+	test('compile-time types for PQueue accept sync/async union tasks and exactOptionalPropertyTypes', () => {
+		const _typeCheck = async () => {
+			const queue = new PQueue({
+				concurrency: undefined,
+				autoStart: undefined,
+				timeout: undefined,
+				intervalCap: undefined,
+				interval: undefined,
+				strict: undefined,
+				carryoverIntervalCount: undefined
+			})
+
+			const maybeAsync = (flag: boolean): Promise<string> | string =>
+				flag ? Promise.resolve('async') : 'sync'
+
+			const a: string = await queue.add(({ signal }) => {
+				const s: AbortSignal | undefined = signal
+				void s
+				return maybeAsync(true)
+			})
+			const b: number = await queue.add(() => 42)
+			// @ts-expect-error add preserves inferred string result type
+			const _bad: number = await queue.add(() => maybeAsync(false))
+			// @ts-expect-error concurrency must be a number
+			new PQueue({ concurrency: '2' })
+			void a
+			void b
+			void _bad
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

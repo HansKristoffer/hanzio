@@ -1,56 +1,96 @@
 type Entry = {
 	value?: unknown
 	hasValue: boolean
-	expiresAt?: number
+	expiresAt?: number | undefined
 	/** `expiresAt - staleMarginMs`: getOrSet refreshes from here on. */
-	refreshAt?: number
-	inflight?: Promise<unknown>
+	refreshAt?: number | undefined
+	inflight?: Promise<unknown> | undefined
 }
 
 export type CacheSetOptions<T = unknown> = {
 	/** Lifetime of the entry; a function derives it from the value (e.g. a token's `expires_in`). */
-	ttlMs?: number | ((value: T) => number)
+	ttlMs?: number | ((value: T) => number) | undefined
 	/** getOrSet recomputes this long before expiry; get still returns the entry until it expires. */
-	staleMarginMs?: number
+	staleMarginMs?: number | undefined
 }
 
 export type CreateCacheOptions = {
 	/** TTL used when a call doesn't pass `ttlMs` (default: no expiry). */
-	defaultTtlMs?: number
+	defaultTtlMs?: number | undefined
 	/** `staleMarginMs` used when a call doesn't pass one (default: 0). */
-	staleMarginMs?: number
+	staleMarginMs?: number | undefined
 	/** Evicts the least recently used entry beyond this size (default: unbounded). */
-	maxEntries?: number
+	maxEntries?: number | undefined
 	/** Clock, for tests (default: `Date.now`). */
-	now?: () => number
+	now?: (() => number) | undefined
 }
 
-export type KeyValueCache = {
+export type KeyValueCache<V = unknown> = {
 	/**
 	 * Get-or-compute. Concurrent callers share one in-flight call; rejections
 	 * aren't cached (a stale value stays readable until it expires).
 	 */
-	getOrSet<T>(
+	getOrSet<T extends V = V>(
 		key: string,
 		fn: () => Promise<T> | T,
 		options?: CacheSetOptions<T>
 	): Promise<T>
-	get<T>(key: string): T | undefined
+	get<T extends V = V>(key: string): T | undefined
 	has(key: string): boolean
-	set<T>(key: string, value: T, options?: CacheSetOptions<T>): void
+	set<T extends V = V>(
+		key: string,
+		value: T,
+		options?: CacheSetOptions<T>
+	): void
 	delete(key: string): void
 	clear(): void
 	readonly size: number
 }
 
+function assertTtl(label: string, value: number | undefined): void {
+	if (value !== undefined && !(value >= 0)) {
+		throw new RangeError(`${label} must be a non-negative number, got ${value}`)
+	}
+}
+
+function assertStaleMargin(value: number | undefined): void {
+	if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
+		throw new RangeError(
+			`staleMarginMs must be a non-negative finite number, got ${value}`
+		)
+	}
+}
+
+function validateSetOptions<T>(setOptions?: CacheSetOptions<T>): void {
+	if (!setOptions) return
+	if (typeof setOptions.ttlMs === 'number') {
+		assertTtl('ttlMs', setOptions.ttlMs)
+	}
+	assertStaleMargin(setOptions.staleMarginMs)
+}
+
 /** A small in-memory key/value cache with TTL, LRU bound and in-flight dedupe. */
-export function createCache(options: CreateCacheOptions = {}): KeyValueCache {
+export function createCache<V = unknown>(
+	options: CreateCacheOptions = {}
+): KeyValueCache<V> {
 	const {
 		defaultTtlMs,
 		staleMarginMs: defaultStaleMarginMs = 0,
 		maxEntries,
 		now = Date.now
 	} = options
+
+	assertTtl('defaultTtlMs', defaultTtlMs)
+	assertStaleMargin(defaultStaleMarginMs)
+	if (
+		maxEntries !== undefined &&
+		(!Number.isInteger(maxEntries) || maxEntries < 1)
+	) {
+		throw new RangeError(
+			`maxEntries must be a positive integer, got ${maxEntries}`
+		)
+	}
+
 	const store = new Map<string, Entry>()
 
 	// Stores `value` on `entry` with an expiry counted from `startedAt`.
@@ -62,7 +102,9 @@ export function createCache(options: CreateCacheOptions = {}): KeyValueCache {
 	) => {
 		const { ttlMs = defaultTtlMs, staleMarginMs = defaultStaleMarginMs } =
 			setOptions
+		assertStaleMargin(staleMarginMs)
 		const ttl = typeof ttlMs === 'function' ? ttlMs(value) : ttlMs
+		assertTtl('ttlMs', ttl)
 		entry.value = value
 		entry.hasValue = true
 		entry.expiresAt = ttl === undefined ? undefined : startedAt + ttl
@@ -73,77 +115,117 @@ export function createCache(options: CreateCacheOptions = {}): KeyValueCache {
 		return entry
 	}
 
-	const isExpired = (entry: Entry) =>
-		entry.expiresAt !== undefined && entry.expiresAt <= now()
+	const isExpired = (entry: Entry, currentTime = now()) =>
+		entry.expiresAt !== undefined && entry.expiresAt <= currentTime
 
-	const hasFreshValue = (entry: Entry | undefined) =>
-		entry?.hasValue === true && !isExpired(entry)
+	const hasFreshValue = (entry: Entry | undefined, currentTime = now()) =>
+		entry?.hasValue === true && !isExpired(entry, currentTime)
 
-	// Map keeps insertion order, so re-inserting on access makes the first key
-	// the least recently used.
-	const touch = (key: string, entry: Entry) => {
-		store.delete(key)
-		store.set(key, entry)
-		if (maxEntries !== undefined) {
-			while (store.size > maxEntries) {
-				store.delete(store.keys().next().value as string)
+	const evictIfNeeded = () => {
+		if (maxEntries === undefined || store.size <= maxEntries) return
+		const currentTime = now()
+		// Drop expired entries before evicting live ones.
+		for (const [key, entry] of store) {
+			if (!entry.inflight && isExpired(entry, currentTime)) {
+				store.delete(key)
+				if (store.size <= maxEntries) return
 			}
+		}
+		while (store.size > maxEntries) {
+			const oldest = store.keys().next().value
+			if (oldest === undefined) break
+			store.delete(oldest)
 		}
 	}
 
-	const read = (key: string): Entry | undefined => {
+	// Map keeps insertion order, so re-inserting makes the first key the least
+	// recently used. Skipped when unbounded.
+	const promote = (key: string, entry: Entry) => {
+		if (maxEntries === undefined) return
+		store.delete(key)
+		store.set(key, entry)
+	}
+
+	const write = (key: string, entry: Entry) => {
+		if (maxEntries === undefined) {
+			store.set(key, entry)
+			return
+		}
+		store.delete(key)
+		store.set(key, entry)
+		evictIfNeeded()
+	}
+
+	const lookup = (key: string): Entry | undefined => {
 		const entry = store.get(key)
 		if (!entry) return undefined
 		if (isExpired(entry) && !entry.inflight) {
 			store.delete(key)
 			return undefined
 		}
-		touch(key, entry)
 		return entry
 	}
 
 	return {
-		async getOrSet<T>(
+		async getOrSet<T extends V = V>(
 			key: string,
 			fn: () => Promise<T> | T,
 			setOptions?: CacheSetOptions<T>
 		): Promise<T> {
-			const existing = read(key)
-			if (existing?.inflight) return existing.inflight as Promise<T>
+			validateSetOptions(setOptions)
+			const existing = lookup(key)
+			if (existing?.inflight) {
+				promote(key, existing)
+				return existing.inflight as Promise<T>
+			}
+			const currentTime = now()
 			const isStale =
-				existing?.refreshAt !== undefined && existing.refreshAt <= now()
-			if (existing?.hasValue && !isStale) return existing.value as T
+				existing?.refreshAt !== undefined && existing.refreshAt <= currentTime
+			if (hasFreshValue(existing, currentTime) && !isStale) {
+				promote(key, existing!)
+				return existing!.value as T
+			}
 
 			// Refresh in place so get() keeps serving a stale value meanwhile.
 			const entry: Entry = existing ?? { hasValue: false }
-			const startedAt = now()
-			// The async wrapper turns a sync throw from fn into a rejection the catch handles.
-			const promise = (async () => fn())()
-			entry.inflight = promise
-			touch(key, entry)
-
-			try {
-				const value = await promise
-				fill(entry, value, startedAt, setOptions)
-				return value
-			} catch (error) {
-				if (!hasFreshValue(entry) && store.get(key) === entry) {
-					store.delete(key)
-				}
-				throw error
-			} finally {
-				entry.inflight = undefined
-			}
+			const startedAt = currentTime
+			// Chain fill + cleanup onto the stored inflight promise so concurrent
+			// callers observe fill/ttlMs errors and populated state identically.
+			const inflight = (async () => fn())()
+				.then((value) => {
+					fill(entry, value, startedAt, setOptions)
+					return value
+				})
+				.catch((error: unknown) => {
+					if (!hasFreshValue(entry) && store.get(key) === entry) {
+						store.delete(key)
+					}
+					throw error
+				})
+				.finally(() => {
+					if (entry.inflight === inflight) {
+						entry.inflight = undefined
+					}
+				})
+			entry.inflight = inflight
+			write(key, entry)
+			return inflight
 		},
-		get<T>(key: string): T | undefined {
-			const entry = read(key)
-			return hasFreshValue(entry) ? (entry?.value as T) : undefined
+		get<T extends V = V>(key: string): T | undefined {
+			const entry = lookup(key)
+			if (!hasFreshValue(entry)) return undefined
+			promote(key, entry!)
+			return entry!.value as T
 		},
 		has(key: string): boolean {
-			return hasFreshValue(read(key))
+			return hasFreshValue(lookup(key))
 		},
-		set<T>(key: string, value: T, setOptions?: CacheSetOptions<T>): void {
-			touch(key, fill({ hasValue: false }, value, now(), setOptions))
+		set<T extends V = V>(
+			key: string,
+			value: T,
+			setOptions?: CacheSetOptions<T>
+		): void {
+			write(key, fill({ hasValue: false }, value, now(), setOptions))
 		},
 		delete(key: string): void {
 			store.delete(key)

@@ -1,7 +1,9 @@
 import { describe, expect, mock, test } from 'bun:test'
 import { z } from 'zod'
 import { createSecretSet, defineSecretSet, type SecretSetLoader } from './core'
+import { withSecretDeadline } from './deadline'
 import { resolveSecretEnvironment } from './environment'
+import { SecretLoadError } from './errors'
 import { processEnvLoader } from './loaders'
 import { getViteDefine } from './vite'
 import { cloudflareWorkerEnvLoader } from './worker-loader'
@@ -133,6 +135,93 @@ describe('secret ownership and reload', () => {
 
 		expect(set.secret('A')).toBe('new')
 		expect(env).toEqual({ A: 'new' })
+	})
+
+	test('a caller that gives up on a shared load fails alone', async () => {
+		const pending = deferred<{ A: string }>()
+		let loaderSignal: AbortSignal | undefined
+		const loader = mock<SecretSetLoader<'A'>>(async (ctx) => {
+			loaderSignal = ctx.signal
+
+			return pending.promise
+		})
+		const set = createSecretSet(['A'], { ...quiet, loader }, {})
+		const cancelled = new AbortController()
+		const first = set.load({ signal: cancelled.signal })
+		const timedOut = set.load({ timeoutMs: 10 })
+		const patient = set.load({ timeoutMs: 5_000 })
+
+		cancelled.abort()
+		await expect(first).rejects.toMatchObject({ code: 'ABORTED' })
+		await expect(timedOut).rejects.toMatchObject({ code: 'TIMEOUT' })
+		expect(loaderSignal?.aborted).toBe(false)
+
+		pending.resolve({ A: 'value' })
+		await patient
+
+		expect(set.secret('A')).toBe('value')
+		expect(loader).toHaveBeenCalledTimes(1)
+	})
+
+	test('a joining caller with a shorter timeout is honored', async () => {
+		const pending = deferred<{ A: string }>()
+		const set = createSecretSet(
+			['A'],
+			{ ...quiet, loader: () => pending.promise },
+			{}
+		)
+		const slow = set.load({ timeoutMs: 5_000 })
+
+		await expect(set.reload({ timeoutMs: 10 })).rejects.toMatchObject({
+			code: 'TIMEOUT'
+		})
+
+		pending.resolve({ A: 'value' })
+		await slow
+
+		expect(set.secret('A')).toBe('value')
+	})
+
+	test('aborts the shared load only when every waiter gave up', async () => {
+		const env = {}
+		const pending = deferred<{ A: string }>()
+		let loaderSignal: AbortSignal | undefined
+		let calls = 0
+		const set = createSecretSet(
+			['A'],
+			{
+				...quiet,
+				loader: async (ctx) => {
+					calls++
+					loaderSignal = ctx.signal
+
+					return calls === 1 ? pending.promise : { A: 'fresh' }
+				}
+			},
+			env
+		)
+		const first = new AbortController()
+		const second = new AbortController()
+		const loads = [
+			set.load({ signal: first.signal }),
+			set.load({ signal: second.signal })
+		]
+
+		first.abort()
+		await expect(loads[0]).rejects.toMatchObject({ code: 'ABORTED' })
+		expect(loaderSignal?.aborted).toBe(false)
+
+		second.abort()
+		await expect(loads[1]).rejects.toMatchObject({ code: 'ABORTED' })
+		expect(loaderSignal?.aborted).toBe(true)
+
+		// The abandoned load never commits, and the next load starts afresh.
+		pending.resolve({ A: 'too late' })
+		await set.load()
+
+		expect(set.secret('A')).toBe('fresh')
+		expect(env).toEqual({ A: 'fresh' })
+		expect(calls).toBe(2)
 	})
 
 	test('honors environment overrides made during a fetch', async () => {
@@ -365,6 +454,50 @@ describe('validation, deadlines, and reporting', () => {
 	})
 })
 
+describe('cloudflareWorkerEnvLoader', () => {
+	test('stringifies text, finite numbers, booleans and plain JSON only', async () => {
+		class KvNamespace {
+			get = () => null
+		}
+		const circular: Record<string, unknown> = {}
+
+		circular.self = circular
+
+		const bindings = {
+			TEXT: 'text',
+			EMPTY: '',
+			NUMBER: 42,
+			NAN: Number.NaN,
+			INFINITE: Number.POSITIVE_INFINITY,
+			FLAG: false,
+			JSON_OBJECT: { debug: true },
+			JSON_BARE: Object.assign(Object.create(null), { a: 1 }),
+			JSON_ARRAY: [1, 'two'],
+			KV: new KvNamespace(),
+			DATE: new Date(0),
+			CIRCULAR: circular,
+			BIG: { n: 1n },
+			BIGINT: 1n,
+			FUNCTION: () => 'value',
+			SYMBOL: Symbol('value'),
+			NULL: null
+		}
+		const keys = Object.keys(bindings) as (keyof typeof bindings)[]
+		const loaded = await cloudflareWorkerEnvLoader<(typeof keys)[number]>(
+			bindings
+		)({ keys, environment: 'prod', signal: new AbortController().signal })
+
+		expect({ ...loaded }).toEqual({
+			TEXT: 'text',
+			NUMBER: '42',
+			FLAG: 'false',
+			JSON_OBJECT: '{"debug":true}',
+			JSON_BARE: '{"a":1}',
+			JSON_ARRAY: '[1,"two"]'
+		})
+	})
+})
+
 describe('public Vite values', () => {
 	test('rejects private keys by default and exports only explicitly selected keys', async () => {
 		const set = await defineSecretSet(['PRIVATE', 'VITE_PUBLIC'], {
@@ -458,8 +591,8 @@ describe('optional keys', () => {
 		)
 		const parsed: {
 			PORT: number
-			SENTRY_DSN?: string
-			RESEND_API_KEY?: string
+			SENTRY_DSN?: string | undefined
+			RESEND_API_KEY?: string | undefined
 		} = set.parsed()
 
 		expect(parsed).toEqual({ PORT: 8080, RESEND_API_KEY: 're_1' })
@@ -498,5 +631,240 @@ describe('optional keys', () => {
 		expect(() =>
 			getViteDefine(set, { publicKeys: ['VITE_D' as 'VITE_C'] })
 		).toThrow('configured keys')
+	})
+
+	test('an unset optional key in Set 2 never deletes a value mirrored by Set 1', async () => {
+		const env: Record<string, string | undefined> = {}
+		let firstRemote: Record<string, string> = { A: 'a1', OPT: 'from-set-1' }
+		const set1 = await defineSecretSet(
+			['A'],
+			{
+				...quiet,
+				optional: ['OPT'],
+				loader: async () => firstRemote
+			},
+			env
+		)
+
+		expect(env.OPT).toBe('from-set-1')
+
+		const set2 = await defineSecretSet(
+			['B'],
+			{
+				...quiet,
+				optional: ['OPT'],
+				loader: async () => ({ B: 'b2' })
+			},
+			env
+		)
+
+		expect(set2.optional('OPT')).toBeUndefined()
+		expect(env.OPT).toBe('from-set-1')
+
+		// Set 2 mirroring a newer value must survive Set 1 removing its own optional key.
+		const set3 = await defineSecretSet(
+			['C'],
+			{
+				...quiet,
+				optional: ['OPT'],
+				loader: async () => ({ C: 'c3', OPT: 'from-set-3' })
+			},
+			env
+		)
+
+		expect(set3.optional('OPT')).toBe('from-set-3')
+		expect(env.OPT).toBe('from-set-3')
+
+		firstRemote = { A: 'a1' }
+		await set1.reload()
+		expect(set1.optional('OPT')).toBeUndefined()
+		expect(env.OPT).toBe('from-set-3')
+	})
+})
+
+describe('diagnostics, deadlines, and environment retry semantics', () => {
+	function rejection(promise: Promise<unknown>): Promise<SecretLoadError> {
+		return promise.then(
+			() => {
+				throw new Error('Expected a rejection')
+			},
+			(cause: unknown) => cause as SecretLoadError
+		)
+	}
+
+	test('schema validation names only declared invalid keys and never leaks values', async () => {
+		const error = await rejection(
+			defineSecretSet(
+				['PORT', 'URL'],
+				{
+					...quiet,
+					optional: ['OPT_URL'],
+					loader: async () => ({
+						PORT: 'not-a-port-secret',
+						URL: 'https://example.com',
+						OPT_URL: 'not-a-url-secret'
+					}),
+					schema: z.object({
+						PORT: z.coerce.number().int().positive(),
+						URL: z.url(),
+						OPT_URL: z.url().optional()
+					})
+				},
+				{}
+			)
+		)
+
+		expect(error).toMatchObject({ code: 'VALIDATION' })
+		expect(error.message).toBe(
+			'Secret schema validation failed. Invalid keys: PORT, OPT_URL. Check the configured schema; values are omitted.'
+		)
+		expect(error.message).not.toContain('not-a-port-secret')
+		expect(error.message).not.toContain('not-a-url-secret')
+	})
+
+	test('schema validation reports non-structured-cloneable outputs separately and honors abort', async () => {
+		await expect(
+			defineSecretSet(
+				['A'],
+				{
+					...quiet,
+					loader: async () => ({ A: 'secret-value' }),
+					schema: {
+						parseAsync: async () => ({ fn: () => 'secret-value' })
+					}
+				},
+				{}
+			)
+		).rejects.toMatchObject({
+			code: 'VALIDATION',
+			message:
+				'Secret schema output must be structured-cloneable; values are omitted.'
+		})
+
+		const error = await defineSecretSet(
+			['A'],
+			{
+				...quiet,
+				timeoutMs: 15,
+				loader: async () => ({ A: 'val' }),
+				schema: {
+					parseAsync: async () => {
+						await new Promise((resolve) => setTimeout(resolve, 40))
+						throw new Error('late failure')
+					}
+				}
+			},
+			{}
+		).catch((cause: unknown) => cause as SecretLoadError)
+
+		expect(error).toMatchObject({ code: 'TIMEOUT' })
+	})
+
+	test('nested withSecretDeadline preserves outer TIMEOUT instead of rewriting to ABORTED', async () => {
+		const error = await withSecretDeadline({ timeoutMs: 15 }, (outerSignal) =>
+			withSecretDeadline(
+				{ timeoutMs: 5_000, signal: outerSignal },
+				(innerSignal) =>
+					new Promise<never>((_resolve, reject) => {
+						innerSignal.addEventListener(
+							'abort',
+							() => reject(innerSignal.reason),
+							{ once: true }
+						)
+					})
+			)
+		).catch((cause: unknown) => cause as SecretLoadError)
+
+		expect(error).toMatchObject({ code: 'TIMEOUT' })
+
+		const timeoutReason = new SecretLoadError('TIMEOUT', 'Outer timed out.')
+		const op = mock(async () => 'never')
+
+		await expect(
+			withSecretDeadline({ signal: AbortSignal.abort(timeoutReason) }, op)
+		).rejects.toBe(timeoutReason)
+		expect(op).not.toHaveBeenCalled()
+	})
+
+	test('failed initial load does not permanently latch resolved environment', async () => {
+		let current: 'dev' | 'staging' = 'dev'
+		let attempt = 0
+		const seen: string[] = []
+		const set = createSecretSet(
+			['KEY'],
+			{
+				...quiet,
+				environment: () => current,
+				loader: async (ctx) => {
+					seen.push(ctx.environment)
+
+					if (++attempt === 1) {
+						return {}
+					}
+
+					return { KEY: `val-${ctx.environment}` }
+				}
+			},
+			{}
+		)
+
+		await expect(set.load()).rejects.toMatchObject({ code: 'MISSING_SECRETS' })
+
+		current = 'staging'
+		await set.load()
+		expect(set.secret('KEY')).toBe('val-staging')
+
+		// After initial success, reload keeps the committed environment.
+		current = 'dev'
+		await set.reload()
+		expect(set.secret('KEY')).toBe('val-staging')
+		expect(seen).toEqual(['dev', 'staging', 'staging'])
+	})
+
+	test('environment errors name bad values and provenance; Vite errors name offending keys', async () => {
+		expect(() =>
+			resolveSecretEnvironment(undefined, { SECRETS_ENV: 'prod-typo' })
+		).toThrow('Invalid secret environment "prod-typo" from SECRETS_ENV.')
+		expect(() => resolveSecretEnvironment('bad-opt' as 'dev')).toThrow(
+			'Invalid secret environment "bad-opt" from environment option.'
+		)
+		expect(() => resolveSecretEnvironment({ slug: '../bad' })).toThrow(
+			'got "../bad"'
+		)
+
+		const set = await defineSecretSet(['PRIVATE_KEY', 'MODE', 'VITE_OK'], {
+			...quiet,
+			loader: async () => ({
+				PRIVATE_KEY: 'p',
+				MODE: 'm',
+				VITE_OK: 'ok'
+			})
+		})
+
+		expect(() => getViteDefine(set)).toThrow(
+			'Non-VITE_ keys: PRIVATE_KEY, MODE.'
+		)
+		expect(() => getViteDefine(set, { publicKeys: ['MODE'] })).toThrow(
+			'cannot be overridden by secrets: MODE.'
+		)
+		expect(() =>
+			getViteDefine(set, { publicKeys: ['BAD-KEY' as 'VITE_OK'] })
+		).toThrow('"BAD-KEY"')
+	})
+
+	test('ignores non-string environment values in readOverrides', async () => {
+		const env = { A: 123 as unknown as string }
+		const set = await defineSecretSet(
+			['A'],
+			{
+				...quiet,
+				writeToProcessEnv: false,
+				loader: async () => ({ A: 'from-loader' })
+			},
+			env
+		)
+
+		expect(set.secret('A')).toBe('from-loader')
+		expect(set.sources()).toEqual({ A: 'custom loader' })
 	})
 })
