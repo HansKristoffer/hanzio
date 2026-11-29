@@ -265,9 +265,13 @@ const diff = findArrayDifferenceByKey(
 // diff.new: [id 2], diff.update: [id 1], diff.unchanged: [id 3], diff.delete: []
 ```
 
-`getUniqueValues` keeps the first unique value, comparing with
-`stableStringify` (object key order doesn't matter). `getUniqueValuesByKey`
-keeps the first item per key name or key function.
+`getUniqueValues` keeps the first unique value. Primitives compare with
+`===` (with `NaN` equal to itself), but objects, arrays, `Map`s and `Set`s
+compare by value through `stableStringify`, not by reference: key order and
+class don't matter, properties JSON drops (`undefined`, functions) are
+ignored, and `Map`/`Set` entry order does matter. For reference identity use
+`[...new Set(array)]`. `getUniqueValuesByKey` keeps the first item per key
+name or key function.
 
 ```ts
 import { getUniqueValues, getUniqueValuesByKey } from 'hanzio'
@@ -371,13 +375,20 @@ const id = generateId({ page: 1, filters: ['active'] })
 const strongId = await sha256Id({ page: 1 }, 24)
 ```
 
-`stableStringify` is `JSON.stringify` with sorted keys plus `Map`, `Set` and
-`bigint` support. Use it for cache and dedupe keys.
+`stableStringify` is `JSON.stringify` with sorted object keys, for cache and
+dedupe keys. It differs from `JSON.stringify` in four places: a `Map` becomes
+`{"$map":[[key,value],…]}` and a `Set` becomes `{"$set":[…]}`, both in
+insertion order (JSON gives `{}`); a `bigint` becomes the string `"10n"`
+(JSON throws); and top-level `undefined`, functions and symbols return the
+string `'undefined'` (JSON returns `undefined`). Everything else follows JSON,
+so `undefined` properties are dropped and `NaN` becomes `null`.
 
 ```ts
 import { stableStringify } from 'hanzio'
 
 stableStringify({ b: 1, a: 2 }) === stableStringify({ a: 2, b: 1 }) // true
+stableStringify(new Map([['a', 1]])) // '{"$map":[["a",1]]}'
+stableStringify(undefined) // 'undefined'
 ```
 
 `slugify` normalizes text for URL slugs.

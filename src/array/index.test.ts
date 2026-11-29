@@ -129,6 +129,22 @@ describe('array utilities', () => {
 		).toEqual([{ a: 1, b: 2 }])
 	})
 
+	test('getUniqueValues compares objects by value, not by reference', () => {
+		class Point {
+			constructor(
+				readonly x: number,
+				readonly y: number
+			) {}
+		}
+		const point = new Point(1, 2)
+		expect(getUniqueValues([point, { x: 1, y: 2 }])).toEqual([point])
+		expect(getUniqueValues([{ a: undefined }, {}])).toHaveLength(1)
+		expect(
+			getUniqueValues([new Set([1, 2]), new Set([1, 2]), new Set([2, 1])])
+		).toHaveLength(2)
+		expect(getUniqueValues([Number.NaN, Number.NaN, 1n, '1n'])).toHaveLength(3)
+	})
+
 	test('getUniqueValues distinguishes primitives that collide in JSON serialization', () => {
 		const result = getUniqueValues([
 			null,

@@ -183,6 +183,22 @@ describe('stableStringify', () => {
 		expect(stableStringify(undefined)).toBe('undefined')
 	})
 
+	test('differs from JSON.stringify only for Map, Set, bigint and top-level undefined', () => {
+		expect(stableStringify(new Map([['a', 1]]))).toBe('{"$map":[["a",1]]}')
+		expect(JSON.stringify(new Map([['a', 1]]))).toBe('{}')
+		expect(stableStringify(new Set([2, 1]))).toBe('{"$set":[2,1]}')
+		expect(stableStringify({ id: 1n })).toBe('{"id":"1n"}')
+		expect(() => JSON.stringify({ id: 1n })).toThrow()
+		expect(stableStringify(undefined)).toBe('undefined')
+		expect(JSON.stringify(undefined)).toBeUndefined()
+
+		const date = new Date(0)
+		expect(stableStringify({ date, gone: undefined, nan: Number.NaN })).toBe(
+			JSON.stringify({ date, nan: null })
+		)
+		expect(stableStringify([undefined])).toBe('[null]')
+	})
+
 	test('fast-paths primitives and handles single-key and __proto__ objects', () => {
 		expect(stableStringify(null)).toBe('null')
 		expect(stableStringify(true)).toBe('true')

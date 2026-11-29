@@ -148,6 +148,12 @@ export function findArrayDifferenceByKey<TCurrent, TNext>(
 		: difference
 }
 
+/**
+ * Keeps the first of each value. Primitives compare with `===` (`NaN` equals
+ * itself); objects, arrays, Maps and Sets compare by value via
+ * `stableStringify`, so key order and class are ignored but entry order of a
+ * Map or Set is not.
+ */
 export function getUniqueValues<T>(array: readonly T[]): T[] {
 	let seenPrimitives: Set<unknown> | undefined
 	let seenObjects: Set<string> | undefined

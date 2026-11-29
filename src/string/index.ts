@@ -164,8 +164,10 @@ export function slugify(value: string, options: SlugifyOptions = {}): string {
 
 /**
  * JSON.stringify with sorted object keys, so `{ a, b }` and `{ b, a }` produce
- * the same string. Also encodes values JSON drops or rejects: `bigint`,
- * `Map` and `Set`. Use it for cache and dedupe keys.
+ * the same string. Use it for cache and dedupe keys. Unlike JSON, a `Map` is
+ * `{"$map":[…entries]}`, a `Set` is `{"$set":[…values]}` (both in insertion
+ * order), a `bigint` is `"10n"`, and top-level `undefined`, functions and
+ * symbols return the string `'undefined'`.
  */
 export function stableStringify(value: unknown): string {
 	if (value === null) return 'null'
