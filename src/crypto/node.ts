@@ -1,13 +1,18 @@
-// Synchronous twin of `createSealer`, on `node:crypto`, for code that cannot
-// await: formatters, getters, Prisma result extensions. Same options, same
-// envelope, so either sealer opens what the other sealed.
+// Synchronous twins of the async `hanzio/crypto` helpers, on `node:crypto`, for
+// code that cannot await: formatters, getters, Prisma result extensions, stored
+// hashes. Same inputs and output, so sync and async results compare equal, and
+// either sealer opens what the other sealed.
 
 import {
 	createCipheriv,
 	createDecipheriv,
+	createHash,
+	createHmac,
 	hkdfSync,
 	randomBytes
 } from 'node:crypto'
+import { type BytesLike, toBytes } from './encoding'
+import { type HmacSignOptions, hmacKeyBytes } from './hash'
 import {
 	type Envelope,
 	formatEnvelope,
@@ -18,7 +23,31 @@ import {
 	sealerKeyInputs
 } from './sealer'
 
+export type {
+	HmacAlgorithm,
+	HmacSignOptions,
+	SignatureEncoding
+} from './hash'
 export { SealerError, type SealerErrorCode, type SealerOptions } from './sealer'
+
+/** `sha256Hex`, synchronously. */
+export function sha256HexSync(data: string | BytesLike): string {
+	return createHash('sha256').update(toBytes(data)).digest('hex')
+}
+
+/** `hmacSign`, synchronously: same options, same checks, same output. */
+export function hmacSignSync(
+	secret: string | BytesLike,
+	data: string | BytesLike,
+	options: HmacSignOptions = {}
+): string {
+	const { algorithm = 'SHA-256', encoding = 'hex' } = options
+	const key = hmacKeyBytes(secret, algorithm, encoding)
+	// 'SHA-256' → 'sha256'
+	return createHmac(algorithm.replace('-', '').toLowerCase(), key)
+		.update(toBytes(data))
+		.digest(encoding)
+}
 
 export type SealerSync = {
 	seal(plaintext: string): string

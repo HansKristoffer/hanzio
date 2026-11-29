@@ -18,6 +18,7 @@ import {
 	hexToBytes,
 	hmacSign,
 	randomBytes,
+	randomHex,
 	randomToken,
 	SealerError,
 	safeEqual,
@@ -141,6 +142,14 @@ describe('random', () => {
 		expect(() => randomBytes(1.5)).toThrow('got 1.5')
 		expect(() => randomToken(0)).toThrow('got 0')
 		expect(() => randomToken(Number.NaN)).toThrow('got NaN')
+	})
+
+	test('randomHex', () => {
+		expect(randomHex()).toMatch(/^[0-9a-f]{64}$/)
+		expect(randomHex(4)).toMatch(/^[0-9a-f]{8}$/)
+		expect(randomHex()).not.toBe(randomHex())
+		expect(() => randomHex(0)).toThrow('got 0')
+		expect(() => randomHex(2.5)).toThrow('got 2.5')
 	})
 })
 

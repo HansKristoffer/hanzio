@@ -85,6 +85,16 @@ export function randomToken(byteLength = 32): string {
 	return encodeBase64Url(randomBytes(byteLength))
 }
 
+/** Random lowercase hex. 32 bytes → 64 characters. */
+export function randomHex(byteLength = 32): string {
+	if (!Number.isSafeInteger(byteLength) || byteLength < 1) {
+		throw new RangeError(
+			`byteLength must be a positive integer, got ${byteLength}`
+		)
+	}
+	return bytesToHex(randomBytes(byteLength))
+}
+
 export async function sha256(
 	data: string | BytesLike
 ): Promise<Uint8Array<ArrayBuffer>> {
@@ -103,8 +113,11 @@ export async function hmacSign(
 	options: HmacSignOptions = {}
 ): Promise<string> {
 	const { algorithm = 'SHA-256', encoding = 'hex' } = options
-	assertEncoding(encoding)
-	const key = await importHmacKey(secret, algorithm, 'sign')
+	const key = await importHmacKey(
+		hmacKeyBytes(secret, algorithm, encoding),
+		algorithm,
+		'sign'
+	)
 	const signature = await getSubtleCrypto().sign('HMAC', key, toBytes(data))
 	return ENCODERS[encoding](new Uint8Array(signature))
 }
@@ -121,8 +134,11 @@ export async function verifyHmacSignature(
 	options: HmacVerifyOptions = {}
 ): Promise<boolean> {
 	const { algorithm = 'SHA-256', encoding = 'hex', prefix } = options
-	assertEncoding(encoding)
-	const key = await importHmacKey(secret, algorithm, 'verify')
+	const key = await importHmacKey(
+		hmacKeyBytes(secret, algorithm, encoding),
+		algorithm,
+		'verify'
+	)
 
 	let encoded = signature
 	if (prefix !== undefined) {
@@ -140,16 +156,10 @@ export async function verifyHmacSignature(
 }
 
 function importHmacKey(
-	secret: string | BytesLike,
+	keyBytes: Uint8Array<ArrayBuffer>,
 	algorithm: HmacAlgorithm,
 	usage: 'sign' | 'verify'
 ): Promise<CryptoKey> {
-	if (!HMAC_ALGORITHMS.includes(algorithm)) {
-		throw new TypeError(`Unsupported HMAC algorithm: ${algorithm}`)
-	}
-	const keyBytes = toBytes(secret)
-	if (keyBytes.length === 0)
-		throw new TypeError('HMAC secret must not be empty')
 	return getSubtleCrypto().importKey(
 		'raw',
 		keyBytes,
@@ -159,10 +169,26 @@ function importHmacKey(
 	)
 }
 
-function assertEncoding(encoding: SignatureEncoding): void {
+/**
+ * @internal The secret as key bytes, after the checks every HMAC helper shares
+ * (Web Crypto here, `node:crypto` in `hanzio/crypto/node`).
+ */
+export function hmacKeyBytes(
+	secret: string | BytesLike,
+	algorithm: HmacAlgorithm,
+	encoding: SignatureEncoding
+): Uint8Array<ArrayBuffer> {
 	if (!Object.hasOwn(ENCODERS, encoding)) {
 		throw new TypeError(`Unsupported signature encoding: ${encoding}`)
 	}
+	if (!HMAC_ALGORITHMS.includes(algorithm)) {
+		throw new TypeError(`Unsupported HMAC algorithm: ${algorithm}`)
+	}
+	const keyBytes = toBytes(secret)
+	if (keyBytes.length === 0) {
+		throw new TypeError('HMAC secret must not be empty')
+	}
+	return keyBytes
 }
 
 /** @internal */
