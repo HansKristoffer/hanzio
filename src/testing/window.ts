@@ -71,6 +71,22 @@ function clearExtraProperties(target: Record<PropertyKey, unknown>) {
 	}
 }
 
+/** Clears every extra property, then puts the kept ones back. */
+function resetExtraProperties(
+	target: Record<PropertyKey, unknown>,
+	keep: Readonly<Record<string, unknown>>
+) {
+	clearExtraProperties(target)
+	for (const [key, value] of Object.entries(keep)) {
+		Object.defineProperty(target, key, {
+			configurable: true,
+			enumerable: true,
+			writable: true,
+			value
+		})
+	}
+}
+
 /**
  * Installs a minimal `globalThis.window` for unit tests of browser-facing code
  * that only probes `window` (`location`, `localStorage`, event listeners), and
@@ -84,14 +100,28 @@ function clearExtraProperties(target: Record<PropertyKey, unknown>) {
  * server rendering; `window` reads as that value until `reset`. It installs no
  * `document`: Vue and PrismJS treat one as a full DOM.
  *
+ * `keep` adds properties that every reset puts back and that stay when a test
+ * assigns a partial `window` without them, such as the `performance` vue-i18n
+ * reads.
+ *
  * @example
  * // test-setup.ts, preloaded through bunfig.toml
- * const resetWindow = installWindowShim()
+ * const resetWindow = installWindowShim('http://localhost/', {
+ * 	keep: { performance }
+ * })
  * afterEach(resetWindow)
  */
 export function installWindowShim(
-	href = 'http://localhost/'
+	href = 'http://localhost/',
+	options: { keep?: Readonly<Record<string, unknown>> | undefined } = {}
 ): (() => void) & { restore: () => void } {
+	const keep = options.keep ?? {}
+	for (const key of Object.keys(keep)) {
+		if (BASE_KEYS.has(key))
+			throw new Error(
+				`installWindowShim: keep.${key} is part of the shim; assign window.${key} in a test instead`
+			)
+	}
 	const previousDescriptor = Object.getOwnPropertyDescriptor(
 		globalThis,
 		'window'
@@ -102,6 +132,7 @@ export function installWindowShim(
 		removeEventListener: noop,
 		localStorage: createTestStorage()
 	}
+	resetExtraProperties(shim, keep)
 
 	// Set when a test assigns `undefined` or `null` to simulate server rendering.
 	let missing: { value: null | undefined } | undefined
@@ -114,7 +145,7 @@ export function installWindowShim(
 		if (!isObject(value)) return
 		missing = undefined
 		if (value === shim) return
-		clearExtraProperties(shim)
+		resetExtraProperties(shim, keep)
 		if (value.localStorage) shim.localStorage = value.localStorage as Storage
 		shim.location =
 			isObject(value.location) && typeof value.location.href === 'string'
@@ -149,7 +180,7 @@ export function installWindowShim(
 	install()
 	const reset = () => {
 		missing = undefined
-		clearExtraProperties(shim)
+		resetExtraProperties(shim, keep)
 		shim.location = locationOf(href)
 		shim.addEventListener = noop
 		shim.removeEventListener = noop

@@ -114,6 +114,13 @@ installs no `document`, which Vue and PrismJS would treat as a full DOM.
 afterEach(installWindowShim())
 ```
 
+Pass `keep` for properties every reset should put back, which also stay when a
+test assigns a partial `window` without them:
+
+```ts
+afterEach(installWindowShim('http://localhost/', { keep: { performance } }))
+```
+
 `createTestStorage()` is the in-memory `Storage` it uses.
 
 ## Connection auth contract
@@ -148,6 +155,7 @@ also returns 401, `read()` must reject with an error carrying `{ status: 401 }`.
 ```ts
 const input = mockCallArg<CreateUserInput>(createUser) // call 0, argument 0
 mockCallArg<boolean>(createUser, 1, 1) // call 1, argument 1, throws if missing
+mockCallArg<CreateUserInput>(createUser, -1) // the last call, like calls.at(-1)
 
 runJob({ logger: noopLogger }) // trace…fatal discard; bind/child return itself
 ```

@@ -392,6 +392,35 @@ describe('installWindowShim', () => {
 		expect('window' in globalThis).toBe(false)
 	})
 
+	test('keep holds chosen properties across assignments and resets', () => {
+		const global = globalThis as ShimmedGlobal
+		const reset = installWindowShim('http://localhost/', {
+			keep: { performance }
+		})
+		const window = () => global.window!
+		try {
+			expect(window().performance).toBe(performance)
+
+			// An assigned window may override a kept property until the reset.
+			const fake = { now: () => 1 }
+			global.window = { innerWidth: 800, performance: fake } as never
+			expect(window().performance).toBe(fake)
+			global.window = { innerWidth: 800 } as never
+			expect(window().performance).toBe(performance)
+
+			window().performance = fake
+			reset()
+			expect(window().performance).toBe(performance)
+			expect('innerWidth' in window()).toBe(false)
+		} finally {
+			reset.restore()
+		}
+
+		expect(() =>
+			installWindowShim('http://localhost/', { keep: { location: {} } })
+		).toThrow('keep.location')
+	})
+
 	test('assigning undefined or null simulates server rendering until reset', () => {
 		const global = globalThis as { window?: unknown }
 		const reset = installWindowShim()
@@ -464,7 +493,12 @@ describe('helpers', () => {
 		expect(mockCallArg<string>(readonlySpy, 0, 0)).toBe('only')
 		expect(mockCallArg<number>(readonlySpy, 0, 1)).toBe(99)
 
-		for (const badCall of [5, -1, 0.5, Number.NaN]) {
+		// Negative indices count from the last call, like `calls.at(-1)`.
+		expect(mockCallArg<{ id: string }>(fn, -1).id).toBe('second')
+		expect(mockCallArg<{ id: string }>(fn, -2).id).toBe('first')
+		expect(mockCallArg<boolean>(fn, -1, 1)).toBe(true)
+
+		for (const badCall of [5, 2, -3, 0.5, -0.5, Number.NaN]) {
 			expect(() => mockCallArg(fn, badCall)).toThrow(
 				`mock was called 2 time(s); no call at index ${badCall}`
 			)
