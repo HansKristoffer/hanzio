@@ -249,6 +249,58 @@ export function countBy<T, TGroupKey extends PropertyKey>(
 	return result
 }
 
+/**
+ * `groupBy` into a `Map`: groups keep first-seen order (integer-like keys
+ * aren't moved first), keys may be any value including `null`/`undefined`,
+ * and a name like `'constructor'` never reads an inherited property.
+ */
+export function groupByMap<T, TGroupKey>(
+	array: readonly T[],
+	keyFn: (item: T) => TGroupKey
+): Map<TGroupKey, T[]>
+export function groupByMap<T, TKey extends keyof T>(
+	array: readonly T[],
+	key: TKey
+): Map<T[TKey], T[]>
+export function groupByMap<T, TGroupKey>(
+	array: readonly T[],
+	keyOrFn: keyof T | ((item: T) => TGroupKey)
+): Map<TGroupKey, T[]> {
+	const result = new Map<TGroupKey, T[]>()
+
+	for (const item of array) {
+		const groupKey = keyOf(item, keyOrFn)
+		const group = result.get(groupKey)
+		if (group) group.push(item)
+		else result.set(groupKey, [item])
+	}
+
+	return result
+}
+
+/** `countBy` into a `Map`, with the same key rules as `groupByMap`. */
+export function countByMap<T, TGroupKey>(
+	array: readonly T[],
+	keyFn: (item: T) => TGroupKey
+): Map<TGroupKey, number>
+export function countByMap<T, TKey extends keyof T>(
+	array: readonly T[],
+	key: TKey
+): Map<T[TKey], number>
+export function countByMap<T, TGroupKey>(
+	array: readonly T[],
+	keyOrFn: keyof T | ((item: T) => TGroupKey)
+): Map<TGroupKey, number> {
+	const result = new Map<TGroupKey, number>()
+
+	for (const item of array) {
+		const groupKey = keyOf(item, keyOrFn)
+		result.set(groupKey, (result.get(groupKey) ?? 0) + 1)
+	}
+
+	return result
+}
+
 /** Indexes items by a key; later items win. Missing keys read as `undefined`. */
 export function keyBy<T, TRecordKey extends PropertyKey>(
 	array: readonly T[],

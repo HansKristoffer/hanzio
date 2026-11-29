@@ -306,6 +306,22 @@ const byName = keyBy(items, 'name') // Partial<Record<'apple' | 'carrot', …>>
 const counts = countBy(items, 'type') // { fruit: 1, veg: 1 }
 ```
 
+The results are plain objects, so they behave like objects: integer-like keys
+(`'2'`, `'10'`) come first in ascending order, `null` becomes the key
+`'null'`, and looking up a key with no group, such as `byId['constructor']`,
+reads the inherited `Object.prototype` property. When keys are ids or user
+data, use `groupByMap` and `countByMap`. They return a `Map` in first-seen
+order, accept any key including `null` and `undefined`, and their values are
+never `undefined` when you iterate.
+
+```ts
+import { countByMap, groupByMap } from 'hanzio'
+
+const byParent = groupByMap(comments, 'parentId') // Map<string | null, Comment[]>
+for (const [parentId, replies] of byParent) {}
+const votes = countByMap(ballots, (ballot) => ballot.choice).get('yes') ?? 0
+```
+
 `sumBy`, `sortBy` and `range` cover common list maths. `sortBy` is stable,
 non-mutating, and puts `null`/`undefined` last.
 

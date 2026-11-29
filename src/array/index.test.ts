@@ -3,10 +3,12 @@ import {
 	chunkArray,
 	compact,
 	countBy,
+	countByMap,
 	findArrayDifferenceByKey,
 	getUniqueValues,
 	getUniqueValuesByKey,
 	groupBy,
+	groupByMap,
 	keyBy,
 	partition,
 	pickItemsInArray,
@@ -306,6 +308,48 @@ describe('array utilities', () => {
 		// @ts-expect-error null was removed
 		const _withNull: null[] = compact(values)
 		expect(compacted).toEqual(['a', 1])
+	})
+
+	test('groupByMap and countByMap keep key order, types and nullish keys', () => {
+		type Row = { id: string; team: 'a' | 'b' | null; parent?: string }
+		const rows: Row[] = [
+			{ id: '10', team: 'a' },
+			{ id: '2', team: null },
+			{ id: 'constructor', team: 'a', parent: '10' }
+		]
+
+		const byTeam = groupByMap(rows, 'team')
+		const teamKeys: ('a' | 'b' | null)[] = [...byTeam.keys()]
+		expect(teamKeys).toEqual(['a', null])
+		expect(byTeam.get(null)).toEqual([rows[1]!])
+
+		const byParent = groupByMap(rows, 'parent')
+		expect([...byParent.keys()]).toEqual([undefined, '10'])
+
+		const byId = groupByMap(rows, (row) => row.id)
+		expect([...byId.keys()]).toEqual(['10', '2', 'constructor'])
+		expect(byId.get('toString')).toBeUndefined()
+		for (const [, group] of byId) {
+			const required: Row[] = group
+			expect(required.length).toBe(1)
+		}
+
+		const counts = countByMap(rows, 'team')
+		const count: number | undefined = counts.get('a')
+		expect(count).toBe(2)
+		expect(counts.get(null)).toBe(1)
+		expect([...countByMap([3, 1, 3], (value) => value)]).toEqual([
+			[3, 2],
+			[1, 1]
+		])
+		expect(groupByMap([], 'length').size).toBe(0)
+
+		function _keepsKeyTypes() {
+			// @ts-expect-error 'c' is not a team
+			byTeam.get('c')
+			// @ts-expect-error not a property of Row
+			groupByMap(rows, 'missing')
+		}
 	})
 
 	test('countBy counts by property or callback', () => {
