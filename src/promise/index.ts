@@ -84,17 +84,20 @@ export function backgroundPromiseSync<T>(
 }
 
 /**
- * Resolves after `ms`; rejects with `signal.reason` if the signal aborts first.
- * Rejects with a `RangeError` when `ms` is negative or not finite.
+ * Sleeps: resolves after `ms`, or rejects with `signal.reason` if the signal
+ * aborts first. A negative `ms` resolves right away, so `deadline - now` needs
+ * no clamp. NaN and infinite `ms` reject with a `RangeError`. To give up on
+ * slow work instead of waiting, use `withTimeout`.
+ *
+ * @example
+ * await promiseTimeout(deadline - Date.now(), { signal })
  */
 export function promiseTimeout(
 	ms: number,
 	options: { signal?: AbortSignal | undefined } = {}
 ): Promise<void> {
-	if (!Number.isFinite(ms) || ms < 0) {
-		return Promise.reject(
-			new RangeError(`ms must be a finite number >= 0, got ${ms}`)
-		)
+	if (!Number.isFinite(ms)) {
+		return Promise.reject(new RangeError(`ms must be finite, got ${ms}`))
 	}
 	const { signal } = options
 	if (!signal) {
@@ -144,8 +147,9 @@ export class PromiseTimeoutError extends Error {
 }
 
 /**
- * Rejects with `PromiseTimeoutError` after `ms`, or with `signal.reason` when
- * the signal aborts. Pass a function to receive a signal that aborts on
+ * A deadline: settles like `input`, but rejects with `PromiseTimeoutError`
+ * after `ms`, or with `signal.reason` when the signal aborts. To just wait,
+ * use `promiseTimeout`. Pass a function to receive a signal that aborts on
  * timeout, so the underlying work can stop too.
  */
 export async function withTimeout<T>(

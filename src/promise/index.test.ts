@@ -146,10 +146,20 @@ describe('promise utilities', () => {
 		expect(typeof _typeCheck).toBe('function')
 	})
 
-	test('promiseTimeout rejects negative or non-finite ms with a RangeError', async () => {
-		await expect(promiseTimeout(-1)).rejects.toThrow(RangeError)
-		await expect(promiseTimeout(-1)).rejects.toThrow('got -1')
+	test('promiseTimeout resolves right away for a deadline already past', async () => {
+		const deadline = Date.now() - 1000
+		await expect(promiseTimeout(deadline - Date.now())).resolves.toBeUndefined()
+		await expect(
+			promiseTimeout(-1, { signal: new AbortController().signal })
+		).resolves.toBeUndefined()
+	})
+
+	test('promiseTimeout rejects non-finite ms with a RangeError', async () => {
+		await expect(promiseTimeout(Number.NaN)).rejects.toThrow(RangeError)
 		await expect(promiseTimeout(Number.NaN)).rejects.toThrow('got NaN')
+		await expect(promiseTimeout(Number.NEGATIVE_INFINITY)).rejects.toThrow(
+			'got -Infinity'
+		)
 		await expect(
 			promiseTimeout(Number.POSITIVE_INFINITY, {
 				signal: new AbortController().signal

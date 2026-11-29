@@ -456,12 +456,16 @@ const data = await retry(() => fetchReport(), {
 })
 ```
 
-`withTimeout` rejects with `PromiseTimeoutError` after a deadline. Pass a
-function to receive a signal that aborts on timeout.
+`promiseTimeout` and `withTimeout` are easy to mix up. `promiseTimeout` is a
+sleep: it resolves after the delay, or right away when the delay is negative,
+so `deadline - Date.now()` needs no clamp. `withTimeout` is a deadline: it
+settles like your work, or rejects with `PromiseTimeoutError` if the work takes
+too long. Pass it a function to receive a signal that aborts on timeout.
 
 ```ts
-import { withTimeout } from 'hanzio'
+import { promiseTimeout, withTimeout } from 'hanzio'
 
+await promiseTimeout(250, { signal })
 const res = await withTimeout((signal) => fetch(url, { signal }), 5_000)
 ```
 
@@ -486,15 +490,13 @@ for await (const page of discoverPages(signal)) void pool.run(() => scrape(page,
 await pool.drain()
 ```
 
-`promiseTimeout` resolves after a delay (and rejects early if its signal
-aborts). `backgroundPromise` runs async work and reports success or failure
-through hooks (a synchronous throw from the factory also reaches `onError`);
+`backgroundPromise` runs async work and reports success or failure through
+hooks (a synchronous throw from the factory also reaches `onError`);
 `backgroundPromiseSync` schedules it in a microtask.
 
 ```ts
-import { backgroundPromise, promiseTimeout } from 'hanzio'
+import { backgroundPromise } from 'hanzio'
 
-await promiseTimeout(250, { signal })
 backgroundPromise(() => syncAnalytics(), {
 	onError: (error) => console.error(error)
 })
