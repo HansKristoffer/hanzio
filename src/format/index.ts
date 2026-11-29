@@ -195,6 +195,10 @@ export type FormatBytesOptions = {
 	locale?: string | undefined
 	/** Fraction digits (trailing zeros dropped). Default 0 for KB, 1 above. */
 	decimals?: number | undefined
+	/** Keep trailing zeros, like `toFixed`: `"2.0 MB"`. Default `false`. */
+	fixed?: boolean | undefined
+	/** `false` drops the thousands separator: `"1023 B"`, not `"1,023 B"`. */
+	grouping?: boolean | undefined
 	/** 1 KB = 1024 B when true (default), 1000 B when false. */
 	binary?: boolean | undefined
 }
@@ -210,7 +214,13 @@ export function formatBytes(
 	options: FormatBytesOptions = {}
 ): string {
 	if (!Number.isFinite(bytes)) return ''
-	const { locale = 'en-US', decimals, binary = true } = options
+	const {
+		locale = 'en-US',
+		decimals,
+		fixed = false,
+		grouping = true,
+		binary = true
+	} = options
 	const base = binary ? 1024 : 1000
 	const last = BYTE_UNITS.length - 1
 	let exponent = 0
@@ -224,9 +234,15 @@ export function formatBytes(
 		Math.round((Math.abs(bytes) / base ** exponent) * rounding) / rounding
 	if (rounded >= base && exponent < last) exponent++
 	const scaled = bytes === 0 ? 0 : bytes / base ** exponent
-	const value = formatNumber(scaled, locale, {
-		maximumFractionDigits: digitsAt(exponent)
-	})
+	const digits = digitsAt(exponent)
+	// Only non-default keys, so the default output (and cache key) is unchanged:
+	// `useGrouping: true` would differ from the locale's own 'auto' in es-ES.
+	const numberOptions: Intl.NumberFormatOptions = {
+		maximumFractionDigits: digits
+	}
+	if (fixed) numberOptions.minimumFractionDigits = digits
+	if (!grouping) numberOptions.useGrouping = false
+	const value = formatNumber(scaled, locale, numberOptions)
 	return `${value} ${BYTE_UNITS[exponent]}`
 }
 

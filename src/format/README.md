@@ -37,17 +37,22 @@ formatCompactNumber(1234, 'en-US') // '1.2K'
 `formatCurrency` passes its options to `Intl.NumberFormat`, so
 `currencyDisplay: 'code'` prints the ISO code instead of the local symbol.
 
-### `formatBytes(bytes, { locale?, decimals?, binary? })`
+### `formatBytes(bytes, { locale?, decimals?, fixed?, grouping?, binary? })`
 
 Unit labels (B, KB, MB, GB, TB, PB) are not localized; the number is. 1 KB is
 1024 B by default (`binary: false` for 1000). Whole numbers up to KB, one
-decimal from MB up, unless `decimals` is set. A value that would round up to
-1024 of a unit prints as 1 of the next one. `locale` defaults to `'en-US'`, and
-non-finite input returns `''`.
+decimal from MB up, unless `decimals` is set. Trailing zeros are dropped unless
+`fixed` is set, and `grouping: false` drops the thousands separator. A value
+that would round up to 1024 of a unit prints as 1 of the next one. `locale`
+defaults to `'en-US'`, and non-finite input returns `''`.
 
 ```ts
 formatBytes(3.45 * 1024 * 1024) // '3.5 MB'
 formatBytes(1023.9) // '1 KB', not '1,024 B'
+formatBytes(2 * 1024 * 1024) // '2 MB'
+// Matches hand-rolled `${(bytes / 1024 ** 2).toFixed(1)} MB` and `${bytes} B`:
+formatBytes(2 * 1024 * 1024, { fixed: true, grouping: false }) // '2.0 MB'
+formatBytes(1023, { fixed: true, grouping: false }) // '1023 B'
 ```
 
 ### `formatPrice(amount, currency, locale)`

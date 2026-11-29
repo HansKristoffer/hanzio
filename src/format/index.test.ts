@@ -148,6 +148,22 @@ describe('formatBytes', () => {
 		expect(formatBytes(512.25)).toBe('512 B')
 		expect(formatBytes(512.25, { decimals: 1 })).toBe('512.3 B')
 	})
+
+	test('fixed keeps trailing zeros, grouping: false drops separators', () => {
+		const toFixedStyle = { fixed: true, grouping: false } as const
+		expect(formatBytes(1023, toFixedStyle)).toBe('1023 B')
+		expect(formatBytes(12_900, toFixedStyle)).toBe('13 KB')
+		expect(formatBytes(2 * 1024 ** 2, toFixedStyle)).toBe('2.0 MB')
+		expect(formatBytes(2 * 1024 ** 2, { fixed: true })).toBe('2.0 MB')
+		expect(formatBytes(1024, { decimals: 2, fixed: true })).toBe('1.00 KB')
+		expect(formatBytes(1023.96, { decimals: 1, fixed: true })).toBe('1.0 KB')
+		expect(formatBytes(1024 ** 6, { grouping: false })).toBe('1024 PB')
+		// The default keeps the locale's grouping ('auto'), which skips 4 digits in es-ES.
+		expect(formatBytes(1023, { locale: 'es-ES' })).toBe('1023 B')
+		expect(withLocale('da-DK').formatBytes(2 * 1024 ** 2, toFixedStyle)).toBe(
+			'2,0 MB'
+		)
+	})
 })
 
 describe('durations', () => {
