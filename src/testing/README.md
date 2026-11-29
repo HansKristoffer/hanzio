@@ -51,11 +51,13 @@ it and leave the real export in place. Type the overrides against the real modul
 
 `replace(specifier, factory)` registers `factory` as the whole module without
 importing the real one, for modules that do I/O at import time. It throws when
-the specifier does not resolve. There is no original to restore, so `clear()`
-does not undo it.
+the specifier does not resolve. `clear()` does not undo it; `replace` resolves
+to a function that does, still without importing the real module: the next
+import loads it. A module that imported the stub before the restore keeps it.
 
 ```ts
-await moduleMocker.replace('lib/db.ts', () => ({ db: fakeDb }))
+const restoreDb = await moduleMocker.replace('lib/db.ts', () => ({ db: fakeDb }))
+afterAll(restoreDb)
 ```
 
 Or give the constructor a resolver for your own shorthand:

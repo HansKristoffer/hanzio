@@ -37,7 +37,8 @@ function resolveFrom(baseDir: string) {
  * `afterEach` or `afterAll`. A key the real module does not export throws, so
  * a typo can't leave the real export in place.
  * `replace` swaps a module without importing it, for modules with
- * import-time I/O; `clear()` cannot undo it.
+ * import-time I/O; `clear()` cannot undo it, but the function it resolves to
+ * can.
  *
  * Without an argument, pass absolute paths. Pass your source root to resolve
  * against it: package names from there (so mocks hit the same copy your code
@@ -98,18 +99,25 @@ export class ModuleMocker {
 
 	/**
 	 * Registers `factory` as the whole module without importing the real one.
-	 * There is no original to put back, so `clear()` does not undo it.
+	 * `clear()` does not undo it. Call the returned function to put the real
+	 * module back for later imports, still without loading it; a module that
+	 * already imported the stub keeps it.
+	 *
+	 * @example
+	 * const restoreDb = await moduleMocker.replace('lib/db.ts', () => ({ db: fakeDb }))
+	 * afterAll(restoreDb)
 	 */
 	async replace<TModule extends object = ModuleExports>(
 		specifier: string,
 		factory: () => Partial<TModule>
-	): Promise<void> {
+	): Promise<() => void> {
 		const { mock } = await import('bun:test')
 		const resolved = this.resolve(specifier)
+		let real = resolved
 		const alreadyResolved = this.baseDir !== undefined && !isAbsolute(specifier)
 		if (!alreadyResolved) {
 			try {
-				Bun.resolveSync(resolved, this.baseDir ?? process.cwd())
+				real = Bun.resolveSync(resolved, this.baseDir ?? process.cwd())
 			} catch {
 				throw new Error(
 					`${specifier} does not resolve${resolved === specifier ? '' : ` (as ${resolved})`}`
@@ -117,6 +125,14 @@ export class ModuleMocker {
 			}
 		}
 		await mock.module(resolved, factory)
+		return () => {
+			// Dropping the stub from the registry makes Bun call the factory on the
+			// next import instead of now, so the real module's import-time I/O
+			// only runs if a later test imports it. The query string loads a
+			// fresh copy that the mock registered for `resolved` doesn't intercept.
+			delete require.cache[real]
+			mock.module(resolved, () => require(`${real}?original`))
+		}
 	}
 
 	clear(): void {

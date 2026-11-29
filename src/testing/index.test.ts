@@ -132,6 +132,37 @@ describe('ModuleMocker', () => {
 		).rejects.toThrow('missing.ts does not resolve')
 	})
 
+	test('replace resolves to a restore that brings the real module back without loading it', async () => {
+		const local = new ModuleMocker()
+		const restore = await local.replace(secondFixture, () => ({
+			label: 'replaced'
+		}))
+		expect((await import(secondFixture)).label).toBe('replaced')
+		// clear() leaves a replacement in place, as in 5.0.
+		local.clear()
+		expect((await import(secondFixture)).label).toBe('replaced')
+		restore()
+		expect((await import(secondFixture)).label).toBe('original')
+
+		// A module with import-time I/O stays unloaded until something imports it.
+		const restoreSideEffect = await local.replace(sideEffect, () => ({
+			db: 'fake'
+		}))
+		await import(sideEffect)
+		expect(restoreSideEffect).not.toThrow()
+		await expect(import(sideEffect)).rejects.toThrow('imported the real module')
+
+		// A package resolved from baseDir comes back too.
+		const fromFixtures = new ModuleMocker(fixtureDir)
+		const resolved = Bun.resolveSync('only-here', fixtureDir)
+		const restorePackage = await fromFixtures.replace('only-here', () => ({
+			name: 'replaced'
+		}))
+		expect((await import(resolved)).name).toBe('replaced')
+		restorePackage()
+		expect((await import(resolved)).name).toBe('real')
+	})
+
 	test('replace resolves relative paths and packages from baseDir and names specifier and baseDir on failure', async () => {
 		const fromFixtures = new ModuleMocker(fixtureDir)
 		await fromFixtures.replace('side-effect-rel.ts', () => ({ db: 'rel' }))
@@ -195,6 +226,9 @@ function _mockTypes(moduleMocker: ModuleMocker) {
 	// @ts-expect-error a typed replace factory rejects a wrong export type
 	void moduleMocker.replace<Greeting>('x', () => ({ greeting: 1 }))
 	void moduleMocker.replace('x', () => ({ anything: 1 }))
+	expectTypeOf(moduleMocker.replace('x', () => ({}))).resolves.toEqualTypeOf<
+		() => void
+	>()
 }
 void _mockTypes
 
