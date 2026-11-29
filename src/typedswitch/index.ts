@@ -174,17 +174,36 @@ type Nullish = null | undefined
 /**
  * String keys of `T` whose values are valid discriminants (`string | number |
  * boolean`), rejecting non-primitive, nullable, numeric and symbol keys at
- * compile time while preserving `any` compatibility.
+ * compile time while preserving `any` compatibility. A string index signature,
+ * as on Zod's `z.looseObject`, swallows the known keys, so those are also
+ * looked up with the index signature stripped.
  */
 type DiscriminantKey<T> = [T] extends [never]
 	? never
-	: {
-			[K in keyof T & string]: 0 extends 1 & T[K]
-				? K
-				: [T[K]] extends [Discriminant]
-					? K
-					: never
-		}[keyof T & string]
+	: string extends keyof T
+		?
+				| DiscriminantKeyOf<T>
+				| (DiscriminantKeyOf<WithoutIndexSignature<T>> & keyof T)
+		: DiscriminantKeyOf<T>
+
+type DiscriminantKeyOf<T> = {
+	[K in keyof T & string]: 0 extends 1 & T[K]
+		? K
+		: [T[K]] extends [Discriminant]
+			? K
+			: never
+}[keyof T & string]
+
+/** `T`'s known keys, per union member, without its `string` and `number` index signatures. */
+type WithoutIndexSignature<T> = T extends unknown
+	? {
+			[K in keyof T as string extends K
+				? never
+				: number extends K
+					? never
+					: K]: T[K]
+		}
+	: never
 
 /** Discriminant values of `T`, plus `null` and `undefined` when `T` can be them */
 type ObjectCaseValue<T, K extends keyof NonNullable<T>> =
