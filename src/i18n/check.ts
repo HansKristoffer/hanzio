@@ -587,7 +587,7 @@ export async function validateCatalogs(
 			const actual = existsSync(path) ? readFileSync(path, 'utf8') : null
 			if (actual !== expected) {
 				report(
-					`generated types are stale; run hanzio-i18n generate (${relative(root, path)})`
+					`generated types are stale; run hanzio-i18n generate (${relative(process.cwd(), path)})`
 				)
 			}
 		}

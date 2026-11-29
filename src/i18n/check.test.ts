@@ -3,12 +3,13 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { generateCatalogTypes, parseMessages } from './catalog'
 import {
 	type CatalogConfig,
@@ -853,17 +854,49 @@ describe('generated types', () => {
 				}
 			]
 		} as const
+		const generated = join(root, 'locales/i18n.generated.ts')
 		expect(await validateCatalogs(config, { root })).toEqual([
 			{
 				catalog: 'app',
-				message:
-					'generated types are stale; run hanzio-i18n generate (locales/i18n.generated.ts)'
+				message: `generated types are stale; run hanzio-i18n generate (${relative(process.cwd(), generated)})`
 			}
 		])
 		const { written } = writeCatalogTypes(config, { root })
 		expect(written).toEqual([join(root, 'locales/i18n.generated.ts')])
 		expect(readFileSync(written[0]!, 'utf8')).toContain("\t'hi': 'name'")
 		expect(await validateCatalogs(config, { root })).toEqual([])
+	})
+
+	test('the stale message names the file relative to the working directory', async () => {
+		const repo = realpathSync(mkdtempSync(join(tmpdir(), 'hanzio-i18n-')))
+		roots.push(repo)
+		mkdirSync(join(repo, 'locales'))
+		mkdirSync(join(repo, 'scripts/i18n'), { recursive: true })
+		writeFileSync(join(repo, 'locales/en.json'), '{"hi":"Hi"}')
+		const cwd = process.cwd()
+		process.chdir(repo)
+		try {
+			const issues = await validateCatalogs(
+				{
+					baseLocale: 'en',
+					locales: ['en'],
+					catalogs: [
+						{
+							name: 'app',
+							dir: '../../locales',
+							runtime: 'plain',
+							generatedTypes: '../../locales/i18n.generated.ts'
+						}
+					]
+				},
+				{ root: join(repo, 'scripts/i18n') }
+			)
+			expect(issues.map((issue) => issue.message)).toEqual([
+				'generated types are stale; run hanzio-i18n generate (locales/i18n.generated.ts)'
+			])
+		} finally {
+			process.chdir(cwd)
+		}
 	})
 })
 

@@ -6,7 +6,7 @@
 
 import { existsSync } from 'node:fs'
 import * as nodeModule from 'node:module'
-import { dirname, resolve } from 'node:path'
+import { dirname, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import { CliError, type CommandContext, defineCli, defineCommand } from '../cli'
@@ -147,7 +147,9 @@ const cli = defineCli({
 				const { written, issues } = writeCatalogTypes(config, { root })
 				failOnIssues(issues, ctx)
 				return (
-					written.map((path) => `Generated ${path}`).join('\n') || undefined
+					written
+						.map((path) => `Generated ${relative(process.cwd(), path)}`)
+						.join('\n') || undefined
 				)
 			}
 		})
