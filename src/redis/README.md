@@ -21,8 +21,11 @@ import {
 ```ts
 export const redis = createManagedRedis({
 	url: () => getSecret('REDIS_URL'),
-	onError: (error, { role, stage, channel }) =>
+	onError: (error, { role, stage, channel }) => {
+		// A connection Bun closed for good; close() on shutdown is not reported.
+		if (stage === 'close') redisClosedTotal.inc({ role })
 		captureException(error, 'redis', { role, stage, channel })
+	}
 })
 
 await redis.getClient().set('key', 'value')
