@@ -29,16 +29,19 @@ function optionsKey(options: object | undefined): string {
 }
 
 // ponytail: one LRU per formatter kind, 100 entries each; raise if an app
-// really cycles through more (locale, options) pairs than that.
+// really cycles through more (locale, options) pairs than that. `scope` adds
+// state outside the arguments that the formatter bakes in at creation.
 function memoize<O extends object, F>(
-	create: (locale: string, options?: O) => F
+	create: (locale: string, options?: O) => F,
+	scope?: (options?: O) => string
 ): (locale: string, options?: O) => F {
 	const cache = new Map<string, F>()
 	let lastKey: string | undefined
 	let lastValue: F | undefined
 	return (locale, options) => {
 		const optsKey = optionsKey(options)
-		const key = optsKey ? `${locale}\0${optsKey}` : locale
+		let key = optsKey ? `${locale}\0${optsKey}` : locale
+		if (scope) key += `\0@${scope(options)}`
 		if (key === lastKey) return lastValue as F
 		let formatter = cache.get(key)
 		if (formatter !== undefined) {
@@ -63,10 +66,30 @@ export const getNumberFormat = /* @__PURE__ */ memoize(
 		new Intl.NumberFormat(locale, options)
 )
 
-/** Cached `Intl.DateTimeFormat`, one instance per (locale, options). */
+let janRef: Date | undefined
+let julRef: Date | undefined
+
+// A formatter without `timeZone` keeps the default zone it was created in, and
+// that default changes when a server or test sets `process.env.TZ` at runtime.
+// The zone's winter and summer offsets name it closely enough to tell cached
+// formatters apart, for a few nanoseconds instead of a `resolvedOptions()`.
+function defaultZoneKey(options?: Intl.DateTimeFormatOptions): string {
+	if (options?.timeZone !== undefined) return ''
+	if (!janRef) {
+		janRef = new Date(1767225600000) // 2026-01-01T00:00:00Z
+		julRef = new Date(1782864000000) // 2026-07-01T00:00:00Z
+	}
+	return `${janRef.getTimezoneOffset()},${julRef!.getTimezoneOffset()}`
+}
+
+/**
+ * Cached `Intl.DateTimeFormat`, one instance per (locale, options), and per
+ * default time zone when `options` has no `timeZone`.
+ */
 export const getDateTimeFormat = /* @__PURE__ */ memoize(
 	(locale, options?: Intl.DateTimeFormatOptions) =>
-		new Intl.DateTimeFormat(locale, options)
+		new Intl.DateTimeFormat(locale, options),
+	defaultZoneKey
 )
 
 /** Cached `Intl.RelativeTimeFormat`, one instance per (locale, options). */

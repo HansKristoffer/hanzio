@@ -58,6 +58,27 @@ describe('cached formatters', () => {
 		// Consecutive identical call hits MRU fast path
 		expect(getNumberFormat('en-US')).toBe(plain)
 	})
+
+	test('date formatters follow a time zone change at runtime', () => {
+		// `bun test` runs in UTC without setting TZ, so restore the zone it had.
+		const originalTz = new Intl.DateTimeFormat().resolvedOptions().timeZone
+		const date = new Date('2026-01-31T20:00:00Z')
+		try {
+			process.env.TZ = 'UTC'
+			expect(formatDate(date, 'HH:mm', 'en-GB')).toBe('20:00')
+			expect(formatDateTime(date, 'en-GB')).toBe('31 Jan 2026, 20:00')
+			process.env.TZ = 'Asia/Tokyo'
+			expect(formatDate(date, 'HH:mm', 'en-GB')).toBe('05:00')
+			expect(formatDateTime(date, 'en-GB')).toBe('1 Feb 2026, 05:00')
+			expect(formatDateRange(date, date, 'en-GB')).toBe('1 Feb 2026')
+			// An explicit timeZone ignores the default.
+			expect(
+				formatDate(date, { hour: '2-digit', timeZone: 'UTC' }, 'en-GB')
+			).toBe('20')
+		} finally {
+			process.env.TZ = originalTz
+		}
+	})
 })
 
 describe('numbers', () => {

@@ -193,6 +193,24 @@ describe('formatPeriodLabel options', () => {
 		).toBe('1 February 2025 — 28 February 2025')
 	})
 
+	test('follows a time zone change at runtime', () => {
+		// `bun test` runs in UTC without setting TZ, so restore the zone it had.
+		const originalTz = new Intl.DateTimeFormat().resolvedOptions().timeZone
+		const date = new Date('2025-01-31T20:00:00Z')
+		try {
+			process.env.TZ = 'UTC'
+			expect(formatPeriodLabel(date, date, true)).toBe(
+				'31 January 2025 — 31 January 2025'
+			)
+			process.env.TZ = 'Asia/Tokyo'
+			expect(formatPeriodLabel(date, date, true)).toBe(
+				'1 February 2025 — 1 February 2025'
+			)
+		} finally {
+			process.env.TZ = originalTz
+		}
+	})
+
 	test('throws RangeError on invalid start or end date', () => {
 		const valid = new Date('2025-01-01T00:00:00Z')
 		expect(() => formatPeriodLabel('not-a-date', valid)).toThrow(RangeError)

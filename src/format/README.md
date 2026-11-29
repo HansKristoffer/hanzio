@@ -12,6 +12,8 @@ import { formatRelativeTime, formatBytes } from 'hanzio/format'
 
 Creating an `Intl` formatter is slow; these return one shared instance per
 (locale, options), keyed on the options (key order does not matter). Each cache holds the 100 most recently used formatters.
+A date formatter without `timeZone` is also keyed on the default time zone, so
+setting `process.env.TZ` at runtime takes effect on the next call.
 
 ```ts
 getNumberFormat('en-US', { style: 'currency', currency: 'EUR' }).format(5) // '€5.00'
