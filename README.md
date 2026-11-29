@@ -858,16 +858,19 @@ parseRetryAfter(response.headers.get('retry-after')) // ms | undefined
 
 `linearRegression` fits a least-squares line and returns `slope`,
 `intercept`, `r2` and `fitted` values; `linearRegressionTrend` returns just the
-fitted values. `clamp`, `lerp` and `normalize` cover common scaling.
+fitted values. `clamp`, `lerp` and `normalize` cover common scaling. `sum`
+adds up numbers (or any iterable of them) and, like `sumBy`, counts
+`null`/`undefined` as 0.
 
 ```ts
-import { clamp, linearRegression, normalize } from 'hanzio'
+import { clamp, linearRegression, normalize, sum } from 'hanzio'
 
 const fit = linearRegression([1, 3, 5])
 // { slope: 2, intercept: 1, r2: 1, fitted: [1, 3, 5] }
 clamp(12, 0, 10) // 10
 clamp(1, 10, 0) // throws RangeError: min is greater than max
 normalize(15, 10, 20) // 0.5
+sum([1, 2, null]) // 3
 ```
 
 ### Color

@@ -4,3 +4,4 @@ export {
 	linearRegressionTrend
 } from './linearRegressionTrend'
 export { clamp, lerp, normalize } from './scale'
+export { sum } from './sum'
