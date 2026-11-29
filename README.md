@@ -970,10 +970,12 @@ import {
 	recordFromKeys,
 	setAtPath,
 	typedEntries,
-	typedKeys
+	typedKeys,
+	typedKeysNonEmpty
 } from 'hanzio'
 
 for (const key of typedKeys(config)) config[key]
+const role = z.enum(typedKeysNonEmpty(ROLE_LABELS)) // needs [K, ...K[]]
 for (const [key, value] of typedEntries(config)) {}
 const enabled = recordFromKeys(FEATURES, (feature) => false) // Record<Feature, boolean>
 const publicUser = omit(user, ['passwordHash'])
