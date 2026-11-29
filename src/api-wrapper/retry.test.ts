@@ -331,6 +331,57 @@ describe('createApiClient: retries & transport', () => {
 		}
 	})
 
+	test('clamps negative and NaN retry delays to 0', () => {
+		for (const delay of [-50, Number.NaN]) {
+			expect(getRetryDelay({ attempt: 0, retryDelay: () => delay })).toBe(0)
+		}
+		const past = new Response('', {
+			status: 503,
+			headers: { 'retry-after': new Date(Date.now() - 60_000).toUTCString() }
+		})
+		expect(getRetryDelay({ response: past, attempt: 0, retryDelay: 100 })).toBe(
+			0
+		)
+		const unparseable = new Response('', {
+			status: 429,
+			headers: { 'retry-after': 'soon' }
+		})
+		expect(
+			getRetryDelay({
+				response: unparseable,
+				attempt: 0,
+				retryDelay: () => Number.NaN
+			})
+		).toBe(0)
+	})
+
+	test('retries when retryDelayMs returns a negative or NaN delay', async () => {
+		for (const delay of [-1, Number.NaN]) {
+			let calls = 0
+			mockFetch(() => {
+				calls++
+				return Promise.resolve(
+					calls === 1
+						? createMockResponse({}, { status: 500 })
+						: createMockResponse({ ok: true })
+				)
+			})
+			const api = createApiClient({
+				baseApiUrls: { default: 'https://api.example.com' },
+				retryDelayMs: () => delay,
+				endpoints: {
+					get: {
+						method: 'GET',
+						path: '/x',
+						resSchema: z.object({ ok: z.boolean() })
+					}
+				}
+			})
+			expect((await api.request('get')).data).toEqual({ ok: true })
+			expect(calls).toBe(2)
+		}
+	})
+
 	test('caps Retry-After delay to maxRetryDelayMs', async () => {
 		const timestamps: number[] = []
 		let calls = 0
