@@ -1,5 +1,5 @@
 import type { RedisClient, RedisOptions } from 'bun'
-import { type RedisSend, withCommandTimeout } from './lua-script'
+import { type RedisSend, RedisUnavailableError } from './lua-script'
 
 export type RedisRole = 'client' | 'subscriber'
 
@@ -37,7 +37,9 @@ export type ManagedRedisOptions = {
 	commandTimeoutMs?: number | undefined
 	/**
 	 * Queue commands on the command connection while it is offline. Default
-	 * `true`. The subscriber connection always queues.
+	 * `true`. The subscriber connection always queues. With `false` and
+	 * `commandTimeoutMs`, `send()` waits for the connection inside its budget
+	 * and never sends a command whose caller already timed out.
 	 */
 	offlineQueue?: boolean | undefined
 }
@@ -124,9 +126,10 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 			`commandTimeoutMs must be a positive finite number, got ${commandTimeoutMs}`
 		)
 	}
+	const offlineQueue = options.offlineQueue ?? true
 	const clientOptions: RedisOptions = {
 		...CONNECTION_OPTIONS,
-		enableOfflineQueue: options.offlineQueue ?? true
+		enableOfflineQueue: offlineQueue
 	}
 	const createClient = options.createClient ?? defaultCreateClient
 	const report = options.onError ?? defaultOnError
@@ -137,6 +140,8 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 	const EMPTY_HANDLERS: readonly HandlerEntry[] = []
 
 	let client: RedisClient | null = null
+	let connecting: { connection: RedisClient; promise: Promise<void> } | null =
+		null
 	let subscriber: RedisClient | null = null
 	const handlers = new Map<string, Set<HandlerEntry>>()
 	const handlerSnapshots = new Map<string, readonly HandlerEntry[]>()
@@ -268,6 +273,7 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 			if (client !== connection) return
 			// Drop the dead reference so the next call builds a fresh client.
 			client = null
+			connecting = null
 			report(error ?? new Error('Redis client connection closed'), {
 				role: 'client',
 				stage: 'close'
@@ -277,12 +283,57 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 		return connection
 	}
 
-	const rawSend: RedisSend = async (command, args) =>
-		getClient().send(command, args)
-	const send =
+	/** One `connect()` per connection, shared by every command waiting on it. */
+	function connected(connection: RedisClient) {
+		if (connecting?.connection !== connection) {
+			const promise = connection.connect().finally(() => {
+				if (connecting?.promise === promise) connecting = null
+			})
+			connecting = { connection, promise }
+		}
+		return connecting.promise
+	}
+
+	// Without the offline queue Bun rejects a command at once while the
+	// connection is closed, a fresh one included, so wait for it here.
+	const waitsForConnection = !offlineQueue && commandTimeoutMs !== undefined
+
+	async function sendWithin(
+		command: string,
+		args: string[],
+		timeoutMs: number
+	) {
+		let expired = false
+		let timer: ReturnType<typeof setTimeout> | undefined
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				expired = true
+				reject(
+					new RedisUnavailableError(
+						`Redis ${command} timed out after ${timeoutMs}ms`
+					)
+				)
+			}, timeoutMs)
+		})
+		const run = async () => {
+			const connection = getClient()
+			if (waitsForConnection && !connection.connected)
+				await connected(connection)
+			// The caller already gave up, so a late command would only do stale work.
+			if (expired) return undefined
+			return connection.send(command, args)
+		}
+		try {
+			return await Promise.race([run(), timeout])
+		} finally {
+			clearTimeout(timer)
+		}
+	}
+
+	const send: RedisSend =
 		commandTimeoutMs === undefined
-			? rawSend
-			: withCommandTimeout(rawSend, commandTimeoutMs)
+			? async (command, args) => getClient().send(command, args)
+			: (command, args) => sendWithin(command, args, commandTimeoutMs)
 
 	async function subscribe(channel: string, handler: RedisMessageHandler) {
 		// A fresh object per call, so subscribing the same function twice counts twice.
@@ -357,6 +408,7 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 	function close() {
 		const connections = [client, subscriber]
 		client = null
+		connecting = null
 		subscriber = null
 		handlers.clear()
 		handlerSnapshots.clear()

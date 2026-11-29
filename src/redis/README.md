@@ -54,8 +54,12 @@ redis.close() // on shutdown
   const cached = await redis.send('GET', [`session:${id}`])
   ```
 
-  `offlineQueue` applies to the command connection only; the subscriber keeps
-  its queue. `commandTimeoutMs` bounds `send` only, not calls on `getClient()`.
+  `send` waits for the connection inside that budget, so the first command
+  after startup or a reconnect does not fail at once, and a command that timed
+  out before the connection opened is never sent. `offlineQueue` applies to the
+  command connection only; the subscriber keeps its queue. `commandTimeoutMs`
+  bounds `send` only: a call on `getClient()` fails at once while the
+  connection is closed.
 - `subscribe` shares one Redis `SUBSCRIBE` per channel, however many handlers
   listen. The channel is unsubscribed when its last handler leaves. After a
   reconnect, or a replaced subscriber connection, every channel is subscribed

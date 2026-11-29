@@ -4,7 +4,10 @@ import { createManagedRedis, type RedisMessageHandler } from './client'
 import { createLuaScript, RedisUnavailableError } from './lua-script'
 
 /** A connection whose `unsubscribe` stays pending until settled or `close()` rejects it. */
-function fakeConnection(options: { connected?: boolean } = {}) {
+function fakeConnection(
+	options: { connected?: boolean; offlineQueue?: boolean } = {}
+) {
+	let finishConnect: () => void = () => {}
 	const listeners = new Map<string, RedisMessageHandler>()
 	let rejectUnsubscribe: (error: Error) => void = () => {}
 	const pendingSubscribes = new Map<
@@ -59,9 +62,26 @@ function fakeConnection(options: { connected?: boolean } = {}) {
 		sent: [] as [string, string[]][],
 		reply: (async () => 'OK') as () => Promise<unknown>,
 		send(command: string, args: string[]) {
+			// Like Bun with the offline queue off: a closed connection rejects at once.
+			if (options.offlineQueue === false && !connection.connected)
+				return Promise.reject(
+					new Error('Connection is closed and offline queue is disabled')
+				)
 			connection.sent.push([command, args])
 			return connection.reply()
 		},
+		connectCalls: 0,
+		connect() {
+			connection.connectCalls++
+			return new Promise<void>((resolve) => {
+				finishConnect = () => {
+					connection.connected = true
+					resolve()
+				}
+			})
+		},
+		/** Settles the pending `connect()`, as when Redis comes back. */
+		finishConnect: () => finishConnect(),
 		close() {
 			const error = new Error('Connection closed')
 			for (const pending of pendingSubscribes.values()) pending.reject(error)
@@ -420,16 +440,24 @@ describe('createManagedRedis', () => {
 
 describe('createManagedRedis send', () => {
 	function withOptions(
-		options: { commandTimeoutMs?: number; offlineQueue?: boolean } = {}
+		options: {
+			commandTimeoutMs?: number
+			offlineQueue?: boolean
+			connected?: boolean
+		} = {}
 	) {
+		const { connected, ...managedOptions } = options
 		const connections: ReturnType<typeof fakeConnection>[] = []
 		const created: RedisOptions[] = []
 		const redis = createManagedRedis({
 			url: 'redis://test',
 			onError: () => {},
-			...options,
+			...managedOptions,
 			createClient: (_url, connectionOptions) => {
-				const connection = fakeConnection()
+				const connection = fakeConnection({
+					connected: connected ?? true,
+					offlineQueue: connectionOptions.enableOfflineQueue
+				})
 				connections.push(connection)
 				created.push(connectionOptions)
 				return connection as unknown as RedisClient
@@ -486,4 +514,69 @@ describe('createManagedRedis send', () => {
 		redis.getClient()
 		expect(created[0]!.enableOfflineQueue).toBe(true)
 	})
+
+	test('offlineQueue: false waits for the connection inside commandTimeoutMs', async () => {
+		const { redis, connections } = withOptions({
+			offlineQueue: false,
+			commandTimeoutMs: 1_000,
+			connected: false
+		})
+
+		const first = redis.send('GET', ['a'])
+		const second = redis.send('GET', ['b'])
+		await Bun.sleep(0)
+		const connection = connections[0]!
+		expect(connection.connectCalls).toBe(1)
+		expect(connection.sent).toEqual([])
+
+		connection.finishConnect()
+		expect(await Promise.all([first, second])).toEqual(['OK', 'OK'])
+		expect(connection.sent).toEqual([
+			['GET', ['a']],
+			['GET', ['b']]
+		])
+	})
+
+	test('drops a command whose caller gave up before the connection opened', async () => {
+		const { redis, connections } = withOptions({
+			offlineQueue: false,
+			commandTimeoutMs: 20,
+			connected: false
+		})
+
+		await expect(redis.send('INCR', ['visits'])).rejects.toBeInstanceOf(
+			RedisUnavailableError
+		)
+		connections[0]!.finishConnect()
+		await Bun.sleep(0)
+		expect(connections[0]!.sent).toEqual([])
+	})
+
+	test('a real client with nothing listening rejects within commandTimeoutMs', async () => {
+		const redis = createManagedRedis({
+			url: `redis://127.0.0.1:${closedPort()}`,
+			onError: () => {},
+			offlineQueue: false,
+			commandTimeoutMs: 50
+		})
+		try {
+			await expect(redis.send('GET', ['key'])).rejects.toThrow(
+				'Redis GET timed out after 50ms'
+			)
+		} finally {
+			redis.close()
+		}
+	})
 })
+
+/** A port nothing listens on: bound once, then released. */
+function closedPort() {
+	const server = Bun.listen({
+		hostname: '127.0.0.1',
+		port: 0,
+		socket: { data() {} }
+	})
+	const { port } = server
+	server.stop(true)
+	return port
+}
