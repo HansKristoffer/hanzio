@@ -1,5 +1,43 @@
 # Changelog
 
+## [5.1.0](https://github.com/HansKristoffer/hanzio/compare/v5.0.0...v5.1.0) (2026-11-29)
+
+
+### Features
+
+* **array:** add groupByMap and countByMap ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **cache:** add expiresAt and keys() to createCache ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **cli:** scriptInput parses a top-level script's arguments and returns the input ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **crypto:** add sha256HexSync, hmacSignSync and randomHex ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **error:** add toError cause option ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **format:** formatBytes fixed and grouping options ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **i18n:** export readLocaleMessages for app-specific catalog rules ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **i18n:** generateCommand names the script that regenerates catalog types ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **i18n:** identical-label options for links, non-ASCII letters and single words ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **jwt:** add jwtDecodePayload ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **math:** add sum ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **object:** add typedKeysNonEmpty ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **promise:** add LatestGuard.current() to read the token without advancing it ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **promise:** pMap stopOnError: false runs every item and collects failures ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **redis:** failFastMs fails sends at once after a timeout until a PING answers ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **storage:** accept partial, null and lazy storages, add rawStringCodec ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **string:** add truncate countEllipsis option ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **string:** escapeHtml accepts any value ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **testing:** negative call index in mockCallArg and keep option for installWindowShim ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **testing:** replace() returns a restore function that undoes it without importing the real module ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+
+
+### Bug Fixes
+
+* **api-wrapper:** retry right away when retryDelayMs returns a negative or NaN delay ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **cache:** treat a negative or NaN createCache ttlMs as already expired ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **format:** cached date formatters follow a runtime time zone change ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **format:** formatClockDuration returns '' for NaN and Infinity ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **i18n:** print generated-types paths relative to the working directory ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **promise:** promiseTimeout resolves right away for a negative delay ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **redis:** send waits for the connection within commandTimeoutMs when offlineQueue is off ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+* **typedswitch:** switch on known keys of types with a string index signature ([e70385b](https://github.com/HansKristoffer/hanzio/commit/e70385be64a72bc0f8172f8e0720e16bf4ed7b93))
+
 ## [5.0.0](https://github.com/HansKristoffer/hanzio/compare/v4.0.2...v5.0.0) (2026-11-29)
 
 
