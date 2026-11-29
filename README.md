@@ -469,12 +469,15 @@ await promiseTimeout(250, { signal })
 const res = await withTimeout((signal) => fetch(url, { signal }), 5_000)
 ```
 
-`pMap` maps with bounded concurrency and keeps input order.
+`pMap` maps with bounded concurrency and keeps input order. The first failure
+stops it from starting more items. Pass `stopOnError: false` to run every item
+and reject at the end with an `AggregateError` of all failures.
 
 ```ts
 import { pMap } from 'hanzio'
 
 const users = await pMap(ids, (id) => fetchUser(id), { concurrency: 4 })
+await pMap(webhooks, (hook) => deliver(hook), { stopOnError: false })
 ```
 
 `createTaskPool` bounds work that arrives over time, such as pages a crawler

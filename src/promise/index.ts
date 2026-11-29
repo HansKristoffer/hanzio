@@ -326,16 +326,26 @@ function retryDelay(
 	return delayMs
 }
 
-/** Maps with bounded concurrency; results keep input order. */
+/**
+ * Maps with bounded concurrency; results keep input order. The first failure
+ * rejects and stops starting items. With `stopOnError: false` every item runs,
+ * and failures reject at the end with an `AggregateError` whose `errors` keep
+ * input order. An abort still stops either way.
+ */
 export async function pMap<T, R>(
 	items: Iterable<T>,
 	fn: (item: T, index: number) => Promise<R> | R,
 	options: {
 		concurrency?: number | undefined
 		signal?: AbortSignal | undefined
+		stopOnError?: boolean | undefined
 	} = {}
 ): Promise<R[]> {
-	const { concurrency = Number.POSITIVE_INFINITY, signal } = options
+	const {
+		concurrency = Number.POSITIVE_INFINITY,
+		signal,
+		stopOnError = true
+	} = options
 	if (!(concurrency >= 1)) {
 		throw new Error(`Concurrency must be at least 1, got ${concurrency}`)
 	}
@@ -345,6 +355,7 @@ export async function pMap<T, R>(
 	const results = new Array<R>(list.length)
 	let nextIndex = 0
 	let stopped = false
+	const failures: { index: number; error: unknown }[] = []
 
 	const worker = async () => {
 		while (!stopped) {
@@ -354,8 +365,12 @@ export async function pMap<T, R>(
 				signal?.throwIfAborted()
 				results[index] = await fn(list[index] as T, index)
 			} catch (error) {
-				stopped = true
-				throw error
+				if (stopOnError || signal?.aborted) {
+					stopped = true
+					// When collecting errors, an abort wins over the item's own error.
+					throw stopOnError ? error : signal?.reason
+				}
+				failures.push({ index, error })
 			}
 		}
 	}
@@ -363,6 +378,13 @@ export async function pMap<T, R>(
 	await Promise.all(
 		Array.from({ length: Math.min(concurrency, list.length) }, worker)
 	)
+	if (failures.length > 0) {
+		failures.sort((a, b) => a.index - b.index)
+		throw new AggregateError(
+			failures.map((failure) => failure.error),
+			`${failures.length} of ${list.length} items failed`
+		)
+	}
 	return results
 }
 
