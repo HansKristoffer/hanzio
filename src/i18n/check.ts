@@ -50,6 +50,12 @@ export type I18nConfig<
 	 */
 	sameValues?: readonly (readonly NoInfer<Catalog>[])[]
 	rules?: ContentRulesConfig<NoInfer<Locale>>
+	/**
+	 * What regenerates `generatedTypes`, named in the stale-types message and
+	 * the generated file's header. Set it when a package script wraps the bin:
+	 * `'bun i18n:generate'`. Default `'hanzio-i18n generate'`.
+	 */
+	generateCommand?: string
 }
 
 /**
@@ -63,6 +69,8 @@ export function defineI18nConfig<
 >(config: I18nConfig<Locale, Catalog>): I18nConfig<Locale, Catalog> {
 	return config
 }
+
+const DEFAULT_GENERATE_COMMAND = 'hanzio-i18n generate'
 
 type VueCompiler = typeof import('@intlify/message-compiler')
 
@@ -397,6 +405,7 @@ export async function validateCatalogs(
 	const { baseLocale } = config
 	const locales = [...config.locales].sort()
 	const rules = createContentRules(config.rules)
+	const command = config.generateCommand ?? DEFAULT_GENERATE_COMMAND
 	const issues: CatalogIssue[] = []
 	const baseByCatalog = new Map<string, Messages>()
 	/** Flattened messages per catalog, then per locale, for `sameValues`. */
@@ -583,11 +592,15 @@ export async function validateCatalogs(
 
 		if (checkGeneratedTypes && catalog.generatedTypes) {
 			const path = join(root, catalog.generatedTypes)
-			const expected = generateCatalogTypes(catalog, baseResult.messages)
+			const expected = generateCatalogTypes(
+				catalog,
+				baseResult.messages,
+				command
+			)
 			const actual = existsSync(path) ? readFileSync(path, 'utf8') : null
 			if (actual !== expected) {
 				report(
-					`generated types are stale; run hanzio-i18n generate (${relative(process.cwd(), path)})`
+					`generated types are stale; run ${command} (${relative(process.cwd(), path)})`
 				)
 			}
 		}
@@ -666,7 +679,11 @@ export function writeCatalogTypes(
 		if (!parsed.messages) continue
 		outputs.push({
 			path: join(options.root, catalog.generatedTypes),
-			contents: generateCatalogTypes(catalog, parsed.messages)
+			contents: generateCatalogTypes(
+				catalog,
+				parsed.messages,
+				config.generateCommand
+			)
 		})
 	}
 	if (issues.length > 0) return { written: [], issues }

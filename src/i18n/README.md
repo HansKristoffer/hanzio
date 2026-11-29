@@ -314,7 +314,10 @@ What `check` reports:
 - `sourceRoots`: keys no source file references. Any dotted path in a file
   counts, and `` `prefix.${x}` `` keeps a whole family; `dynamicKeyPrefixes`
   keeps families built from data.
-- `generatedTypes` files that do not match the base catalog.
+- `generatedTypes` files that do not match the base catalog. The message
+  says to run `hanzio-i18n generate`; when a package script wraps the bin,
+  set `generateCommand: 'bun i18n:generate'` to name it there and in the
+  generated file's header.
 - `disjointNamespaces`: catalogs merged into one runtime that share a
   top-level key.
 - `sameValues`: a key two catalogs of a group both have, with different text
