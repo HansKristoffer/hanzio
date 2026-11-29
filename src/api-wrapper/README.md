@@ -23,60 +23,81 @@ const usersGet = defineEndpoint({
 
 export const exampleApi = createApiClient({
 	name: 'exampleApi',
-	baseApiUrls: { default: 'https://api.example.com' },
+	baseUrl: 'https://api.example.com',
 	defaultHeaders: () => ({ Authorization: `Bearer ${getSecret('EXAMPLE_TOKEN')}` }),
 	endpoints: { usersGet }
 })
 ```
 
+Use `baseUrl` for single-host APIs, or `baseApiUrls` + `defaultBaseApiUrl` when endpoints target multiple hosts.
+
 ## Defining Endpoints
 
-`defineEndpoint` infers everything from the definition:
+`defineEndpoint` infers and checks everything from the definition:
 
 - **Path params:** a literal `path` types its `:params`, so `reqParams` is
   required and checked even without a `reqParamsSchema`
-  (`'/users/:userId'` → `{ userId: string | number }`).
+  (`'/users/:userId'` → `{ userId: string | number }`). If you also pass
+  `reqParamsSchema`, its keys must cover the `:params` in `path`. Inline
+  endpoints inside `createApiClient` also preserve literal paths.
 - **Request types are schema inputs:** callers pass what the schema accepts
   (`z.input`), so fields with `.default()` are optional and
-  `z.string().transform(Number)` takes a string. The response is the parsed
-  output (`z.output`).
+  `z.string().transform(Number)` takes a string. When every field of
+  `reqQuerySchema` or `reqHeadersSchema` is optional or defaulted, callers can
+  omit `reqQuery` / `reqHeaders` (and Zod defaults still run). The response is
+  the parsed output (`z.output`).
+- **HTTP method checks:** `GET` and `HEAD` endpoints reject `reqBodySchema` and
+  `reqBodyFormat`.
+- **Base URL checks:** a literal `baseApiUrl` on an endpoint is checked against
+  the client's `baseApiUrls` keys at compile time and client creation time.
 - **`resFormatter` is checked:** it must return what `resSchema` parses.
 
-`satisfies ApiEndpoint` still works, but it widens `path` to `string` (so
-params fall back to an optional `Record<string, string | number>`) and leaves
-`resFormatter` unchecked.
+`satisfies ApiEndpoint` still works, but it widens `path` and `baseApiUrl` to
+`string` and leaves `resFormatter` unchecked.
 
 `idempotent: true` marks a POST or PATCH endpoint as safe to send twice, so
 the default retry policy retries it like a GET (see `retries` below).
 
 Object and array bodies are sent as JSON unless you set another
-`Content-Type`; `reqBodyFormat: 'form-data'` sends `FormData`.
+`Content-Type`; `reqBodyFormat: 'form-data'` sends `FormData` and
+`reqBodyFormat: 'urlencoded'` sends `URLSearchParams` with
+`application/x-www-form-urlencoded`.
+
+Responses are parsed as JSON for `application/json`, `text/json` and `+json`
+subtypes (`application/vnd.api+json`, `application/problem+json`), as
+`undefined` for `204`/`205` empty responses, and as text otherwise. Set
+`responseFormat: 'json'` for APIs that serve JSON as `text/plain`, or `'blob'`
+/ `'arrayBuffer'` for binary downloads like PDFs.
 
 ## Calling Endpoints
 
 `createApiClient` returns a client with both a generic `request` method and
-per-endpoint methods (created via Proxy) for autocomplete.
+per-endpoint methods for autocomplete.
 
 ```ts
 await exampleApi.request('usersGet', { reqParams: { userId: 'u1' } })
 await exampleApi.usersGet({ reqParams: { userId: 'u1' } })
 ```
 
-When a schema is defined for `reqParams`, `reqBody`, `reqQuery`, or
+When a schema has required fields for `reqParams`, `reqBody`, `reqQuery`, or
 `reqHeaders` (or the path has `:params`), the corresponding input field is
 **required at the type level**. Endpoint and action names can't be `request`,
 `cache` or `safe`; the client reserves them.
 
 ### Handling Errors Without try/catch
 
-`api.safe` has the same endpoints and actions but resolves to a `Result`
-instead of throwing `ApiError`s. Narrow on `error.category`. Other errors, such
-as bugs in hooks or middleware, still throw.
+`api.safe` has the same endpoints and actions but resolves to a
+`Result<..., ApiClientError>` instead of throwing `ApiError`s. `error.category`
+is a discriminated union, so checking it narrows `error` to the matching
+subclass (`HttpResponseError`, `ResponseValidationError`, etc.). Other errors,
+such as bugs in hooks or middleware, still throw.
 
 ```ts
 const result = await exampleApi.safe.usersGet({ reqParams: { userId: 'u1' } })
 if (!result.ok) {
-	if (result.error.category === 'client_error') return null
+	if (result.error.category === 'client_error' && result.error.status === 404) {
+		return null
+	}
 	throw result.error
 }
 result.data.data // parsed response
@@ -180,8 +201,11 @@ accepts:
 | Option | Description |
 | --- | --- |
 | `name` | Prefix used in error/log context, e.g. `exampleApi.usersGet`. |
-| `defaultHeaders` | Static headers, or a (sync or async) function resolved on every request, e.g. `() => ({ Authorization: \`Bearer ${getSecret('TOKEN')}\` })`. |
+| `baseUrl` | Single base URL (`string \| () => string`), shorthand for `baseApiUrls: { default: baseUrl }`. |
+| `baseApiUrls` | Named base URLs for multi-host APIs. Keys are checked against `defaultBaseApiUrl` and each endpoint's `baseApiUrl`. |
 | `defaultBaseApiUrl` | Key in `baseApiUrls` to use when an endpoint doesn't specify one. |
+| `defaultHeaders` | Static headers, or a (sync or async) function `({ signal, meta }) => headers` resolved on every request, e.g. `() => ({ Authorization: \`Bearer ${getSecret('TOKEN')}\` })`. |
+| `responseFormat` | Default response reading mode: `'auto'` (default), `'json'`, `'text'`, `'blob'`, or `'arrayBuffer'`. Endpoints can override it. |
 | `timeoutMs` | Default per-request timeout (uses `AbortController`). Applied **per attempt** and covers the response body, so a server that sends headers and then stalls times out too. Each retry gets its own timeout window, not a cumulative budget across retries. |
 | `retries` | Default retry count (default `3`). POST and PATCH are retried only on `429` unless the endpoint sets `idempotent: true`: a POST that timed out after the server did the work would otherwise be sent twice. |
 | `retryDelayMs` | Delay between retries. `number \| (attempt) => number`, where `attempt` is `0` before the first retry. Default: exponential backoff with full jitter, a random delay in `[0, 300 * 2^attempt]` ms, capped at `maxRetryDelayMs`. |
@@ -189,13 +213,14 @@ accepts:
 | `shouldRetry` | `(ctx) => boolean` to override the default retry policy, including the POST/PATCH rule. `ctx.idempotent` is the endpoint's flag, else `false` for POST and PATCH. |
 | `fetch` | Custom fetch implementation, typed as `FetchLike` (`(input, init?) => Promise<Response>`), so plain functions work without Bun's `preconnect`. |
 | `use` | Middleware around each whole request (see [Middleware](#middleware)). |
-| `checkResponse` | `(data, ctx) => void` run after `resSchema` validation on every attempt. Throw to reject a response that is an error in disguise (see [Rejecting 200 responses](#rejecting-200-responses)). Endpoints can replace or skip it. |
+| `unwrapResponse` | `(data, ctx) => unknown` run **before** `resFormatter` and `resSchema`. Unwraps shared envelopes (`{ success, result, errors }`) and turns throws into `ApiResponseError` before schema validation runs. Endpoints can replace it or set `false` to skip it. |
+| `checkResponse` | `(data, ctx) => void` run **after** `resSchema` validation on every attempt. Throw to reject a response that is an error in disguise (see [Envelopes and Rejecting 200 Responses](#envelopes-and-rejecting-200-responses)). Endpoints can replace or skip it. |
 | `logger` | `Pick<Console, 'debug' \| 'error'>`. Each failed request is logged once with a categorized summary (see [Debugging Failed Requests](#debugging-failed-requests)). |
 | `onRequest` | Hook that runs once per request, before the first attempt. May return `{ headers, body }`; returned `headers` **replace** the outgoing headers, so spread `context.headers` to add one. For auth, prefer a `defaultHeaders` function. |
 | `onResponse` | Hook that runs after each response is received (called per attempt). |
-| `onRetry` | Hook called before each retry with `{ delayMs, nextAttempt, ... }`. |
-| `onError` | Hook called when an `ApiError` is about to be thrown. |
-| `redact` | Optional `(context: ApiErrorContext) => ApiErrorContext` applied before `logger` / `onError` and before errors store context. Built-in default redaction strips sensitive headers (`authorization`, `cookie`, `set-cookie`, `x-api-key`, `x-auth-token`) and common secret-like body keys (`password`, `token`, `accessToken`, `refreshToken`, `secret`, `apiKey`). Override wholly or layer on top of the default by copying fields you need from the incoming context. |
+| `onRetry` | Hook called before each retry with `{ delayMs, nextAttempt, headers, signal, meta, ... }`. May return `{ headers?, delayMs? }` to refresh auth headers or override the retry wait (e.g. `delayMs: 0` on a 401 refresh). |
+| `onError` | Hook called once when an `ApiClientError` is about to be thrown (narrows on `error.category`). |
+| `redact` | Optional `(context: ApiErrorContext) => ApiErrorContext` applied before `logger` / `onError` and before errors store context. Built-in redaction scrubs sensitive headers (`authorization`, `cookie`, `set-cookie`, `x-api-key`, `x-auth-token`, …), sensitive query params, and nested secret keys in request bodies and validation errors. |
 
 The default retry policy retries network errors, timeouts and `5xx`/`429`
 responses, and **does not retry** validation, abort, config, or `4xx` errors.
@@ -230,19 +255,20 @@ const timing: ApiMiddleware = async (ctx, next) => {
 const api = createApiClient({ name: 'stream', use: [timing], ...config })
 ```
 
-`ctx` is `{ client?, endpoint, method, url, headers, meta? }`, where
-`endpoint` is the endpoint key and `client` is the client's `name`. Mutating
+`ctx` is `{ client?, endpoint, path?, method, url, headers, body?, rawResponse?, meta? }`, where
+`endpoint` is the endpoint key, `path` is the path template when static, and `client` is the client's `name`. Mutating
 `ctx.headers` before calling `next()` adds headers to the outgoing request.
 
 ### OpenTelemetry
 
 `otelMiddleware` creates one CLIENT span per logical request (covering every
 retry, validation and `checkResponse`), named `client.endpoint`, with the
-standard HTTP attributes (`http.request.method`, `url.full`,
+standard HTTP attributes (`http.request.method`, `url.full`, `url.template`,
 `server.address`, `http.response.status_code`, `http.request.resend_count`,
-`error.type`) plus `api.error.category`. Failures get `recordException` and an
-ERROR status. It's started as the active span, so auto-instrumented fetch
-attempts become child spans.
+`error.type` — including low-level network codes like `ECONNREFUSED`) plus
+`api.error.category`. Failures get `recordException` and an ERROR status. It's
+started as the active span, so auto-instrumented fetch attempts become child
+spans.
 
 hanzio does not depend on OpenTelemetry: `otelMiddleware` accepts any object
 shaped like a tracer, and you pass your own `@opentelemetry/api` tracer.
@@ -278,10 +304,13 @@ needed to fix it:
 
 ```
 ✗ github.usersGet failed: output validation failed: the response doesn't match resSchema
-  GET https://api.github.com/users/1 · attempt 1/4 · 212ms
+  GET https://api.github.com/users/1 · HTTP 200 · application/json · attempt 1 (not retried) · 212ms
   [1] age: Invalid input: expected number, received string
-      (expected number, received string)
       value: "old"
+  [2] user_id: Invalid input: expected number, received undefined
+      available keys: userId, name, age
+      hint: did you mean "userId"? Otherwise try .optional()
+  response: {"userId":1,"name":"Ada","age":"old"}
   fix: update resSchema (or resFormatter), or mark changed fields optional
 
 ✗ github.usersGet failed: server error (HTTP 503): the API failed while handling the request
@@ -292,56 +321,160 @@ needed to fix it:
   POST /users · 1ms
   [1] email: Invalid email address
       value: "nope"
-      …
 ```
 
 | Category | Headline | Details |
 | --- | --- | --- |
-| `server_error` | `server error (HTTP 5xx): the API failed while handling the request` | response body, request id |
+| `server_error` | `server error (HTTP 5xx): the API failed while handling the request` | response body (HTML `<title>` when HTML), request id |
 | `client_error` | `request rejected (HTTP 4xx): …` with a hint for 401/403, 404 and 429 | response body, request id |
-| `input_validation` | `input validation failed: the caller's body doesn't match reqBodySchema (nothing was sent)` | each issue with path and value |
-| `output_validation` | `output validation failed: the response doesn't match resSchema` (or `…is not valid JSON`) | each issue with path and value, fix hint |
-| `response_rejected` | `response rejected by checkResponse: …` | response preview |
-| `network` / `timeout` / `aborted` / `config` / `action` | what happened | cause for actions |
+| `input_validation` | `input validation failed: the caller's body doesn't match reqBodySchema (nothing was sent)` | each issue with path and redacted value |
+| `output_validation` | `output validation failed: …` (detects invalid JSON, `resFormatter` throws, HTML pages, and JSON sent as `text/plain`) | grouped issues with sibling keys & hints, status, content-type, raw response preview |
+| `response_rejected` | `response rejected: …` | status, request id, redacted response preview |
+| `network` / `timeout` / `aborted` / `config` / `action` | what happened (including `ECONNREFUSED` / `ENOTFOUND` on network errors) | cause for actions |
 
 The attributes are flat and primitive (`category`, `endpoint`, `method`,
-`url`, `status`, `attempt`, `maxRetries`, `elapsedMs`, `requestId`,
-`issueCount`, `issues`, `target`, `timeoutMs`), so structured loggers can
-filter on them. Every `ApiError` also has `error.category`, and
-`describeApiError(error)` / `apiErrorLogAttributes(error)` are exported for
-your own error handlers.
+`url`, `status`, `contentType`, `attempt`, `maxRetries`, `elapsedMs`,
+`requestId`, `networkCode`, `issueCount`, `issues`, `target`, `timeoutMs`), so
+structured loggers can filter on them. Every `ApiError` also has
+`error.category`, and `describeApiError(error)` / `apiErrorLogAttributes(error)`
+are exported for your own error handlers.
 
-Logs never contain credentials. Sensitive headers and body keys are redacted
-(see `redact`), and so are sensitive query parameters in URLs and error
-messages. Debug logs (`API request`) only include the endpoint, method,
-redacted URL and attempt number.
+Logs never contain credentials. Sensitive headers, nested body keys, validation
+values, `set-cookie` response headers, and sensitive query parameters are
+redacted automatically (see `redact`). Debug logs (`API request`) only include
+the endpoint, method, redacted URL and attempt number.
 
-### Rejecting 200 responses
+### Envelopes and Rejecting 200 Responses
 
-Some APIs return HTTP 200 with an error envelope (Cloudflare:
-`{ success: false, errors }`). `checkResponse` runs after `resSchema`
-validation on every attempt; anything it throws becomes an `ApiResponseError`
-carrying the request context and the response `data`, and goes through
-redaction and `onError` like any other error. It is not retried by default,
-but a custom `shouldRetry` can opt in.
+Many APIs wrap every response in an envelope (`{ success: true, result: T,
+errors: [] }`) and return HTTP 200 even on failure (`{ success: false, result:
+null, errors: [...] }`).
+
+Use **`unwrapResponse`** on `createApiClient` to check the envelope and extract
+the payload **before** `resSchema` runs. Error envelopes become
+`ApiResponseError` instead of failing `resSchema` on `result: null`, and every
+endpoint can keep a clean `resSchema: User`:
+
+```ts
+const api = createApiClient({
+	baseUrl: 'https://api.example.com',
+	unwrapResponse: (raw) => {
+		const body = raw as {
+			success?: boolean
+			result?: unknown
+			errors?: { message: string }[]
+		}
+		if (body && body.success === false) {
+			throw new Error(body.errors?.map((e) => e.message).join(', '))
+		}
+		return body?.result
+	},
+	endpoints: { usersGet } // resSchema is just User, not Envelope(User)
+})
+```
+
+An endpoint without an envelope sets `unwrapResponse: false` (or its own
+function).
+
+For checks that need the **parsed** `resSchema` output, use **`checkResponse`**,
+which runs after `resSchema` validation on every attempt. Anything thrown by
+`unwrapResponse` or `checkResponse` becomes an `ApiResponseError` carrying the
+request context, `status`, `requestId` and `data`. Neither is retried by
+default; a custom `shouldRetry` can opt in:
 
 ```ts
 const api = createApiClient({
 	...config,
-	checkResponse: (data) => {
-		const body = data as { success: boolean; errors?: { message: string }[] }
-		if (!body.success) {
-			throw new Error(body.errors?.map((e) => e.message).join(', '))
-		}
-	},
 	shouldRetry: (ctx) =>
 		isApiResponseError(ctx.error) || defaultShouldRetry(ctx)
 })
 ```
 
-An endpoint whose response has no envelope sets its own `checkResponse`,
-which replaces the client's, or `checkResponse: false` to skip it. With
-`defineEndpoint`, its `data` is the parsed `resSchema` output.
+## Exploring Undocumented APIs
+
+`hanzio/api-wrapper/dev` helps you build a wrapper against an API without an
+OpenAPI spec or complete docs. Keep it out of production code.
+
+Start with `createApiProbe`. It calls routes by path without any endpoint
+definitions, never retries, and refuses `POST`, `PUT`, `PATCH` and `DELETE`
+unless you pass `allowMutations: true`. HTTP errors come back as
+`{ ok: false, status, error }` instead of throwing, so one failing route
+doesn't stop the run.
+
+```ts
+import { createApiProbe } from 'hanzio/api-wrapper/dev'
+
+const probe = createApiProbe({
+	baseUrl: 'https://api.erp.example',
+	headers: { Authorization: `Bearer ${token}` }
+})
+
+const list = await probe.get('/v1/orders', { query: { limit: 5 } })
+await probe.get('/v1/orders/:id', { params: { id: 'ord_123' } })
+
+console.log(probe.report())
+console.log(JSON.stringify(probe.inspector.suggestFixture('ordersList'), null, 2))
+```
+
+`probe.report()` prints one redacted section per route. Each section shows the
+status counts, notable response headers (`Link`, `Location`, rate limits,
+totals), any detected envelope and pagination fields, and failures with a body
+preview. It ends with a `defineEndpoint` stub named after the route
+(`ordersList`, `ordersGet`, `ordersCreate`). The stub adds comments that say
+what the samples showed:
+
+```txt
+### ordersList · GET /v1/orders
+1 call · 200 · application/json · 1 sample merged
+headers: link: <https://api.erp.example/v1/orders?cursor=abc>; rel="next" · x-ratelimit-remaining: 98
+envelope: data (array) + meta → client unwrapResponse, or model the wrapper in resSchema
+pagination: meta.next_cursor, meta.has_more, Link rel="next" header → paginate(...)
+
+export const ordersList = defineEndpoint({
+	method: 'GET',
+	path: '/v1/orders',
+	reqQuerySchema: z.object({
+		limit: z.number()
+	}),
+	resSchema: z.object({
+		data: z.array(
+			z.object({
+				status: z.string(), // values: "open", "closed"
+				total: z.string(), // numeric string, e.g. "149.50"
+				created_at: z.string(), // ISO datetime, e.g. "2026-11-28T14:22:00Z"
+				note: z.unknown().nullable() // only null observed
+			})
+		),
+		...
+```
+
+The comments never print values of sensitive keys such as `token` or
+`password`. `suggestFixture` redacts those keys too, but it keeps other
+personal data, so anonymize a fixture before you commit it.
+
+Once the endpoints exist, add `inspectMiddleware` to the real client while you
+develop. It logs each redacted request, lists `unmodeled keys` that the server
+sent and your `resSchema` stripped, and has the same `report`,
+`suggestEndpoint`, `suggestSchema` and `suggestFixture` helpers:
+
+```ts
+import { inspectMiddleware } from 'hanzio/api-wrapper/dev'
+
+const inspector = inspectMiddleware({ curl: true })
+const api = createApiClient({ ...config, use: [inspector] })
+
+await api.ordersList()
+console.log(inspector.report('ordersList'))
+```
+
+`inferZodSchema` and `inferZodSchemaFromSamples` turn pasted JSON into schema
+code. They merge samples and array items into `.optional()`, `.nullable()`,
+`.nullish()` and `z.union([...])`, and turn objects keyed by ids or dates into
+`z.record(...)`. Pass `{ comments: true }` for the field hints.
+
+```ts
+inferZodSchema([{ id: 1, note: null }, { id: 2, note: 'rush', tag: 'vip' }])
+```
 
 ## Testing
 
@@ -396,15 +529,15 @@ for await (const res of paginate(
 	for (const event of res.data.items) handle(event)
 }
 
-// Page numbers, collected into one array
+// Page numbers, collected into one array (`initialCursor` infers `page: number`)
 const pages = await Array.fromAsync(
 	paginate(
-		(page: number = 1) => api.usersList({ reqQuery: { page } }),
+		(page) => api.usersList({ reqQuery: { page } }),
 		(res) =>
 			res.data.current_page < res.data.last_page
 				? res.data.current_page + 1
 				: null,
-		{ maxPages: 50 }
+		{ initialCursor: 1, maxPages: 50 }
 	)
 )
 const users = pages.flatMap((res) => res.data.data)
@@ -431,14 +564,14 @@ type ApiErrorContext = {
 
 | Class | Thrown when |
 | --- | --- |
-| `HttpResponseError` | Response status >= 400. Exposes `status`, `body`, `bodyJson` (auto-parsed), `responseHeaders`, `requestId` (from `x-request-id`/`x-correlation-id`). |
-| `ResponseValidationError` | Response failed `resSchema` validation, or `application/json` body wasn't valid JSON. Exposes `issues: FormattedZodIssue[]`, `rawResponse`. |
+| `HttpResponseError` | Response status >= 400. Exposes `status`, `body`, `bodyJson` (auto-parsed), `parseBody(schema)` (typed, non-throwing), `responseHeaders`, `contentType`, `requestId`. |
+| `ResponseValidationError` | Response failed `resSchema`, wasn't valid JSON (`invalidJson`), or `resFormatter` threw (`formatterFailed`). Exposes `issues: FormattedZodIssue[]`, `rawResponse`, `status`, `contentType`, `responseHeaders`, `requestId`. |
 | `RequestValidationError` | Caller-supplied `reqBody`/`reqQuery`/`reqParams`/`reqHeaders` failed schema validation. Exposes `target`, `issues`, `rawInput`. |
 | `RequestTimeoutError` | Internal `timeoutMs` exceeded. Exposes `timeoutMs`. |
 | `RequestAbortedError` | The caller's `signal` aborted the request or the wait before a retry. |
-| `NetworkError` | `fetch` itself threw (DNS, TCP, etc.). |
-| `ConfigError` | Misconfiguration: unknown endpoint, missing base URL, missing path parameter, invalid action input, or plain-object body without JSON content type. |
-| `ApiResponseError` | `checkResponse` rejected a response that passed validation. Exposes `data`; the original throw is the `cause`. |
+| `NetworkError` | `fetch` itself threw (DNS, TCP, TLS, etc.). Exposes `code` (e.g. `ECONNREFUSED`, `ENOTFOUND`) when available on `cause`. |
+| `ConfigError` | Misconfiguration: empty/unknown base URL, unknown endpoint, missing path parameter, `GET`/`HEAD` with `reqBodySchema`, invalid action input, or plain-object body without JSON content type. |
+| `ApiResponseError` | `unwrapResponse` or `checkResponse` rejected a response. Exposes `data`, `status`, `responseHeaders`, `requestId`; the original throw is the `cause`. |
 | `ActionError` | A composite action handler threw a non-`ApiError`. Wraps the original cause. `ApiError` subclasses thrown inside actions propagate unchanged. |
 
 Type guards are exported for all of them: `isApiError`, `isHttpResponseError`,
@@ -500,8 +633,11 @@ import {
 try {
 	await api.usersGet({ reqParams: { userId: 'u1' } })
 } catch (err) {
-	if (isHttpResponseError(err)) {
-		if (err.status === 404) return null
+	if (isHttpResponseError(err, 404)) return null
+	if (isHttpResponseError(err, [400, 422])) {
+		const problem = err.parseBody(ValidationProblemSchema)
+		console.error(err.status, problem ?? err.bodyJson, err.requestId)
+	} else if (isHttpResponseError(err)) {
 		console.error(err.status, err.bodyJson, err.requestId, err.context)
 	} else if (isResponseValidationError(err)) {
 		console.error('Schema drift:', err.issues, err.context)
@@ -589,7 +725,7 @@ defineAction({
 | Field | Description |
 | --- | --- |
 | `input` | The caller input: parsed by the `input` schema, or typed via the generic on `defineAction`. |
-| `api` | The full client, with endpoints and other actions. Calls inside the handler benefit from the same hooks/retries/errors as direct calls. |
+| `api` | The client's typed endpoints (compose shared logic as regular helper functions when multiple actions need it). Calls inside the handler benefit from the same hooks/retries/errors as direct calls. |
 | `signal` | Caller's `AbortSignal`. Forward it into inner `api.endpoint({ signal })` calls to make cancellation work. |
 | `meta` | Arbitrary metadata passed by the caller. |
 | `logger` | Same logger as the client. |
@@ -617,10 +753,10 @@ so login isn't fired twice.
 
 ```ts
 createApiClient({
-	baseApiUrls: { default: 'https://api.example.com' },
+	baseUrl: 'https://api.example.com',
 	endpoints: { login, usersGet },
 	actions: ({ defineAction }) => ({
-		usersGet: defineAction<{ id: number }>()({
+		getUserAuthed: defineAction<{ id: number }>()({
 			handler: async ({ input, api, cache, signal }) => {
 				const token = await cache(
 					'authToken',
@@ -676,6 +812,7 @@ of them. It needs `node:crypto` (Bun, Node, Deno, or Workers with
 `nodejs_compat`), so it is not part of `hanzio/api-wrapper`.
 
 ```ts
+import { createApiClient, defaultShouldRetry } from 'hanzio/api-wrapper'
 import { ConnectionAuthCache } from 'hanzio/api-wrapper/connection-auth'
 
 const authCache = new ConnectionAuthCache() // keeps at most 1,000 connections
@@ -688,20 +825,27 @@ export function createShopClient(connection: { id: string; apiKey: string; secre
 		exchange: () => login(connection) // resolves { token, expiresAt }
 	})
 
-	return {
-		async get(path: string, signal?: AbortSignal) {
-			for (let attempt = 0; ; attempt++) {
-				const current = await auth.get({ signal })
-				const response = await fetch(`https://shop.example.com${path}`, {
-					headers: { authorization: `Bearer ${current.token}` },
-					signal
-				})
-				// One retry with a new login when the token was refused.
-				if (response.status !== 401 || attempt > 0) return response
-				auth.reject(current)
+	return createApiClient({
+		name: 'shop',
+		baseUrl: 'https://shop.example.com',
+		defaultHeaders: async ({ signal }) => ({
+			Authorization: `Bearer ${(await auth.get({ signal })).token}`
+		}),
+		shouldRetry: (ctx) =>
+			(ctx.response?.status === 401 && ctx.retryCount === 0) ||
+			defaultShouldRetry(ctx),
+		onRetry: async (ctx) => {
+			if (ctx.response?.status !== 401) return
+			const refused = ctx.headers.Authorization?.replace(/^Bearer /i, '')
+			if (refused) auth.reject(refused)
+			const fresh = await auth.get({ signal: ctx.signal })
+			return {
+				headers: { ...ctx.headers, Authorization: `Bearer ${fresh.token}` },
+				delayMs: 0
 			}
-		}
-	}
+		},
+		endpoints
+	})
 }
 ```
 
@@ -729,11 +873,16 @@ runs these races against your client.
 | `reqParamsSchema` | No | Zod schema for path parameters. |
 | `reqQuerySchema` | No | Zod schema for query parameters. |
 | `reqHeadersSchema` | No | Zod schema for request-specific headers. |
-| `reqBodyFormat` | No | `json` or `form-data`. Object and array bodies default to JSON when no `Content-Type` is set. |
-| `baseApiUrl` | No | Key for a non-default base URL. |
+| `reqBodyFormat` | No | `json`, `form-data`, or `urlencoded`. Object and array bodies default to JSON when no `Content-Type` is set. |
+| `responseFormat` | No | `auto` (default), `json`, `text`, `blob`, or `arrayBuffer`. Overrides the client's `responseFormat`. |
+| `baseApiUrl` | No | Key in `baseApiUrls` for a non-default base URL (checked at compile time and client creation time). |
 | `defaultHeaders` | No | Endpoint-specific headers. |
-| `resFormatter` | No | `(data, headers) => …` transforms the response before validation. `headers` is keyed by lowercase name. |
-| `checkResponse` | No | Replaces the client's `checkResponse` for this endpoint; `false` skips it. |
+| `timeoutMs` | No | Per-endpoint timeout override in ms (overridden by per-call `timeoutMs`). |
+| `retries` | No | Per-endpoint retry count override (overridden by per-call `retries`). |
+| `idempotent` | No | Set `true` on POST/PATCH endpoints safe to retry on 5xx/timeouts. |
+| `unwrapResponse` | No | Replaces the client's `unwrapResponse` (before `resFormatter`/`resSchema`); `false` skips it. |
+| `resFormatter` | No | `(data, headers) => …` transforms the response before validation (sync or async). `headers` is keyed by lowercase name. |
+| `checkResponse` | No | Replaces the client's `checkResponse` (after `resSchema`); `false` skips it. |
 | `reqDefaultQueryParams` | No | Default query parameters, overridden per key by `reqQuery`. |
 | `doNotEncodeQueryParams` | No | Skip URL encoding for query params. |
 

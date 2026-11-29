@@ -9,6 +9,18 @@ const CANONICAL_HEADER_NAMES: Record<string, string> = {
 	'x-correlation-id': 'X-Correlation-Id'
 }
 
+const REQUEST_ID_HEADERS = [
+	'x-request-id',
+	'x-correlation-id',
+	'request-id',
+	'cf-ray',
+	'x-amzn-requestid',
+	'x-trace-id'
+] as const
+
+// Matches application/json, text/json and RFC 6839 +json subtypes (e.g. application/vnd.api+json).
+const JSON_CONTENT_TYPE_RE = /\b(?:application|text)\/(?:[\w.+-]+\+)?json\b/i
+
 /**
  * Normalize headers to canonical case so lookups are deterministic. Later
  * occurrences of the same header (case-insensitive) win.
@@ -44,9 +56,19 @@ export function getHeader(
 	return undefined
 }
 
+export function extractRequestId(
+	headers: Record<string, string>
+): string | undefined {
+	for (const name of REQUEST_ID_HEADERS) {
+		const value = getHeader(headers, name)
+		if (value) return value
+	}
+	return undefined
+}
+
 export function hasJsonContentType(headers: Record<string, string>): boolean {
 	const ct = getHeader(headers, 'content-type') ?? ''
-	return ct.includes('application/json')
+	return JSON_CONTENT_TYPE_RE.test(ct)
 }
 
 export function buildFetchBody(
@@ -55,7 +77,13 @@ export function buildFetchBody(
 	configError?: (msg: string) => ConfigError
 ): RequestInit['body'] {
 	if (body === undefined || body === null) return undefined
-	if (body instanceof FormData || body instanceof Blob) return body
+	if (
+		body instanceof FormData ||
+		body instanceof Blob ||
+		body instanceof URLSearchParams
+	) {
+		return body
+	}
 	if (hasJsonContentType(headers)) return JSON.stringify(body)
 	const isJsonLike =
 		Array.isArray(body) ||

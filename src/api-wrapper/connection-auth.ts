@@ -134,8 +134,13 @@ export class ConnectionAuthCache {
 
 		return {
 			get,
-			reject(token: ConnectionAuthToken) {
-				if (state.token === token) state.token = undefined
+			reject(token: ConnectionAuthToken | string) {
+				if (
+					state.token === token ||
+					(typeof token === 'string' && state.token?.token === token)
+				) {
+					state.token = undefined
+				}
 			}
 		}
 	}

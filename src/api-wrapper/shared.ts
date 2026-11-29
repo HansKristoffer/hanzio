@@ -9,7 +9,8 @@ export type HttpMethod =
 	| 'HEAD'
 	| 'OPTIONS'
 
-export type RequestBodyFormat = 'json' | 'form-data'
+export type RequestBodyFormat = 'json' | 'form-data' | 'urlencoded'
+export type ResponseFormat = 'auto' | 'json' | 'text' | 'blob' | 'arrayBuffer'
 export type BaseApiUrl = string | (() => string)
 export type PathParams = Record<string, string | number>
 /** Array values repeat the key (`a=1&a=2`); `null`/`undefined` are skipped. */

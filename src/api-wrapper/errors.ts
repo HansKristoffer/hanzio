@@ -1,5 +1,6 @@
-import type { ZodError } from 'zod'
-import { getHeader } from './headers'
+import type { z, ZodError } from 'zod'
+import { extractRequestId, getHeader } from './headers'
+import { isSensitivePath, redactHeaders, redactValue } from './redaction'
 import type { ApiErrorContext } from './shared'
 import {
 	formatZodIssues,
@@ -16,8 +17,8 @@ const MAX_BODY_PREVIEW = 500
  * - `server_error`: the API returned 5xx
  * - `client_error`: the API rejected the request (4xx: auth, params, body)
  * - `input_validation`: the caller's data failed a request schema; nothing was sent
- * - `output_validation`: the response wasn't JSON or didn't match `resSchema`
- * - `response_rejected`: `checkResponse` rejected a valid response
+ * - `output_validation`: the response wasn't JSON, `resFormatter` threw, or it didn't match `resSchema`
+ * - `response_rejected`: `unwrapResponse` or `checkResponse` rejected a response
  * - `network` / `timeout` / `aborted`: the request didn't complete
  * - `config`: the client or call is misconfigured
  * - `action`: a composite action handler threw
@@ -48,7 +49,10 @@ export class ApiError extends Error {
 		context: ApiErrorContext,
 		options?: { cause?: unknown }
 	) {
-		super(message)
+		super(
+			message,
+			options?.cause !== undefined ? { cause: options.cause } : undefined
+		)
 		this.name = 'ApiError'
 		this.context = context
 		this.cause = options?.cause
@@ -69,6 +73,7 @@ export class HttpResponseError extends ApiError {
 	public readonly body: string
 	public readonly bodyJson?: unknown
 	public readonly responseHeaders: Record<string, string>
+	public readonly contentType?: string
 	public readonly requestId?: string
 
 	constructor(
@@ -89,14 +94,23 @@ export class HttpResponseError extends ApiError {
 		this.status = status
 		this.body = body
 		this.responseHeaders = responseHeaders
-		this.requestId =
-			getHeader(responseHeaders, 'x-request-id') ??
-			getHeader(responseHeaders, 'x-correlation-id')
+		this.contentType = getHeader(responseHeaders, 'content-type')
+		this.requestId = extractRequestId(responseHeaders)
 		this.bodyJson = tryParseJson(body)
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'server_error' | 'client_error' {
 		return this.status >= 500 ? 'server_error' : 'client_error'
+	}
+
+	/**
+	 * Validates `bodyJson` against a Zod schema and returns the parsed output,
+	 * or `undefined` if the body wasn't JSON or didn't match. Never throws.
+	 */
+	parseBody<T extends z.ZodType>(schema: T): z.output<T> | undefined {
+		if (this.bodyJson === undefined) return undefined
+		const parsed = schema.safeParse(this.bodyJson)
+		return parsed.success ? parsed.data : undefined
 	}
 
 	override toJSON(): Record<string, unknown> {
@@ -105,10 +119,19 @@ export class HttpResponseError extends ApiError {
 			status: this.status,
 			body: this.body,
 			bodyJson: this.bodyJson,
+			contentType: this.contentType,
 			requestId: this.requestId,
-			responseHeaders: this.responseHeaders
+			responseHeaders: redactHeaders(this.responseHeaders)
 		}
 	}
+}
+
+export type ResponseValidationErrorOptions = {
+	invalidJson?: boolean
+	formatterFailed?: boolean
+	status?: number
+	responseHeaders?: Record<string, string>
+	cause?: unknown
 }
 
 export class ResponseValidationError extends ApiError {
@@ -118,22 +141,49 @@ export class ResponseValidationError extends ApiError {
 	public readonly validationIssues: string
 	/** True when the body wasn't valid JSON (rather than failing `resSchema`). */
 	public readonly invalidJson: boolean
+	/** True when `resFormatter` threw before `resSchema` ran. */
+	public readonly formatterFailed: boolean
+	public readonly status?: number
+	public readonly responseHeaders?: Record<string, string>
+	public readonly contentType?: string
+	public readonly requestId?: string
 
 	constructor(
 		zodError: ZodError,
 		rawResponse: unknown,
 		context: ApiErrorContext,
-		options: { invalidJson?: boolean } = {}
+		options: ResponseValidationErrorOptions = {}
 	) {
-		const issues = formatZodIssues(zodError, rawResponse)
+		const issues = formatZodIssues(zodError, rawResponse, {
+			mode: 'response',
+			redactPath: (path) => isSensitivePath(path)
+		})
 		const summary = renderIssueSummary(issues)
-		super(
-			`Response validation failed (${context.method} ${context.url}):\n${summary}`,
-			context,
-			{ cause: zodError }
-		)
+		const contentType = options.responseHeaders
+			? getHeader(options.responseHeaders, 'content-type')
+			: undefined
+		const shortContentType = contentType?.split(';', 1)[0]?.trim()
+		const statusLabel = [
+			options.status !== undefined ? `HTTP ${options.status}` : undefined,
+			shortContentType
+		]
+			.filter(Boolean)
+			.join(' ')
+		const location = statusLabel
+			? `${context.method} ${context.url} · ${statusLabel}`
+			: `${context.method} ${context.url}`
+		super(`Response validation failed (${location}):\n${summary}`, context, {
+			cause: options.cause ?? zodError
+		})
 		this.name = 'ResponseValidationError'
 		this.invalidJson = options.invalidJson ?? false
+		this.formatterFailed = options.formatterFailed ?? false
+		this.status = options.status
+		this.responseHeaders = options.responseHeaders
+		this.contentType = contentType
+		this.requestId = options.responseHeaders
+			? extractRequestId(options.responseHeaders)
+			: undefined
 		this.zodError = zodError
 		this.rawResponse = rawResponse
 		this.issues = issues
@@ -142,7 +192,7 @@ export class ResponseValidationError extends ApiError {
 			.join('; ')
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'output_validation' {
 		return 'output_validation'
 	}
 
@@ -150,9 +200,13 @@ export class ResponseValidationError extends ApiError {
 		return {
 			...super.toJSON(),
 			invalidJson: this.invalidJson,
+			formatterFailed: this.formatterFailed,
+			status: this.status,
+			contentType: this.contentType,
+			requestId: this.requestId,
 			issues: this.issues,
 			validationIssues: this.validationIssues,
-			rawResponsePreview: previewValue(this.rawResponse, 1000)
+			rawResponsePreview: previewValue(redactValue(this.rawResponse), 1000)
 		}
 	}
 }
@@ -178,7 +232,10 @@ export class RequestValidationError extends ApiError {
 		rawInput: unknown,
 		context: ApiErrorContext
 	) {
-		const issues = formatZodIssues(zodError, rawInput)
+		const issues = formatZodIssues(zodError, rawInput, {
+			mode: 'request',
+			redactPath: (path) => isSensitivePath(path, target)
+		})
 		const summary = renderIssueSummary(issues)
 		super(
 			`Request ${target} validation failed (${context.method} ${context.url}):\n${summary}`,
@@ -195,7 +252,7 @@ export class RequestValidationError extends ApiError {
 			.join('; ')
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'input_validation' {
 		return 'input_validation'
 	}
 
@@ -221,19 +278,71 @@ export class RequestTimeoutError extends ApiError {
 		this.timeoutMs = timeoutMs
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'timeout' {
 		return 'timeout'
 	}
 }
 
+function readNetworkCause(cause: unknown): {
+	code?: string
+	detail?: string
+} {
+	if (typeof cause !== 'object' || cause === null) return {}
+	const rec = cause as { code?: unknown; message?: unknown; cause?: unknown }
+	const nested =
+		typeof rec.cause === 'object' && rec.cause !== null
+			? (rec.cause as { code?: unknown; message?: unknown })
+			: undefined
+	const rawCode =
+		typeof rec.code === 'string'
+			? rec.code
+			: typeof nested?.code === 'string'
+				? nested.code
+				: undefined
+	const code =
+		rawCode && /^[A-Za-z0-9_]{1,60}$/.test(rawCode) ? rawCode : undefined
+	const detail =
+		typeof nested?.message === 'string' && nested.message
+			? nested.message
+			: typeof rec.message === 'string' && rec.message
+				? rec.message
+				: undefined
+	return { code, detail }
+}
+
 export class NetworkError extends ApiError {
+	/** Low-level network error code when available (e.g. `ECONNREFUSED`, `ENOTFOUND`). */
+	public readonly code?: string
+
 	constructor(message: string, context: ApiErrorContext, cause?: unknown) {
-		super(message, context, { cause })
+		const { code, detail } = readNetworkCause(cause)
+		let fullMessage = message
+		if (code && !fullMessage.includes(code)) {
+			fullMessage =
+				detail && detail !== message && !detail.includes(message)
+					? `${message} (${code}: ${detail})`
+					: `${message} (${code})`
+		} else if (
+			message === 'fetch failed' &&
+			detail &&
+			detail !== 'fetch failed'
+		) {
+			fullMessage = `${message} (${detail})`
+		}
+		super(fullMessage, context, { cause })
 		this.name = 'NetworkError'
+		this.code = code
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'network' {
 		return 'network'
+	}
+
+	override toJSON(): Record<string, unknown> {
+		return {
+			...super.toJSON(),
+			...(this.code ? { code: this.code } : {})
+		}
 	}
 }
 
@@ -245,7 +354,7 @@ export class RequestAbortedError extends ApiError {
 		this.name = 'RequestAbortedError'
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'aborted' {
 		return 'aborted'
 	}
 }
@@ -256,37 +365,53 @@ export class ConfigError extends ApiError {
 		this.name = 'ConfigError'
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'config' {
 		return 'config'
 	}
 }
 
+export type ApiResponseErrorOptions = {
+	status?: number
+	responseHeaders?: Record<string, string>
+}
+
 /**
- * Thrown when the client's `checkResponse` rejects a response that passed
- * schema validation (e.g. HTTP 200 with `{ success: false }`).
+ * Thrown when `unwrapResponse` or `checkResponse` rejects a response
+ * (e.g. HTTP 200 with `{ success: false }`).
  */
 export class ApiResponseError extends ApiError {
 	public readonly data: unknown
+	public readonly status?: number
+	public readonly responseHeaders?: Record<string, string>
+	public readonly requestId?: string
 
 	constructor(
 		message: string,
 		data: unknown,
 		context: ApiErrorContext,
-		cause?: unknown
+		cause?: unknown,
+		options: ApiResponseErrorOptions = {}
 	) {
 		super(message, context, { cause })
 		this.name = 'ApiResponseError'
 		this.data = data
+		this.status = options.status
+		this.responseHeaders = options.responseHeaders
+		this.requestId = options.responseHeaders
+			? extractRequestId(options.responseHeaders)
+			: undefined
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'response_rejected' {
 		return 'response_rejected'
 	}
 
 	override toJSON(): Record<string, unknown> {
 		return {
 			...super.toJSON(),
-			dataPreview: previewValue(this.data, 1000)
+			status: this.status,
+			requestId: this.requestId,
+			dataPreview: previewValue(redactValue(this.data), 1000)
 		}
 	}
 }
@@ -297,14 +422,45 @@ export class ActionError extends ApiError {
 		this.name = 'ActionError'
 	}
 
-	override get category(): ApiErrorCategory {
+	override get category(): 'action' {
 		return 'action'
 	}
 }
 
+/**
+ * Discriminated union of all concrete `ApiError` subclasses thrown by the
+ * client. Narrow on `error.category` (e.g. `if (error.category === 'client_error') error.status`).
+ */
+export type ApiClientError =
+	| HttpResponseError
+	| ResponseValidationError
+	| RequestValidationError
+	| RequestTimeoutError
+	| NetworkError
+	| RequestAbortedError
+	| ConfigError
+	| ApiResponseError
+	| ActionError
+
 export const isApiError = (e: unknown): e is ApiError => e instanceof ApiError
-export const isHttpResponseError = (e: unknown): e is HttpResponseError =>
-	e instanceof HttpResponseError
+
+/**
+ * Type guard for `HttpResponseError`. Pass a status code or list of status
+ * codes to narrow `error.status` to those literals in one check.
+ */
+export function isHttpResponseError(e: unknown): e is HttpResponseError
+export function isHttpResponseError<const S extends number>(
+	e: unknown,
+	status: S | readonly S[]
+): e is HttpResponseError & { readonly status: S }
+export function isHttpResponseError(
+	e: unknown,
+	status?: number | readonly number[]
+): e is HttpResponseError {
+	if (!(e instanceof HttpResponseError)) return false
+	if (status === undefined) return true
+	return Array.isArray(status) ? status.includes(e.status) : e.status === status
+}
 export const isResponseValidationError = (
 	e: unknown
 ): e is ResponseValidationError => e instanceof ResponseValidationError

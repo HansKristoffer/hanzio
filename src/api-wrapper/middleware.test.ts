@@ -340,6 +340,117 @@ describe('checkResponse', () => {
 	})
 })
 
+describe('unwrapResponse', () => {
+	test('unwraps envelopes before resSchema and turns HTTP-200 error envelopes into ApiResponseError', async () => {
+		const fetch = createMockFetch([
+			jsonResponse({ success: true, result: { id: 'u1' }, errors: [] }),
+			jsonResponse(
+				{
+					success: false,
+					result: null,
+					errors: [{ message: 'Invalid token' }]
+				},
+				{ headers: { 'x-request-id': 'req-env-1' } }
+			),
+			jsonResponse({ raw: true })
+		])
+
+		const api = createApiClient({
+			name: 'cf',
+			baseUrl: 'https://api.test',
+			fetch,
+			unwrapResponse: (raw) => {
+				const body = raw as {
+					success?: boolean
+					result?: unknown
+					errors?: { message: string }[]
+				}
+				if (body && body.success === false) {
+					throw new Error(
+						body.errors?.map((e) => e.message).join(', ') || 'API error'
+					)
+				}
+				return body?.result
+			},
+			endpoints: {
+				getUser: defineEndpoint({
+					method: 'GET',
+					path: '/users/1',
+					resSchema: z.object({ id: z.string() })
+				}),
+				plain: defineEndpoint({
+					method: 'GET',
+					path: '/plain',
+					unwrapResponse: false,
+					resSchema: z.object({ raw: z.boolean() })
+				})
+			}
+		})
+
+		expect((await api.getUser()).data).toEqual({ id: 'u1' })
+
+		const err = await api.getUser().catch((e: unknown) => e)
+		expect(isApiResponseError(err)).toBe(true)
+		expect((err as ApiResponseError).message).toBe('Invalid token')
+		expect((err as ApiResponseError).status).toBe(200)
+		expect((err as ApiResponseError).requestId).toBe('req-env-1')
+
+		expect((await api.plain()).data).toEqual({ raw: true })
+	})
+
+	test('onResponse hook throws are not retried', async () => {
+		let calls = 0
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 3,
+			retryDelayMs: 0,
+			fetch: createMockFetch(() => {
+				calls++
+				return jsonResponse({ id: '1' })
+			}),
+			onResponse: () => {
+				throw new TypeError('bug in onResponse')
+			},
+			endpoints: { getUser }
+		})
+
+		await expect(api.getUser({ reqParams: { id: '1' } })).rejects.toThrow(
+			'bug in onResponse'
+		)
+		expect(calls).toBe(1)
+	})
+
+	test('onRequest header/body replacements are reflected in error context', async () => {
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			fetch: createMockFetch(() => jsonResponse({ err: 1 }, { status: 400 })),
+			onRequest: ({ headers }) => ({
+				headers: { ...headers, 'X-Added': 'yes' },
+				body: { replaced: true }
+			}),
+			endpoints: {
+				send: defineEndpoint({
+					method: 'POST',
+					path: '/send',
+					reqBodySchema: z.object({ orig: z.boolean() }),
+					resSchema: z.object({})
+				})
+			}
+		})
+
+		const err = await api
+			.send({ reqBody: { orig: true } })
+			.catch((e: unknown) => e)
+		expect((err as HttpResponseError).context.requestHeaders?.['X-Added']).toBe(
+			'yes'
+		)
+		expect((err as HttpResponseError).context.requestBody).toEqual({
+			replaced: true
+		})
+	})
+})
+
 describe('result in headers', () => {
 	test('resFormatter reads headers and the response exposes them', async () => {
 		const tusUploadPost = defineEndpoint({

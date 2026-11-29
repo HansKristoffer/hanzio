@@ -42,6 +42,7 @@ subpath export:
 | `hanzio/zod` | Branded IDs, JSON schemas, schema introspection and defaults, schema-to-type rendering, min/max filters |
 | `hanzio/api-wrapper` | Typed HTTP clients ([docs](src/api-wrapper/README.md)) |
 | `hanzio/api-wrapper/testing` | `createMockFetch` / `jsonResponse` for testing API clients |
+| `hanzio/api-wrapper/dev` | `createApiProbe`, `inspectMiddleware` and `inferZodSchema` for exploring undocumented APIs ([docs](src/api-wrapper/README.md#exploring-undocumented-apis)) |
 | `hanzio/api-wrapper/connection-auth` | One shared token exchange per connection for API clients; needs `node:crypto` ([docs](src/api-wrapper/README.md#sharing-a-login-across-clients)) |
 | `hanzio/jwt` | HS256/384/512 JWTs via Web Crypto ([docs](src/jwt/README.md)) |
 | `hanzio/sitemap` | Sitemap discovery and crawling ([docs](src/sitemap/README.md)) |

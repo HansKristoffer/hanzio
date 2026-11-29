@@ -1,6 +1,6 @@
 import type { z } from 'zod'
 import type { Result } from '../promise'
-import type { ApiError } from './errors'
+import type { ApiClientError, ApiError } from './errors'
 import type {
 	ApiErrorContext,
 	BaseApiUrl,
@@ -8,8 +8,25 @@ import type {
 	PathParams,
 	QueryParams,
 	RequestBodyFormat,
-	RequestMeta
+	RequestMeta,
+	ResponseFormat
 } from './shared'
+
+export type UnwrapResponseContext = {
+	endpoint: string
+	method: HttpMethod
+	url: string
+	httpStatus: number
+	/** Response headers keyed by lowercase name. */
+	headers: Record<string, string>
+	attempt: number
+	meta?: RequestMeta
+}
+
+export type UnwrapResponseFn = (
+	data: unknown,
+	context: UnwrapResponseContext
+) => unknown | Promise<unknown>
 
 export interface ApiEndpoint<
 	TReqBody extends z.ZodType | undefined = z.ZodType | undefined,
@@ -27,12 +44,23 @@ export interface ApiEndpoint<
 	resSchema: TResponse
 	baseApiUrl?: string
 	reqBodyFormat?: RequestBodyFormat
+	/** How to read the response body before `unwrapResponse`/`resFormatter`/`resSchema`. */
+	responseFormat?: ResponseFormat
 	defaultHeaders?: Record<string, string>
+	/** Per-endpoint timeout override in ms (overridden by per-call `timeoutMs`). */
+	timeoutMs?: number
+	/** Per-endpoint retry count override (overridden by per-call `retries`). */
+	retries?: number
+	/**
+	 * Replaces the client's `unwrapResponse` for this endpoint; `false` skips it.
+	 * Runs before `resFormatter` and `resSchema`.
+	 */
+	unwrapResponse?: UnwrapResponseFn | false
 	/** Reshapes the raw body before `resSchema` parses it, so it returns the schema's input type. */
 	resFormatter?: (
 		data: unknown,
 		headers: Record<string, string>
-	) => z.input<TResponse>
+	) => z.input<TResponse> | Promise<z.input<TResponse>>
 	reqDefaultQueryParams?: QueryParams
 	doNotEncodeQueryParams?: boolean
 	/**
@@ -79,7 +107,21 @@ export type RetryContext = {
 export type OnRetryContext = RetryContext & {
 	delayMs: number
 	nextAttempt: number
+	/** Outgoing request headers for the next attempt. */
+	headers: Record<string, string>
+	signal?: AbortSignal
+	meta?: RequestMeta
 }
+
+export type RetryInterceptorResult =
+	| {
+			/** Replaces outgoing headers for the next attempt (e.g. refreshed auth). */
+			headers?: Record<string, string>
+			/** Overrides the retry wait in ms (e.g. `0` for an immediate 401 refresh). */
+			delayMs?: number
+	  }
+	| void
+	| undefined
 
 export type RequestInterceptorResult =
 	| {
@@ -174,7 +216,11 @@ export type ActionOutput<A> = A extends ApiAction<any, infer O> ? O : never
 
 export type ActionArgs<A> = [ActionInput<A>] extends [undefined]
 	? [options?: ActionInvokeOptions]
-	: [input: ActionInput<A>, options?: ActionInvokeOptions]
+	: AcceptsEmptyObject<ActionInput<A>> extends true
+		? [input?: ActionInput<A>, options?: ActionInvokeOptions]
+		: AcceptsUndefined<ActionInput<A>> extends true
+			? [input?: ActionInput<A>, options?: ActionInvokeOptions]
+			: [input: ActionInput<A>, options?: ActionInvokeOptions]
 
 // Tail-recursive (accumulator) to stay under TypeScript's recursion limit.
 type CharsOf<
@@ -212,12 +258,49 @@ type EndpointPathParamNames<TEndpoint extends ApiEndpoint> = PathParamNames<
 	TEndpoint['path']
 >
 
+// `unknown extends T` guards `z.unknown()` / `z.any()` so they stay required.
+type AcceptsEmptyObject<T> = unknown extends T
+	? false
+	: Record<never, never> extends T
+		? true
+		: false
+
+type AcceptsUndefined<T> = unknown extends T
+	? false
+	: undefined extends T
+		? true
+		: false
+
+type IsRequiredObjectSchema<S> = S extends z.ZodType
+	? AcceptsEmptyObject<z.input<S>> extends true
+		? false
+		: AcceptsUndefined<z.input<S>> extends true
+			? false
+			: true
+	: false
+
+type IsRequiredBodySchema<S> = S extends z.ZodType
+	? AcceptsUndefined<z.input<S>> extends true
+		? false
+		: true
+	: false
+
 type SchemaInputKeys<TEndpoint extends ApiEndpoint> =
-	| (TEndpoint['reqBodySchema'] extends z.ZodType ? 'reqBody' : never)
-	| (TEndpoint['reqQuerySchema'] extends z.ZodType ? 'reqQuery' : never)
-	| (TEndpoint['reqHeadersSchema'] extends z.ZodType ? 'reqHeaders' : never)
+	| (IsRequiredBodySchema<TEndpoint['reqBodySchema']> extends true
+			? 'reqBody'
+			: never)
+	| (IsRequiredObjectSchema<TEndpoint['reqQuerySchema']> extends true
+			? 'reqQuery'
+			: never)
+	| (IsRequiredObjectSchema<TEndpoint['reqHeadersSchema']> extends true
+			? 'reqHeaders'
+			: never)
 	| (TEndpoint['reqParamsSchema'] extends z.ZodType
-			? 'reqParams'
+			? IsRequiredObjectSchema<TEndpoint['reqParamsSchema']> extends true
+				? 'reqParams'
+				: [EndpointPathParamNames<TEndpoint>] extends [never]
+					? never
+					: 'reqParams'
 			: [EndpointPathParamNames<TEndpoint>] extends [never]
 				? never
 				: 'reqParams')
@@ -241,6 +324,28 @@ type SchemaInputs<TEndpoint extends ApiEndpoint> = {
 		: Record<string, string>
 }
 
+type Prettify<T> = { [K in keyof T]: T[K] } & {}
+
+type HasStaticPathWithoutParams<TEndpoint extends ApiEndpoint> =
+	TEndpoint['reqParamsSchema'] extends z.ZodType
+		? false
+		: TEndpoint['path'] extends string
+			? string extends TEndpoint['path']
+				? false
+				: [EndpointPathParamNames<TEndpoint>] extends [never]
+					? true
+					: false
+			: false
+
+type DisallowedInputKeys<TEndpoint extends ApiEndpoint> =
+	| (TEndpoint['method'] extends 'GET' | 'HEAD' ? 'reqBody' : never)
+	| (HasStaticPathWithoutParams<TEndpoint> extends true ? 'reqParams' : never)
+
+type AllowedSchemaInputs<TEndpoint extends ApiEndpoint> = Omit<
+	SchemaInputs<TEndpoint>,
+	DisallowedInputKeys<TEndpoint>
+>
+
 type CommonRequestOptions = {
 	url?: string
 	signal?: AbortSignal
@@ -250,53 +355,72 @@ type CommonRequestOptions = {
 	meta?: RequestMeta
 }
 
-export type RequestInput<TEndpoint extends ApiEndpoint> = Pick<
-	SchemaInputs<TEndpoint>,
-	SchemaInputKeys<TEndpoint>
-> &
-	Partial<Omit<SchemaInputs<TEndpoint>, SchemaInputKeys<TEndpoint>>> &
-	CommonRequestOptions
+export type RequestInput<TEndpoint extends ApiEndpoint> = Prettify<
+	Pick<
+		AllowedSchemaInputs<TEndpoint>,
+		Extract<SchemaInputKeys<TEndpoint>, keyof AllowedSchemaInputs<TEndpoint>>
+	> &
+		Partial<Omit<AllowedSchemaInputs<TEndpoint>, SchemaInputKeys<TEndpoint>>> &
+		CommonRequestOptions
+>
 
 type RequestArgs<TEndpoint extends ApiEndpoint> =
-	SchemaInputKeys<TEndpoint> extends never
+	Extract<
+		SchemaInputKeys<TEndpoint>,
+		keyof AllowedSchemaInputs<TEndpoint>
+	> extends never
 		? [input?: RequestInput<TEndpoint>]
 		: [input: RequestInput<TEndpoint>]
 
 export type ApiClient<
 	T extends Record<string, ApiEndpoint>,
-	A extends Record<string, ApiAction> = Record<string, never>
+	A extends Record<string, ApiAction> = Record<never, never>
 > = {
-	request: {
-		<K extends keyof T>(
-			endpointKey: K,
-			...args: RequestArgs<T[K]>
-		): Promise<ApiWrapperResponse<EndpointResponse<T[K]>>>
-		<K extends keyof A>(
-			actionKey: K,
-			...args: ActionArgs<A[K]>
-		): Promise<ActionOutput<A[K]>>
-	}
+	request: [keyof A] extends [never]
+		? <K extends keyof T>(
+				endpointKey: K,
+				...args: RequestArgs<T[K]>
+			) => Promise<ApiWrapperResponse<EndpointResponse<T[K]>>>
+		: {
+				<K extends keyof T>(
+					endpointKey: K,
+					...args: RequestArgs<T[K]>
+				): Promise<ApiWrapperResponse<EndpointResponse<T[K]>>>
+				<K extends keyof A>(
+					actionKey: K,
+					...args: ActionArgs<A[K]>
+				): Promise<ActionOutput<A[K]>>
+			}
 	cache: ActionCache
 	/**
 	 * The same endpoints and actions, resolving to `Result` instead of throwing
-	 * `ApiError`s. Other errors (bugs in hooks or middleware) still throw.
+	 * `ApiError`s. Narrow on `result.error.category`. Other errors (bugs in
+	 * hooks or middleware) still throw.
 	 */
 	safe: {
 		[K in keyof T]: (
 			...args: RequestArgs<T[K]>
-		) => Promise<Result<ApiWrapperResponse<EndpointResponse<T[K]>>, ApiError>>
-	} & {
-		[K in keyof A]: (
-			...args: ActionArgs<A[K]>
-		) => Promise<Result<ActionOutput<A[K]>, ApiError>>
-	}
+		) => Promise<
+			Result<ApiWrapperResponse<EndpointResponse<T[K]>>, ApiClientError>
+		>
+	} & ([keyof A] extends [never]
+		? unknown
+		: {
+				[K in keyof A]: (
+					...args: ActionArgs<A[K]>
+				) => Promise<Result<ActionOutput<A[K]>, ApiClientError>>
+			})
 } & {
 	[K in keyof T]: (
 		...args: RequestArgs<T[K]>
 	) => Promise<ApiWrapperResponse<EndpointResponse<T[K]>>>
-} & {
-	[K in keyof A]: (...args: ActionArgs<A[K]>) => Promise<ActionOutput<A[K]>>
-}
+} & ([keyof A] extends [never]
+		? unknown
+		: {
+				[K in keyof A]: (
+					...args: ActionArgs<A[K]>
+				) => Promise<ActionOutput<A[K]>>
+			})
 
 /**
  * Any client, for helpers that accept whichever client they're given. Call
@@ -320,10 +444,18 @@ export type EndpointResponse<TEndpoint extends ApiEndpoint> = z.output<
 export type EndpointRequest<TEndpoint extends ApiEndpoint> =
 	RequestInput<TEndpoint>
 
+type ClientReservedKeys = 'request' | 'cache' | 'safe'
+
+/** Endpoint and action keys of a client (excludes `request`, `cache`, `safe`). */
+export type ClientMethodKey<TClient> = Exclude<
+	keyof TClient,
+	ClientReservedKeys
+>
+
 /** Response data of a client method: `InferResponse<typeof api, 'usersGet'>`. */
 export type InferResponse<
 	TClient,
-	K extends keyof TClient
+	K extends ClientMethodKey<TClient>
 > = TClient[K] extends (...args: never[]) => Promise<infer R>
 	? R extends ApiWrapperResponse<infer D>
 		? D
@@ -333,12 +465,18 @@ export type InferResponse<
 /** First argument of a client method: `InferRequest<typeof api, 'usersGet'>`. */
 export type InferRequest<
 	TClient,
-	K extends keyof TClient
-> = TClient[K] extends (...args: infer P) => unknown ? NonNullable<P[0]> : never
+	K extends ClientMethodKey<TClient>
+> = TClient[K] extends (...args: infer P) => unknown
+	? NonNullable<P[0]> extends infer I
+		? I extends Record<string, unknown>
+			? Prettify<I>
+			: I
+		: never
+	: never
 
 export type ActionsFactoryHelpers<
 	T extends Record<string, ApiEndpoint>,
-	A extends Record<string, ApiAction> = Record<string, never>
+	A extends Record<string, ApiAction> = Record<never, never>
 > = {
 	api: ApiClient<T, A>
 	defineAction: DefineAction<ApiClient<T, A>>
@@ -355,11 +493,20 @@ export type ApiMiddlewareContext = {
 	client?: string
 	/** The endpoint key, e.g. `usersGet`. */
 	endpoint: string
+	/** The endpoint's path template when it is a string (e.g. `'/users/:userId'`). */
+	path?: string
 	method: HttpMethod
 	/** Full URL including the query string. */
 	url: string
 	/** Outgoing headers. Mutate before `next()` to add headers (e.g. `traceparent`). */
 	headers: Record<string, string>
+	/** Outgoing request body before serialization, when present. */
+	body?: unknown
+	/**
+	 * Populated after parsing/unwrapping/formatting and before `resSchema` strips
+	 * unknown keys, for dev/inspection middleware.
+	 */
+	rawResponse?: unknown
 	meta?: RequestMeta
 }
 
@@ -382,20 +529,58 @@ export type CheckResponseContext = {
 	meta?: RequestMeta
 }
 
+export type DefaultHeadersContext = {
+	signal?: AbortSignal
+	meta?: RequestMeta
+}
+
 export type DefaultHeaders =
 	| Record<string, string>
-	| (() => Record<string, string> | Promise<Record<string, string>>)
+	| ((
+			context: DefaultHeadersContext
+	  ) => Record<string, string> | Promise<Record<string, string>>)
 
-export interface ApiClientConfig<
+/** Checks each endpoint's literal `baseApiUrl` against the client's configured keys. */
+export type ValidEndpointBaseUrls<
 	T extends Record<string, ApiEndpoint>,
-	A extends Record<string, ApiAction> = Record<string, never>
-> {
+	TAllowed extends string
+> = {
+	[K in keyof T]: T[K]['baseApiUrl'] extends infer B
+		? [B] extends [undefined]
+			? T[K]
+			: string extends B
+				? T[K]
+				: B extends TAllowed
+					? T[K]
+					: Omit<T[K], 'baseApiUrl'> & { baseApiUrl: TAllowed }
+		: T[K]
+}
+
+export type BaseUrlOptions<
+	TBaseUrls extends Record<string, BaseApiUrl> = Record<string, BaseApiUrl>
+> =
+	| {
+			/** Shorthand for `baseApiUrls: { default: baseUrl }` on single-host APIs. */
+			baseUrl: BaseApiUrl
+			baseApiUrls?: never
+			defaultBaseApiUrl?: never
+	  }
+	| {
+			baseUrl?: never
+			baseApiUrls: TBaseUrls
+			defaultBaseApiUrl?: NoInfer<keyof TBaseUrls & string>
+	  }
+
+type ApiClientCommonConfig<
+	T extends Record<string, ApiEndpoint>,
+	TBaseUrls extends Record<string, BaseApiUrl>
+> = {
 	name?: string
-	baseApiUrls: Record<string, BaseApiUrl>
-	defaultBaseApiUrl?: string
-	endpoints: T
+	endpoints: T & ValidEndpointBaseUrls<T, NoInfer<keyof TBaseUrls & string>>
 	/** Static headers, or a function resolved on every request (e.g. auth from a secret store). */
 	defaultHeaders?: DefaultHeaders
+	/** Default response reading mode across endpoints (default: `'auto'`). */
+	responseFormat?: ResponseFormat
 	timeoutMs?: number
 	retries?: number
 	retryDelayMs?: number | ((attempt: number) => number)
@@ -404,7 +589,13 @@ export interface ApiClientConfig<
 	logger?: Pick<Console, 'debug' | 'error'>
 	fetch?: FetchLike
 	/** Middleware around each whole request, in array order (first is outermost). */
-	use?: ApiMiddleware[]
+	use?: readonly ApiMiddleware[]
+	/**
+	 * Runs after body reading and before `resFormatter`/`resSchema` on every
+	 * attempt. Use it to unwrap API envelopes (`{ success, result, errors }`)
+	 * and throw on HTTP-200 error payloads before `resSchema` runs.
+	 */
+	unwrapResponse?: UnwrapResponseFn
 	/**
 	 * Runs after `resSchema` validation on every attempt. Throw to reject the
 	 * response; non-`ApiError` throws become `ApiResponseError`, which the
@@ -418,21 +609,38 @@ export interface ApiClientConfig<
 		context: OnRequestContext
 	) => RequestInterceptorResult | Promise<RequestInterceptorResult>
 	onResponse?: (context: OnResponseContext) => void | Promise<void>
-	onError?: (error: ApiError) => void | Promise<void>
-	onRetry?: (context: OnRetryContext) => void | Promise<void>
+	onError?: (error: ApiClientError) => void | Promise<void>
+	onRetry?: (
+		context: OnRetryContext
+	) => RetryInterceptorResult | Promise<RetryInterceptorResult>
 	redact?: (context: ApiErrorContext) => ApiErrorContext
-	actions?: A | ((helpers: ActionsFactoryHelpers<T, A>) => A)
 }
 
-export type ApiClientConfigNoActions<T extends Record<string, ApiEndpoint>> =
-	Omit<ApiClientConfig<T, Record<string, never>>, 'actions'>
+export type ApiClientConfig<
+	T extends Record<string, ApiEndpoint>,
+	A extends Record<string, ApiAction> = Record<never, never>,
+	TBaseUrls extends Record<string, BaseApiUrl> = Record<string, BaseApiUrl>
+> = BaseUrlOptions<TBaseUrls> &
+	ApiClientCommonConfig<T, TBaseUrls> & {
+		actions?: A | ((helpers: ActionsFactoryHelpers<T>) => A)
+	}
+
+export type ApiClientConfigNoActions<
+	T extends Record<string, ApiEndpoint>,
+	TBaseUrls extends Record<string, BaseApiUrl> = Record<'default', BaseApiUrl>
+> = BaseUrlOptions<TBaseUrls> &
+	ApiClientCommonConfig<T, TBaseUrls> & {
+		actions?: undefined
+	}
 
 export type ApiClientConfigWithActions<
 	T extends Record<string, ApiEndpoint>,
-	A extends Record<string, ApiAction>
-> = Omit<ApiClientConfig<T, Record<string, never>>, 'actions'> & {
-	actions: A | ((helpers: ActionsFactoryHelpers<T, A>) => A)
-}
+	A extends Record<string, ApiAction>,
+	TBaseUrls extends Record<string, BaseApiUrl> = Record<'default', BaseApiUrl>
+> = BaseUrlOptions<TBaseUrls> &
+	ApiClientCommonConfig<T, TBaseUrls> & {
+		actions: A | ((helpers: ActionsFactoryHelpers<T>) => A)
+	}
 
 export type {
 	ApiRequestMeta,
@@ -442,5 +650,6 @@ export type {
 	PathParams,
 	QueryParams,
 	RequestBodyFormat,
+	ResponseFormat,
 	ApiErrorContext
 } from './shared'
