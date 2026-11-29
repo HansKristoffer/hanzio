@@ -6,10 +6,18 @@ import type {
 	FetchLike,
 	OnResponseContext,
 	OnRetryContext,
-	RetryContext
+	RetryContext,
+	RetryInterceptorResult,
+	UnwrapResponseContext
 } from './types'
-import type { ApiErrorContext, HttpMethod, RequestMeta } from './shared'
+import type {
+	ApiErrorContext,
+	HttpMethod,
+	RequestMeta,
+	ResponseFormat
+} from './shared'
 import {
+	ApiError,
 	ApiResponseError,
 	ConfigError,
 	HttpResponseError,
@@ -22,10 +30,11 @@ import {
 import {
 	buildFetchBody,
 	getHeadersAsObject,
-	hasJsonContentType
+	hasJsonContentType,
+	normalizeHeaders
 } from './headers'
 import { redactUrl } from './redaction'
-import { makeJsonParseZodError } from './zod-issues'
+import { makeFormatterZodError, makeJsonParseZodError } from './zod-issues'
 
 export type RequestConfig = {
 	method: HttpMethod
@@ -40,13 +49,18 @@ export type RequestConfig = {
 async function validateResponse<T extends z.ZodType>(
 	schema: T,
 	data: unknown,
-	ctx: (over?: Partial<ApiErrorContext>) => ApiErrorContext
+	ctx: (over?: Partial<ApiErrorContext>) => ApiErrorContext,
+	status: number,
+	responseHeaders: Record<string, string>
 ): Promise<z.infer<T>> {
 	try {
 		return await schema.parseAsync(data)
 	} catch (error) {
 		if (error instanceof ZodError) {
-			throw new ResponseValidationError(error, data, ctx())
+			throw new ResponseValidationError(error, data, ctx(), {
+				status,
+				responseHeaders
+			})
 		}
 		throw error
 	}
@@ -179,7 +193,10 @@ type MakeRequestArgs<TValidated> = {
 	idempotent?: boolean
 	meta?: RequestMeta
 	onResponse?: (context: OnResponseContext) => void | Promise<void>
-	onRetry?: (context: OnRetryContext) => void | Promise<void>
+	onRetry?: (
+		context: OnRetryContext
+	) => RetryInterceptorResult | Promise<RetryInterceptorResult>
+	onHeadersUpdated?: (headers: Record<string, string>) => void
 }
 
 export async function makeRequestWithRetry<TValidated>(
@@ -204,7 +221,8 @@ export async function makeRequestWithRetry<TValidated>(
 		idempotent,
 		meta,
 		onResponse,
-		onRetry
+		onRetry,
+		onHeadersUpdated
 	} = args
 	let retryCount = 0
 
@@ -270,6 +288,11 @@ export async function makeRequestWithRetry<TValidated>(
 		} catch (caught) {
 			const error = attempt.abortError(caught, attemptCtx)
 
+			// Non-ApiErrors come from bugs in hooks (e.g. onResponse); never retry them.
+			if (!(error instanceof ApiError)) {
+				throw error
+			}
+
 			// ApiResponseError is not retried by default, but a custom shouldRetry may opt in.
 			if (
 				isNonRetryableApiError(error) &&
@@ -292,16 +315,95 @@ export async function makeRequestWithRetry<TValidated>(
 			response: retryCtx.response,
 			maxRetryDelayMs
 		})
-		await onRetry?.({ ...retryCtx, delayMs, nextAttempt: retryCount + 1 })
+		const retryOverride = await onRetry?.({
+			...retryCtx,
+			delayMs,
+			nextAttempt: retryCount + 1,
+			headers: config.headers,
+			signal: config.userSignal,
+			meta
+		})
+		if (retryOverride?.headers) {
+			config.headers = normalizeHeaders(retryOverride.headers)
+			onHeadersUpdated?.(config.headers)
+		}
+		const waitMs =
+			retryOverride?.delayMs !== undefined
+				? Math.max(0, retryOverride.delayMs)
+				: delayMs
 
 		// Free the connection now instead of at GC. Not awaited: a clone handed to
 		// onResponse keeps a tee'd body from finishing its cancel, so awaiting could
 		// hang. A failed cancel is ignored because the attempt is already over.
 		retryCtx.response?.body?.cancel().catch(() => {})
 
-		await sleepBeforeRetry(delayMs, config.userSignal, attemptCtx)
+		await sleepBeforeRetry(waitMs, config.userSignal, attemptCtx)
 		retryCount++
 	}
+}
+
+export type ValidateResponseOptions = {
+	responseFormat: ResponseFormat
+	unwrapResponse?: (
+		data: unknown,
+		context: UnwrapResponseContext
+	) => unknown | Promise<unknown>
+	unwrapContext: Omit<UnwrapResponseContext, 'httpStatus' | 'headers'>
+	onRawResponse?: (raw: unknown) => void
+}
+
+async function readResponsePayload(
+	response: Response,
+	responseHeaders: Record<string, string>,
+	format: ResponseFormat,
+	ctx: (over?: Partial<ApiErrorContext>) => ApiErrorContext
+): Promise<{ data: unknown; sizeBytes: number }> {
+	if (format === 'blob') {
+		const blob = await response.blob()
+		return { data: blob, sizeBytes: blob.size }
+	}
+	if (format === 'arrayBuffer') {
+		const buffer = await response.arrayBuffer()
+		return { data: buffer, sizeBytes: buffer.byteLength }
+	}
+
+	const text = await response.text()
+	const sizeBytes = new TextEncoder().encode(text).length
+
+	if (format === 'text') {
+		return { data: text, sizeBytes }
+	}
+
+	if (
+		format === 'auto' &&
+		(response.status === 204 || response.status === 205) &&
+		text === ''
+	) {
+		return { data: undefined, sizeBytes }
+	}
+
+	if (format === 'json' || hasJsonContentType(responseHeaders)) {
+		try {
+			return {
+				data: text === '' ? undefined : JSON.parse(text),
+				sizeBytes
+			}
+		} catch (error) {
+			throw new ResponseValidationError(
+				makeJsonParseZodError(error, text),
+				text,
+				ctx(),
+				{
+					invalidJson: true,
+					status: response.status,
+					responseHeaders,
+					cause: error
+				}
+			)
+		}
+	}
+
+	return { data: text, sizeBytes }
 }
 
 export async function validateAndTransformResponse<T extends z.ZodType>(
@@ -313,37 +415,74 @@ export async function validateAndTransformResponse<T extends z.ZodType>(
 		T
 	>,
 	response: Response,
-	ctx: (over?: Partial<ApiErrorContext>) => ApiErrorContext
+	ctx: (over?: Partial<ApiErrorContext>) => ApiErrorContext,
+	options: ValidateResponseOptions
 ): Promise<{
 	data: z.infer<T>
 	responseSizeBytes: number
 	headers: Record<string, string>
 }> {
 	const responseHeaders = getHeadersAsObject(response.headers)
-	const text = await response.text()
-	const responseSizeBytes = new TextEncoder().encode(text).length
+	const { data: initialData, sizeBytes: responseSizeBytes } =
+		await readResponsePayload(
+			response,
+			responseHeaders,
+			options.responseFormat,
+			ctx
+		)
 
-	let responseData: unknown
-	if (hasJsonContentType(responseHeaders)) {
+	let responseData = initialData
+	if (options.unwrapResponse) {
 		try {
-			responseData = text === '' ? undefined : JSON.parse(text)
+			responseData = await options.unwrapResponse(responseData, {
+				...options.unwrapContext,
+				httpStatus: response.status,
+				headers: responseHeaders
+			})
 		} catch (error) {
-			throw new ResponseValidationError(
-				makeJsonParseZodError(error, text),
-				text,
+			if (error instanceof ApiError) throw error
+			throw new ApiResponseError(
+				error instanceof Error ? error.message : String(error),
+				responseData,
 				ctx(),
-				{ invalidJson: true }
+				error,
+				{ status: response.status, responseHeaders }
 			)
 		}
-	} else {
-		responseData = text
 	}
 
-	const transformedData = endpoint.resFormatter
-		? endpoint.resFormatter(responseData, responseHeaders)
-		: responseData
+	let transformedData = responseData
+	if (endpoint.resFormatter) {
+		try {
+			transformedData = await endpoint.resFormatter(
+				responseData,
+				responseHeaders
+			)
+		} catch (error) {
+			if (error instanceof ApiError) throw error
+			throw new ResponseValidationError(
+				makeFormatterZodError(error),
+				responseData,
+				ctx(),
+				{
+					formatterFailed: true,
+					status: response.status,
+					responseHeaders,
+					cause: error
+				}
+			)
+		}
+	}
 
-	const data = await validateResponse(endpoint.resSchema, transformedData, ctx)
+	options.onRawResponse?.(transformedData)
+
+	const data = await validateResponse(
+		endpoint.resSchema,
+		transformedData,
+		ctx,
+		response.status,
+		responseHeaders
+	)
 	return { data, responseSizeBytes, headers: responseHeaders }
 }
 

@@ -1,4 +1,10 @@
-import { ApiError, HttpResponseError } from './errors'
+import {
+	ApiError,
+	ApiResponseError,
+	HttpResponseError,
+	NetworkError,
+	ResponseValidationError
+} from './errors'
 import { redactUrl } from './redaction'
 import type { ApiMiddleware, ApiMiddlewareContext } from './types'
 
@@ -79,6 +85,7 @@ export function otelMiddleware(
 				attributes: {
 					'http.request.method': context.method,
 					'url.full': url,
+					'url.template': context.path,
 					'server.address': hostOf(context.url),
 					'api.client': context.client,
 					'api.endpoint': context.endpoint,
@@ -110,11 +117,22 @@ export function otelMiddleware(
 
 function recordFailure(span: OtelSpanLike, error: unknown): void {
 	if (error instanceof ApiError) {
-		const isHttp = error instanceof HttpResponseError
+		const status =
+			error instanceof HttpResponseError ||
+			error instanceof ResponseValidationError ||
+			error instanceof ApiResponseError
+				? error.status
+				: undefined
+		const errorType =
+			error instanceof HttpResponseError
+				? String(error.status)
+				: error instanceof NetworkError && error.code
+					? error.code
+					: error.name
 		span.setAttributes({
-			'error.type': isHttp ? String(error.status) : error.name,
+			'error.type': errorType,
 			'api.error.category': error.category,
-			'http.response.status_code': isHttp ? error.status : undefined,
+			'http.response.status_code': status,
 			'http.request.resend_count': error.context.attempt || undefined
 		})
 	} else {

@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test'
 import { context, propagation, type Tracer, trace } from '@opentelemetry/api'
 import { z } from 'zod'
 import {
+	apiErrorLogAttributes,
 	type ApiEndpoint,
 	createApiClient,
+	defineEndpoint,
 	describeApiError,
 	isApiError,
 	type OtelSpanLike,
@@ -218,6 +220,7 @@ describe('otelMiddleware', () => {
 				attributes: {
 					'http.request.method': 'GET',
 					'url.full': 'https://api.test/users/1',
+					'url.template': '/users/:id',
 					'server.address': 'api.test',
 					'api.endpoint': 'getUser'
 				}
@@ -231,7 +234,7 @@ describe('otelMiddleware', () => {
 		expect(spans[0]!.status).toBeUndefined()
 	})
 
-	test('marks failures with error.type, category and ERROR status', async () => {
+	test('marks failures with error.type, category, HTTP status and ERROR status', async () => {
 		const { tracer, spans } = fakeTracer()
 		const api = createApiClient({
 			baseApiUrls: { default: 'https://api.test' },
@@ -244,14 +247,39 @@ describe('otelMiddleware', () => {
 
 		expect(spans[0]!.attributes).toMatchObject({
 			'error.type': 'ResponseValidationError',
-			'api.error.category': 'output_validation'
+			'api.error.category': 'output_validation',
+			'http.response.status_code': 200
 		})
 		expect(spans[0]!.status).toEqual({
 			code: 2,
-			message: 'Response validation failed (GET https://api.test/users/1):'
+			message:
+				'Response validation failed (GET https://api.test/users/1 · HTTP 200 application/json):'
 		})
 		expect(spans[0]!.exceptions).toHaveLength(1)
 		expect(spans[0]!.ended).toBe(true)
+	})
+
+	test('records low-level NetworkError code as error.type', async () => {
+		const { tracer, spans } = fakeTracer()
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			endpoints: { getUser },
+			use: [otelMiddleware(tracer)],
+			fetch: createMockFetch(() => {
+				throw new TypeError('fetch failed', {
+					cause: Object.assign(new Error('connect ECONNREFUSED'), {
+						code: 'ECONNREFUSED'
+					})
+				})
+			})
+		})
+
+		await api.getUser({ reqParams: { id: '1' } }).catch(() => {})
+		expect(spans[0]!.attributes).toMatchObject({
+			'error.type': 'ECONNREFUSED',
+			'api.error.category': 'network'
+		})
 	})
 
 	test('redacts or drops the query string and injects headers', async () => {
@@ -289,5 +317,117 @@ describe('otelMiddleware', () => {
 describe('describeApiError', () => {
 	test('is exported for custom loggers', () => {
 		expect(typeof describeApiError).toBe('function')
+	})
+
+	test('surfaces missing sibling keys, typo hints, union summaries and array grouping', async () => {
+		const api = createApiClient({
+			name: 'undoc',
+			baseUrl: 'https://api.test',
+			fetch: createMockFetch(() =>
+				jsonResponse({
+					userId: 42,
+					score: '99.5',
+					nickname: null,
+					status: 'ARCHIVED',
+					items: Array.from({ length: 15 }, (_, i) => ({
+						id: i,
+						discount: null
+					}))
+				})
+			),
+			endpoints: {
+				profile: defineEndpoint({
+					method: 'GET',
+					path: '/profile',
+					resSchema: z.object({
+						user_id: z.union([z.string(), z.number()]),
+						score: z.number(),
+						nickname: z.string(),
+						status: z.enum(['OPEN', 'CLOSED']),
+						items: z.array(z.object({ id: z.number(), discount: z.number() }))
+					})
+				})
+			}
+		})
+
+		const err = await api.profile().catch((e: unknown) => e)
+		if (!isApiError(err)) throw new Error('expected ApiError')
+		const text = describeApiError(err)
+
+		expect(text).toContain(
+			'HTTP 200 · application/json · attempt 1 (not retried)'
+		)
+		expect(text).toContain('Invalid union: expected string | number')
+		expect(text).toContain(
+			'available keys: userId, score, nickname, status, items'
+		)
+		expect(text).toContain('did you mean "userId"?')
+		expect(text).toContain('try z.coerce.number()')
+		expect(text).toContain('try .nullable() or .nullish()')
+		expect(text).toContain('(+14 more matching items[*].discount)')
+		expect(text).toContain('response: {"userId":42')
+	})
+
+	test('detects HTML responses and unparsed JSON sent with text/plain', async () => {
+		const htmlApi = createApiClient({
+			baseUrl: 'https://api.test',
+			fetch: createMockFetch(
+				() =>
+					new Response(
+						'<html><head><title>Sign In</title></head><body></body></html>',
+						{
+							status: 200,
+							headers: {
+								'content-type': 'text/html; charset=utf-8',
+								'cf-ray': 'ray-9'
+							}
+						}
+					)
+			),
+			endpoints: {
+				get: defineEndpoint({
+					method: 'GET',
+					path: '/x',
+					resSchema: z.object({ ok: z.boolean() })
+				})
+			}
+		})
+		const htmlErr = await htmlApi.get().catch((e: unknown) => e)
+		if (!isApiError(htmlErr)) throw new Error('expected ApiError')
+		const htmlText = describeApiError(htmlErr)
+		expect(htmlText).toContain('server returned HTML instead of JSON')
+		expect(htmlText).toContain('request id ray-9')
+		expect(htmlText).toContain('"Sign In"')
+		expect(htmlText).not.toContain('fix: update resSchema')
+		expect(apiErrorLogAttributes(htmlErr)).toMatchObject({
+			status: 200,
+			contentType: 'text/html; charset=utf-8',
+			requestId: 'ray-9'
+		})
+
+		const plainJsonApi = createApiClient({
+			baseUrl: 'https://api.test',
+			fetch: createMockFetch(
+				() =>
+					new Response('{"ok":true}', {
+						status: 200,
+						headers: { 'content-type': 'text/plain' }
+					})
+			),
+			endpoints: {
+				get: defineEndpoint({
+					method: 'GET',
+					path: '/x',
+					resSchema: z.object({ ok: z.boolean() })
+				})
+			}
+		})
+		const plainErr = await plainJsonApi.get().catch((e: unknown) => e)
+		if (!isApiError(plainErr)) throw new Error('expected ApiError')
+		const plainText = describeApiError(plainErr)
+		expect(plainText).toContain(
+			'response looks like JSON, but Content-Type was "text/plain"'
+		)
+		expect(plainText).toContain("set responseFormat: 'json'")
 	})
 })

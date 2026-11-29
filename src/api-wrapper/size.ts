@@ -4,6 +4,12 @@ export function calculateSizeInMb(data: unknown): number {
 		bytes = 0
 	} else if (data instanceof Blob) {
 		bytes = data.size
+	} else if (data instanceof ArrayBuffer) {
+		bytes = data.byteLength
+	} else if (ArrayBuffer.isView(data)) {
+		bytes = data.byteLength
+	} else if (data instanceof URLSearchParams) {
+		bytes = new TextEncoder().encode(data.toString()).length
 	} else if (typeof FormData !== 'undefined' && data instanceof FormData) {
 		bytes = 0
 		data.forEach((value) => {

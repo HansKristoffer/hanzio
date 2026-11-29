@@ -9,6 +9,7 @@ import {
 	RequestTimeoutError,
 	ResponseValidationError
 } from '.'
+import { ConnectionAuthCache } from './connection-auth'
 import { createMockResponse, mockFetch, originalFetch } from './test-helpers'
 import { createMockFetch, jsonResponse } from './testing'
 import { getRetryDelay } from './transport'
@@ -620,5 +621,79 @@ describe('idempotent', () => {
 		expect(
 			defaultShouldRetry({ ...base, method: 'POST', idempotent: true })
 		).toBe(true)
+	})
+})
+
+describe('refreshing auth headers on retry', () => {
+	test('defaultHeaders receives signal/meta and onRetry can refresh headers and override delayMs', async () => {
+		const authCache = new ConnectionAuthCache()
+		let loginCount = 0
+		const auth = authCache.bind({
+			connectionId: 'shop-1',
+			authInputs: ['key', 'secret'],
+			refreshMarginMs: 60_000,
+			exchange: async () => ({
+				token: `tok-${++loginCount}`,
+				expiresAt: Date.now() + 600_000
+			})
+		})
+
+		const seenSignals: (AbortSignal | undefined)[] = []
+		let onErrorCalls = 0
+		const fetch = createMockFetch((request) => {
+			if (request.headers.get('authorization') === 'Bearer tok-1') {
+				return jsonResponse({ error: 'expired' }, { status: 401 })
+			}
+			return jsonResponse({ ok: true })
+		})
+
+		const api = createApiClient({
+			baseUrl: 'https://shop.test',
+			retryDelayMs: 10_000,
+			fetch,
+			onError: () => {
+				onErrorCalls++
+			},
+			defaultHeaders: async ({ signal }) => {
+				seenSignals.push(signal)
+				const current = await auth.get({ signal })
+				return { Authorization: `Bearer ${current.token}` }
+			},
+			shouldRetry: (ctx) =>
+				(ctx.response?.status === 401 && ctx.retryCount === 0) ||
+				defaultShouldRetry(ctx),
+			onRetry: async (ctx) => {
+				if (ctx.response?.status !== 401) return
+				const refused = ctx.headers.Authorization?.replace(/^Bearer /i, '')
+				if (refused) auth.reject(refused)
+				const fresh = await auth.get({ signal: ctx.signal })
+				return {
+					headers: { ...ctx.headers, Authorization: `Bearer ${fresh.token}` },
+					delayMs: 0
+				}
+			},
+			endpoints: {
+				ping: defineEndpoint({
+					method: 'GET',
+					path: '/ping',
+					resSchema: z.object({ ok: z.boolean() })
+				})
+			}
+		})
+
+		const controller = new AbortController()
+		const startedAt = Date.now()
+		const res = await api.ping({ signal: controller.signal })
+
+		expect(res.data).toEqual({ ok: true })
+		expect(res.retryCount).toBe(1)
+		expect(Date.now() - startedAt).toBeLessThan(500)
+		expect(onErrorCalls).toBe(0)
+		expect(loginCount).toBe(2)
+		expect(seenSignals).toEqual([controller.signal])
+		expect(fetch.calls.map((c) => c.headers.get('authorization'))).toEqual([
+			'Bearer tok-1',
+			'Bearer tok-2'
+		])
 	})
 })

@@ -57,4 +57,20 @@ describe('paginate', () => {
 		await expect(iterate()).rejects.toThrow('stop')
 		expect(calls).toBe(1)
 	})
+
+	test('initialCursor infers cursor type without annotations', async () => {
+		const seen: number[] = []
+		const result = await Array.fromAsync(
+			paginate(
+				async (page) => {
+					seen.push(page)
+					return { page, hasMore: page < 3 }
+				},
+				(res) => (res.hasMore ? res.page + 1 : null),
+				{ initialCursor: 1 }
+			)
+		)
+		expect(seen).toEqual([1, 2, 3])
+		expect(result.map((r) => r.page)).toEqual([1, 2, 3])
+	})
 })

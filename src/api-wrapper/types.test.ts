@@ -24,7 +24,9 @@ describe('createApiClient: types', () => {
 		})
 
 		const _typeCheck = () => {
+			// @ts-expect-error reqParams is required when reqParamsSchema is defined
 			void api.request('getUser')
+			// @ts-expect-error reqParams is required when reqParamsSchema is defined
 			void api.request('getUser', {})
 			// @ts-expect-error reqParams is required when reqParamsSchema is defined
 			void api.getUser()

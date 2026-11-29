@@ -2,11 +2,15 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { z } from 'zod'
 import {
 	createApiClient,
+	defineEndpoint,
+	describeApiError,
 	type HttpResponseError,
 	isHttpResponseError,
+	NetworkError,
 	RequestValidationError,
 	ResponseValidationError
 } from '.'
+import { createMockFetch, jsonResponse } from './testing'
 import { createMockResponse, mockFetch, originalFetch } from './test-helpers'
 
 describe('createApiClient: validation & HTTP errors', () => {
@@ -246,5 +250,273 @@ describe('createApiClient: validation & HTTP errors', () => {
 		expect(e.target).toBe('params')
 		expect(e.message).toContain('Request params validation failed')
 		expect(globalThis.fetch).not.toHaveBeenCalled()
+	})
+
+	test('resFormatter throws are wrapped in ResponseValidationError, reported once and not retried', async () => {
+		let fetchCalls = 0
+		let reported = 0
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 2,
+			retryDelayMs: 0,
+			fetch: createMockFetch(() => {
+				fetchCalls++
+				return new Response(JSON.stringify({ unexpected: true }), {
+					status: 200,
+					headers: {
+						'content-type': 'application/json',
+						'x-request-id': 'req-fmt'
+					}
+				})
+			}),
+			onError: () => {
+				reported++
+			},
+			endpoints: {
+				items: defineEndpoint({
+					method: 'GET',
+					path: '/items',
+					resSchema: z.object({ items: z.array(z.string()) }),
+					resFormatter: (raw) => ({
+						items: (raw as { results: string[] }).results.map((x) => x)
+					})
+				})
+			}
+		})
+
+		const res = await api.safe.items()
+		expect(res.ok).toBe(false)
+		expect(fetchCalls).toBe(1)
+		expect(reported).toBe(1)
+		if (!res.ok && res.error.category === 'output_validation') {
+			expect(res.error.formatterFailed).toBe(true)
+			expect(res.error.status).toBe(200)
+			expect(res.error.requestId).toBe('req-fmt')
+			expect(describeApiError(res.error)).toContain(
+				'resFormatter threw while reshaping the response'
+			)
+		} else {
+			throw new Error('expected output_validation error')
+		}
+	})
+
+	test('secrets are redacted from RequestValidationError, ResponseValidationError, HttpResponseError and nested bodies', async () => {
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			fetch: createMockFetch(
+				() =>
+					new Response(
+						JSON.stringify({
+							access_token: 'live-secret-token',
+							id: 'not-a-number'
+						}),
+						{
+							status: 200,
+							headers: {
+								'content-type': 'application/json',
+								'set-cookie': 'sid=cookie-secret'
+							}
+						}
+					)
+			),
+			endpoints: {
+				login: defineEndpoint({
+					method: 'POST',
+					path: '/login',
+					reqHeadersSchema: z.object({
+						Authorization: z.string().startsWith('Bearer ')
+					}),
+					reqBodySchema: z.object({
+						credentials: z.object({ password: z.string().min(12) })
+					}),
+					resSchema: z.object({ access_token: z.string(), id: z.number() })
+				})
+			}
+		})
+
+		const reqErr = await api
+			.login({
+				reqHeaders: { Authorization: 'Basic raw-header-secret' },
+				reqBody: { credentials: { password: 'short-pw' } }
+			})
+			.catch((e: unknown) => e)
+		expect(reqErr).toBeInstanceOf(RequestValidationError)
+		const reqDump = JSON.stringify([
+			(reqErr as RequestValidationError).message,
+			describeApiError(reqErr as RequestValidationError),
+			(reqErr as RequestValidationError).toJSON()
+		])
+		expect(reqDump).not.toContain('short-pw')
+		expect(reqDump).toContain('[REDACTED]')
+
+		const hdrErr = await api
+			.login({
+				reqHeaders: { Authorization: 'Basic raw-header-secret' },
+				reqBody: { credentials: { password: 'valid-long-password' } }
+			})
+			.catch((e: unknown) => e)
+		expect(hdrErr).toBeInstanceOf(RequestValidationError)
+		const hdrDump = JSON.stringify([
+			(hdrErr as RequestValidationError).message,
+			describeApiError(hdrErr as RequestValidationError),
+			(hdrErr as RequestValidationError).toJSON()
+		])
+		expect(hdrDump).not.toContain('raw-header-secret')
+
+		const resErr = await api
+			.login({
+				reqHeaders: { Authorization: 'Bearer valid-token' },
+				reqBody: { credentials: { password: 'valid-long-password' } }
+			})
+			.catch((e: unknown) => e)
+		expect(resErr).toBeInstanceOf(ResponseValidationError)
+		const resDump = JSON.stringify([
+			describeApiError(resErr as ResponseValidationError),
+			(resErr as ResponseValidationError).toJSON()
+		])
+		expect(resDump).not.toContain('live-secret-token')
+		expect(resDump).not.toContain('valid-long-password')
+
+		const httpApi = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			fetch: createMockFetch(
+				() =>
+					new Response('denied', {
+						status: 403,
+						headers: { 'set-cookie': 'sid=cookie-secret' }
+					})
+			),
+			endpoints: {
+				check: defineEndpoint({
+					method: 'GET',
+					path: '/check',
+					resSchema: z.object({})
+				})
+			}
+		})
+		const httpErr = await httpApi.check().catch((e: unknown) => e)
+		expect(
+			JSON.stringify((httpErr as HttpResponseError).toJSON())
+		).not.toContain('cookie-secret')
+	})
+
+	test('NetworkError extracts nested cause code into code, message and attributes', async () => {
+		const lowLevel = Object.assign(
+			new Error('connect ECONNREFUSED 127.0.0.1:9999'),
+			{ code: 'ECONNREFUSED' }
+		)
+		const fetchErr = new TypeError('fetch failed', { cause: lowLevel })
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			fetch: createMockFetch(() => {
+				throw fetchErr
+			}),
+			endpoints: {
+				ping: defineEndpoint({
+					method: 'GET',
+					path: '/ping',
+					resSchema: z.object({})
+				})
+			}
+		})
+
+		const err = await api.ping().catch((e: unknown) => e)
+		expect(err).toBeInstanceOf(NetworkError)
+		const net = err as NetworkError
+		expect(net.code).toBe('ECONNREFUSED')
+		expect(net.message).toContain('ECONNREFUSED')
+		expect(net.toJSON().code).toBe('ECONNREFUSED')
+	})
+
+	test('errors thrown inside actions are reported once, and invalid action calls are reported', async () => {
+		let onErrorCount = 0
+		let logCount = 0
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			fetch: createMockFetch(() =>
+				jsonResponse({ nope: true }, { status: 404 })
+			),
+			onError: () => {
+				onErrorCount++
+			},
+			logger: {
+				debug: () => {},
+				error: () => {
+					logCount++
+				}
+			},
+			endpoints: {
+				get: defineEndpoint({
+					method: 'GET',
+					path: '/x',
+					resSchema: z.object({ ok: z.boolean() })
+				})
+			},
+			actions: ({ defineAction }) => ({
+				run: defineAction({
+					handler: ({ api }) => api.get()
+				})
+			})
+		})
+
+		await api.run().catch(() => {})
+		expect(onErrorCount).toBe(1)
+		expect(logCount).toBe(1)
+
+		// @ts-expect-error invalid input to no-input action should also report
+		await api.run({ bogus: true }).catch(() => {})
+		expect(onErrorCount).toBe(2)
+		expect(logCount).toBe(2)
+	})
+
+	test('isHttpResponseError narrows by status literal(s) and parseBody parses typed error payloads', async () => {
+		const ProblemSchema = z.object({
+			error: z.object({ code: z.string(), field: z.string() })
+		})
+
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			fetch: createMockFetch([
+				jsonResponse(
+					{ error: { code: 'INVALID', field: 'email' } },
+					{ status: 422 }
+				),
+				new Response('plain text failure', { status: 404 })
+			]),
+			endpoints: {
+				create: defineEndpoint({
+					method: 'POST',
+					path: '/users',
+					resSchema: z.object({ id: z.string() })
+				})
+			}
+		})
+
+		const err1: unknown = await api.create().catch((e: unknown) => e)
+		expect(isHttpResponseError(err1, 404)).toBe(false)
+		expect(isHttpResponseError(err1, [400, 422])).toBe(true)
+		if (isHttpResponseError(err1, 422)) {
+			const status: 422 = err1.status
+			expect(status).toBe(422)
+			const problem = err1.parseBody(ProblemSchema)
+			expect(problem).toEqual({ error: { code: 'INVALID', field: 'email' } })
+			expect(
+				err1.parseBody(z.object({ unrelated: z.number() }))
+			).toBeUndefined()
+		}
+
+		const err2: unknown = await api.create().catch((e: unknown) => e)
+		if (isHttpResponseError(err2, [404, 410])) {
+			const status: 404 | 410 = err2.status
+			expect(status).toBe(404)
+			expect(err2.parseBody(ProblemSchema)).toBeUndefined()
+		} else {
+			throw new Error('expected 404 HttpResponseError')
+		}
 	})
 })

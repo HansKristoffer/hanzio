@@ -34,6 +34,12 @@ const expectedExports = {
 	'hanzio/zod': ['createZId', 'zodToTypeString', 'zOptionalE164'],
 	'hanzio/api-wrapper': ['createApiClient', 'isHttpResponseError'],
 	'hanzio/api-wrapper/testing': ['createMockFetch', 'jsonResponse'],
+	'hanzio/api-wrapper/dev': [
+		'createApiProbe',
+		'inferZodSchema',
+		'inferZodSchemaFromSamples',
+		'inspectMiddleware'
+	],
 	'hanzio/api-wrapper/connection-auth': ['ConnectionAuthCache'],
 	'hanzio/jwt': ['jwtSign', 'jwtVerify'],
 	'hanzio/sitemap': ['getDomainSitemap'],

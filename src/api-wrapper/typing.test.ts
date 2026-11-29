@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { z } from 'zod'
 import {
 	type AnyApiClient,
+	type ApiClientError,
 	type ApiEndpoint,
 	type ApiError,
 	createApiClient,
@@ -127,8 +128,8 @@ describe('request typing', () => {
 			method: 'GET',
 			path: '/x',
 			resSchema: z.object({ total: z.string().transform(Number) }),
-			checkResponse: (data) => {
-				assertType<Equal<typeof data, { total: number }>>()
+			checkResponse: (_data) => {
+				assertType<Equal<typeof _data, { total: number }>>()
 			}
 		})
 	})
@@ -233,5 +234,321 @@ describe('typed meta', () => {
 		await api.list({ reqQuery: {}, meta: { traceId: 't1' } })
 		// @ts-expect-error traceId is typed as string
 		api.list({ reqQuery: {}, meta: { traceId: 1 } }).catch(() => {})
+	})
+})
+
+describe('strict client typing & ergonomics', () => {
+	test('actionless clients reject unknown endpoints on api, api.safe, api.request and keyof', async () => {
+		const fetch = createMockFetch(() => jsonResponse({ id: '1' }))
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { byId, list },
+			fetch
+		})
+
+		assertType<
+			Equal<keyof typeof api, 'request' | 'cache' | 'safe' | 'byId' | 'list'>
+		>()
+
+		const _typeCheck = () => {
+			// @ts-expect-error unknown endpoint
+			void api.doesNotExist()
+			// @ts-expect-error unknown endpoint on safe
+			void api.safe.doesNotExist()
+			// @ts-expect-error unknown endpoint via request()
+			void api.request('doesNotExist')
+			// @ts-expect-error reqParams is required via request()
+			void api.request('byId')
+			// @ts-expect-error reqParams is required via request()
+			void api.request('byId', {})
+			// @ts-expect-error reserved client keys are rejected by InferResponse
+			type _Bad1 = InferResponse<typeof api, 'safe'>
+			// @ts-expect-error unknown keys are rejected by InferRequest
+			type _Bad2 = InferRequest<typeof api, 'doesNotExist'>
+			void (null as unknown as [_Bad1, _Bad2])
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+
+		// Own properties work without Proxy quirks
+		expect('byId' in api).toBe(true)
+		expect('byId' in api.safe).toBe(true)
+		expect(Object.keys(api)).toContain('byId')
+		expect(Object.keys(api.safe)).toContain('list')
+	})
+
+	test('api.safe and onError narrow on error.category', async () => {
+		const fetch = createMockFetch(() =>
+			jsonResponse({ nope: true }, { status: 404 })
+		)
+		let capturedStatus: number | undefined
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { byId },
+			retries: 0,
+			fetch,
+			onError: (err) => {
+				if (err.category === 'client_error') {
+					capturedStatus = err.status
+				}
+			}
+		})
+
+		const result = await api.safe.byId({
+			reqParams: { itemId: 'x', partId: 1 }
+		})
+		expect(result.ok).toBe(false)
+		expect(capturedStatus).toBe(404)
+
+		if (!result.ok) {
+			const err: ApiClientError = result.error
+			if (err.category === 'client_error' || err.category === 'server_error') {
+				assertType<Equal<typeof err.status, number>>()
+				expect(err.status).toBe(404)
+			} else if (err.category === 'output_validation') {
+				assertType<Equal<typeof err.invalidJson, boolean>>()
+			} else if (err.category === 'input_validation') {
+				assertType<
+					Equal<
+						typeof err.target,
+						'body' | 'query' | 'params' | 'headers' | 'input'
+					>
+				>()
+			} else if (err.category === 'timeout') {
+				assertType<Equal<typeof err.timeoutMs, number>>()
+			} else if (err.category === 'network') {
+				assertType<Equal<typeof err.code, string | undefined>>()
+			}
+		}
+	})
+
+	test('all-optional reqQuerySchema and reqHeadersSchema do not force empty objects', async () => {
+		const fetch = createMockFetch(() => jsonResponse({ count: 9 }))
+		const optionalHeaders = defineEndpoint({
+			method: 'GET',
+			path: '/items',
+			reqHeadersSchema: z.object({ 'X-Locale': z.string().default('da') }),
+			reqQuerySchema: z.object({
+				page: z.number().default(1),
+				q: z.string().optional()
+			}),
+			resSchema: z.object({ count: z.number() })
+		})
+		const optionalBody = defineEndpoint({
+			method: 'POST',
+			path: '/ping',
+			reqBodySchema: z.object({ force: z.boolean().optional() }).optional(),
+			resSchema: z.object({ count: z.number() })
+		})
+
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { list, optionalHeaders, optionalBody },
+			fetch
+		})
+
+		// All three can be called with zero arguments; Zod defaults still run.
+		await api.list()
+		await api.optionalHeaders()
+		await api.optionalBody()
+
+		expect(fetch.calls[0]!.url).toBe('https://api.test/items?page=1')
+		expect(fetch.calls[1]!.url).toBe('https://api.test/items?page=1')
+		expect(fetch.calls[1]!.headers.get('x-locale')).toBe('da')
+	})
+
+	test('inline endpoints preserve literal path params without defineEndpoint', async () => {
+		const fetch = createMockFetch(() => jsonResponse({ id: '42' }))
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: {
+				inlineUser: {
+					method: 'GET',
+					path: '/users/:userId',
+					resSchema: z.object({ id: z.string() })
+				}
+			},
+			fetch
+		})
+
+		await api.inlineUser({ reqParams: { userId: '42' } })
+		expect(fetch.calls[0]!.url).toBe('https://api.test/users/42')
+
+		const _typeCheck = () => {
+			// @ts-expect-error literal :userId param is required even without defineEndpoint
+			void api.inlineUser()
+			// @ts-expect-error wrong param key
+			void api.inlineUser({ reqParams: { id: '42' } })
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
+
+	test('defineEndpoint catches reqParamsSchema mismatches and GET/HEAD bodies', () => {
+		const _typeCheck = () => {
+			defineEndpoint({
+				method: 'GET',
+				path: '/orgs/:orgId/users/:userId',
+				// @ts-expect-error reqParamsSchema is missing orgId and userId
+				reqParamsSchema: z.object({ id: z.string() }),
+				resSchema: z.object({ ok: z.boolean() })
+			})
+
+			// @ts-expect-error GET endpoints cannot define reqBodySchema
+			defineEndpoint({
+				method: 'GET',
+				path: '/items',
+				reqBodySchema: z.object({ a: z.string() }),
+				resSchema: z.object({ ok: z.boolean() })
+			})
+
+			defineEndpoint({
+				method: 'HEAD',
+				path: '/items',
+				// @ts-expect-error HEAD endpoints cannot define reqBodyFormat
+				reqBodyFormat: 'json',
+				resSchema: z.undefined()
+			})
+
+			defineEndpoint({
+				method: 'GET',
+				path: '/search',
+				// @ts-expect-error nested objects are not valid QueryParams
+				reqQuerySchema: z.object({ filter: z.object({ status: z.string() }) }),
+				resSchema: z.object({ ok: z.boolean() })
+			})
+
+			defineEndpoint({
+				method: 'GET',
+				path: '/headers',
+				// @ts-expect-error header values must be strings
+				reqHeadersSchema: z.object({ 'X-Count': z.number() }),
+				resSchema: z.object({ ok: z.boolean() })
+			})
+
+			// @ts-expect-error nested objects are not valid urlencoded fields
+			defineEndpoint({
+				method: 'POST',
+				path: '/token',
+				reqBodyFormat: 'urlencoded',
+				reqBodySchema: z.object({ nested: z.object({ a: z.string() }) }),
+				resSchema: z.object({ ok: z.boolean() })
+			})
+
+			// Transforms that serialize to query/header primitives are allowed:
+			defineEndpoint({
+				method: 'GET',
+				path: '/search-ok',
+				reqQuerySchema: z.object({
+					since: z.date().transform((d) => d.toISOString()),
+					tags: z.array(z.string()).optional()
+				}),
+				reqHeadersSchema: z.object({
+					'X-Count': z.number().transform(String)
+				}),
+				resSchema: z.object({ ok: z.boolean() })
+			})
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
+
+	test('baseApiUrls keys are checked on defaultBaseApiUrl and endpoint baseApiUrl', () => {
+		const valid = defineEndpoint({
+			method: 'GET',
+			path: '/x',
+			baseApiUrl: 'auth',
+			resSchema: z.object({ ok: z.boolean() })
+		})
+		const typo = defineEndpoint({
+			method: 'GET',
+			path: '/y',
+			baseApiUrl: 'missing',
+			resSchema: z.object({ ok: z.boolean() })
+		})
+
+		const okClient = createApiClient({
+			baseApiUrls: { main: 'https://a.test', auth: 'https://b.test' },
+			defaultBaseApiUrl: 'main',
+			endpoints: { valid }
+		})
+		expect(typeof okClient.valid).toBe('function')
+
+		const _typeCheck = () => {
+			createApiClient({
+				baseApiUrls: { main: 'https://a.test' },
+				// @ts-expect-error 'mian' is not a key in baseApiUrls
+				defaultBaseApiUrl: 'mian',
+				endpoints: {}
+			})
+
+			createApiClient({
+				baseApiUrls: { main: 'https://a.test' },
+				endpoints: {
+					// @ts-expect-error 'missing' is not a key in baseApiUrls
+					typo
+				}
+			})
+
+			createApiClient({
+				baseUrl: 'https://a.test',
+				endpoints: {
+					// @ts-expect-error single baseUrl only allows 'default'
+					valid
+				}
+			})
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
+
+	test('actions factory rejects unknown endpoints on ctx.api without manual annotations', () => {
+		const _typeCheck = () =>
+			createApiClient({
+				baseUrl: 'https://api.test',
+				endpoints: { byId },
+				actions: ({ defineAction }) => ({
+					run: defineAction({
+						handler: async ({ api }) => {
+							// @ts-expect-error unknown endpoint inside action
+							await api.doesNotExist()
+							// @ts-expect-error missing required reqParams
+							await api.byId()
+						}
+					})
+				})
+			})
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
+
+	test('GET/HEAD calls reject reqBody, static paths reject reqParams, and optional-input actions allow omitting input', async () => {
+		const fetch = createMockFetch(() => jsonResponse({ count: 3 }))
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { byId, list },
+			fetch,
+			actions: ({ defineAction }) => ({
+				search: defineAction({
+					input: z.object({ limit: z.number().default(20) }),
+					handler: ({ input }) => input.limit
+				}),
+				maybe: defineAction({
+					input: z.object({ q: z.string() }).optional(),
+					handler: ({ input }) => input?.q ?? 'none'
+				})
+			})
+		})
+
+		expect(await api.search()).toBe(20)
+		expect(await api.search({ limit: 5 })).toBe(5)
+		expect(await api.maybe()).toBe('none')
+		expect(await api.maybe({ q: 'hi' })).toBe('hi')
+
+		const _typeCheck = () => {
+			void api.byId({
+				reqParams: { itemId: '1', partId: 2 },
+				// @ts-expect-error GET endpoints do not accept reqBody
+				reqBody: { a: 1 }
+			})
+			// @ts-expect-error static paths without :params do not accept reqParams
+			void api.list({ reqParams: { id: '1' } })
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

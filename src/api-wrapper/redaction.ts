@@ -2,10 +2,15 @@ import type { ApiErrorContext } from './shared'
 
 const SENSITIVE_HEADER_KEYS = new Set([
 	'authorization',
+	'proxy-authorization',
 	'cookie',
 	'set-cookie',
+	'api-key',
 	'x-api-key',
-	'x-auth-token'
+	'x-api-secret',
+	'x-auth-token',
+	'x-access-token',
+	'x-secret-key'
 ])
 
 const SENSITIVE_BODY_KEYS = new Set([
@@ -34,7 +39,7 @@ const SENSITIVE_QUERY_KEYS = new Set([
 	'x-amz-security-token'
 ])
 
-function redactHeaders(
+export function redactHeaders(
 	headers: Record<string, string> | undefined
 ): Record<string, string> | undefined {
 	if (!headers) return undefined
@@ -49,17 +54,60 @@ function redactHeaders(
 	return out
 }
 
-function redactBody(body: unknown): unknown {
-	if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-		return body
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+		return false
 	}
-	const out: Record<string, unknown> = { ...(body as Record<string, unknown>) }
-	for (const key of Object.keys(out)) {
+	const proto = Object.getPrototypeOf(value)
+	return proto === Object.prototype || proto === null
+}
+
+/** Recursively replaces sensitive keys in plain objects, arrays and URLSearchParams. */
+export function redactValue(
+	value: unknown,
+	seen: WeakSet<object> = new WeakSet()
+): unknown {
+	if (value === null || typeof value !== 'object') return value
+	if (value instanceof URLSearchParams) {
+		const out = new URLSearchParams()
+		for (const [k, v] of value.entries()) {
+			out.append(k, SENSITIVE_BODY_KEYS.has(k.toLowerCase()) ? '[REDACTED]' : v)
+		}
+		return out
+	}
+	if (seen.has(value)) return value
+	if (Array.isArray(value)) {
+		seen.add(value)
+		return value.map((item) => redactValue(item, seen))
+	}
+	if (!isPlainObject(value)) return value
+
+	seen.add(value)
+	const out: Record<string, unknown> = {}
+	for (const [key, item] of Object.entries(value)) {
 		if (SENSITIVE_BODY_KEYS.has(key.toLowerCase())) {
 			out[key] = '[REDACTED]'
+		} else {
+			out[key] = redactValue(item, seen)
 		}
 	}
 	return out
+}
+
+export function isSensitivePath(
+	path: readonly (string | number)[],
+	target?: 'body' | 'query' | 'params' | 'headers' | 'input'
+): boolean {
+	for (const segment of path) {
+		if (typeof segment !== 'string') continue
+		const lower = segment.toLowerCase()
+		if (target === 'headers' && SENSITIVE_HEADER_KEYS.has(lower)) return true
+		if (target === 'query' && SENSITIVE_QUERY_KEYS.has(lower)) return true
+		if (SENSITIVE_BODY_KEYS.has(lower) || SENSITIVE_HEADER_KEYS.has(lower)) {
+			return true
+		}
+	}
+	return false
 }
 
 /** Replaces values of sensitive query parameters (`?api_key=…`) in a URL. */
@@ -100,7 +148,7 @@ export function defaultRedactContext(ctx: ApiErrorContext): ApiErrorContext {
 		...ctx,
 		url: redactUrl(ctx.url),
 		requestHeaders: redactHeaders(ctx.requestHeaders),
-		requestBody: redactBody(ctx.requestBody),
+		requestBody: redactValue(ctx.requestBody),
 		meta: ctx.meta
 	}
 }
