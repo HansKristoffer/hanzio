@@ -912,9 +912,11 @@ const avatarColor = pickFromPalette(user.id, AVATAR_COLORS)
 
 ### Errors and assertions
 
-`getErrorMessage` and `toError` normalize `unknown` catch values. `must` and
-`invariant` replace "if missing, throw" blocks and non-null assertions; they
-throw `InvariantError`, or your own error when you pass a function.
+`getErrorMessage` and `toError` normalize `unknown` catch values. `toError`
+keeps the original value as `cause`; pass `cause: false` when the error goes
+to a tracker and that value is large or private. `must` and `invariant`
+replace "if missing, throw" blocks and non-null assertions; they throw
+`InvariantError`, or your own error when you pass a function.
 
 ```ts
 import { getErrorMessage, invariant, must, toError } from 'hanzio'
@@ -923,6 +925,7 @@ try {
 	await sync()
 } catch (error) {
 	log.error(getErrorMessage(error, 'Sync failed'))
+	posthog.captureException(toError(error, { prefix: 'sync', cause: false }))
 	throw toError(error, 'sync')
 }
 

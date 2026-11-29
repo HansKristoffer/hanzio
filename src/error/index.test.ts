@@ -47,6 +47,22 @@ describe('toError', () => {
 		expect(toError('', 'Load').message).toBe('Load')
 		expect(toError(Object.create(null), 'Load').message).toBe('Load')
 	})
+
+	test('cause: false wraps without attaching the original value', () => {
+		const payload = { message: 'shaped', response: { body: 'large' } }
+		const wrapped = toError(payload, { cause: false })
+		expect(wrapped.message).toBe('shaped')
+		expect('cause' in wrapped).toBe(false)
+
+		const error = new Error('boom')
+		const prefixed = toError(error, { prefix: 'Sync failed', cause: false })
+		expect(prefixed.message).toBe('Sync failed: boom')
+		expect('cause' in prefixed).toBe(false)
+
+		expect(toError(error, { cause: false })).toBe(error)
+		expect(toError('raw', { prefix: 'Load' }).cause).toBe('raw')
+		expect(toError('raw', {}).message).toBe('raw')
+	})
 })
 
 describe('must', () => {
