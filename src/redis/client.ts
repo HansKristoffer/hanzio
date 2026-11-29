@@ -36,6 +36,14 @@ export type ManagedRedisOptions = {
 	 */
 	commandTimeoutMs?: number | undefined
 	/**
+	 * After a `send()` times out, later sends reject at once with
+	 * `RedisUnavailableError` for this many ms, so a request pays the timeout
+	 * once per outage rather than once per command. One `PING` at a time checks
+	 * whether Redis answers again and ends the wait early. Needs
+	 * `commandTimeoutMs`. Off when omitted.
+	 */
+	failFastMs?: number | undefined
+	/**
 	 * Queue commands on the command connection while it is offline. Default
 	 * `true`. The subscriber connection always queues. With `false` and
 	 * `commandTimeoutMs`, `send()` waits for the connection inside its budget
@@ -117,13 +125,18 @@ function defaultOnError(error: unknown, context: RedisErrorContext) {
  * const unsubscribe = await redis.subscribe('events', (message) => handle(message))
  */
 export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
-	const { commandTimeoutMs } = options
-	if (
-		commandTimeoutMs !== undefined &&
-		!(Number.isFinite(commandTimeoutMs) && commandTimeoutMs > 0)
-	) {
+	const { commandTimeoutMs, failFastMs } = options
+	for (const [name, value] of [
+		['commandTimeoutMs', commandTimeoutMs],
+		['failFastMs', failFastMs]
+	] as const) {
+		if (value !== undefined && !(Number.isFinite(value) && value > 0)) {
+			throw new Error(`${name} must be a positive finite number, got ${value}`)
+		}
+	}
+	if (failFastMs !== undefined && commandTimeoutMs === undefined) {
 		throw new Error(
-			`commandTimeoutMs must be a positive finite number, got ${commandTimeoutMs}`
+			`failFastMs (${failFastMs}) needs commandTimeoutMs, since only a timed-out send starts failing fast`
 		)
 	}
 	const offlineQueue = options.offlineQueue ?? true
@@ -294,6 +307,24 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 		return connecting.promise
 	}
 
+	/** Until when `send` fails at once; 0 while Redis answers. */
+	let failingFastUntil = 0
+	let probing = false
+
+	/** Pings Redis, one probe at a time; an answer ends failing fast. */
+	async function probe(timeoutMs: number) {
+		if (probing) return
+		probing = true
+		try {
+			await sendWithin('PING', [], timeoutMs)
+			failingFastUntil = 0
+		} catch {
+			// Still down: the timeout already extended the wait.
+		} finally {
+			probing = false
+		}
+	}
+
 	// Without the offline queue Bun rejects a command at once while the
 	// connection is closed, a fresh one included, so wait for it here.
 	const waitsForConnection = !offlineQueue && commandTimeoutMs !== undefined
@@ -308,6 +339,7 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 		const timeout = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
 				expired = true
+				if (failFastMs !== undefined) failingFastUntil = Date.now() + failFastMs
 				reject(
 					new RedisUnavailableError(
 						`Redis ${command} timed out after ${timeoutMs}ms`
@@ -330,10 +362,16 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 		}
 	}
 
-	const send: RedisSend =
-		commandTimeoutMs === undefined
-			? async (command, args) => getClient().send(command, args)
-			: (command, args) => sendWithin(command, args, commandTimeoutMs)
+	const send: RedisSend = async (command, args) => {
+		if (commandTimeoutMs === undefined) return getClient().send(command, args)
+		if (Date.now() < failingFastUntil) {
+			void probe(commandTimeoutMs)
+			throw new RedisUnavailableError(
+				`Redis is not answering; ${command} was not sent`
+			)
+		}
+		return sendWithin(command, args, commandTimeoutMs)
+	}
 
 	async function subscribe(channel: string, handler: RedisMessageHandler) {
 		// A fresh object per call, so subscribing the same function twice counts twice.
@@ -409,6 +447,7 @@ export function createManagedRedis(options: ManagedRedisOptions): ManagedRedis {
 		const connections = [client, subscriber]
 		client = null
 		connecting = null
+		failingFastUntil = 0
 		subscriber = null
 		handlers.clear()
 		handlerSnapshots.clear()

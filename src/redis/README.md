@@ -47,7 +47,8 @@ redis.close() // on shutdown
   export const redis = createManagedRedis({
   	url: () => getSecret('REDIS_URL'),
   	offlineQueue: false,
-  	commandTimeoutMs: 500
+  	commandTimeoutMs: 500,
+  	failFastMs: 3_000
   })
 
   // Rejects with RedisUnavailableError after 500ms, connecting included.
@@ -56,7 +57,10 @@ redis.close() // on shutdown
 
   `send` waits for the connection inside that budget, so the first command
   after startup or a reconnect does not fail at once, and a command that timed
-  out before the connection opened is never sent. `offlineQueue` applies to the
+  out before the connection opened is never sent. With `failFastMs`, one
+  timeout makes the following sends reject at once for that long, so a request
+  pays the timeout once per outage, while a background `PING` ends the wait as
+  soon as Redis answers. `offlineQueue` applies to the
   command connection only; the subscriber keeps its queue. `commandTimeoutMs`
   bounds `send` only: a call on `getClient()` fails at once while the
   connection is closed.
