@@ -257,8 +257,13 @@ export function splitDuration(ms: number): DurationParts {
 	}
 }
 
-/** Stopwatch style: `"1:05:09"` from an hour up, `"5:09"` below. */
+/**
+ * Stopwatch style: `"1:05:09"` from an hour up, `"5:09"` below. Negative input
+ * is `"0:00"`; NaN and Infinity return `''`, like the other formatters, so a
+ * broken timer shows up as missing (`|| EM_DASH`) instead of a real zero.
+ */
 export function formatClockDuration(ms: number): string {
+	if (!Number.isFinite(ms)) return ''
 	const { days, hours, minutes, seconds } = splitDuration(ms)
 	const totalHours = days * 24 + hours
 	const pad = (n: number) => String(n).padStart(2, '0')

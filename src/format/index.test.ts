@@ -172,6 +172,13 @@ describe('durations', () => {
 			'1:05:09'
 		)
 		expect(formatClockDuration(DAY + HOUR)).toBe('25:00:00')
+		expect(formatClockDuration(-5 * SECOND)).toBe('0:00')
+	})
+
+	test('formatClockDuration returns empty for non-finite input', () => {
+		expect(formatClockDuration(Number.NaN)).toBe('')
+		expect(formatClockDuration(Number.POSITIVE_INFINITY)).toBe('')
+		expect(formatClockDuration(Number.NEGATIVE_INFINITY)).toBe('')
 	})
 
 	test('formatDuration styles', () => {

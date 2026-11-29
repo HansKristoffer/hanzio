@@ -65,6 +65,7 @@ formatPrice(199.95, 'DKK', 'da-DK') // '199,95 kr.'
 ```ts
 splitDuration(93_784_005) // { days: 1, hours: 2, minutes: 3, seconds: 4, milliseconds: 5 }
 formatClockDuration(3_909_000) // '1:05:09' ('5:09' under an hour)
+formatClockDuration(Number.NaN) // '' (as for Infinity; a negative number gives '0:00')
 ```
 
 ### `formatDuration(ms, locale, { style?, maxUnits? })`
