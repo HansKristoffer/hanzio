@@ -426,9 +426,10 @@ if (parsed.ok) parsed.data
 new RegExp(`\\b${escapeRegExp(term)}\\b`, 'i')
 ```
 
-`escapeHtml` escapes text for HTML. `stripEmoji` removes emoji from text that
-is spoken, tidying the spaces they leave. `fileExtension` reads a lowercased
-extension, or `undefined`.
+`escapeHtml` escapes any value for HTML: `null` and `undefined` become `''`,
+everything else goes through `String()`. `stripEmoji` removes emoji from text
+that is spoken, tidying the spaces they leave. `fileExtension` reads a
+lowercased extension, or `undefined`.
 
 ```ts
 import { escapeHtml, fileExtension, stripEmoji } from 'hanzio'

@@ -414,8 +414,13 @@ function safeDecodeURIComponent(value: string): string {
 
 const HTML_ESCAPE_PATTERN = /[&<>"']/g
 
-/** Escapes `& < > " '` for HTML or XML text and attribute values. */
-export function escapeHtml(text: string): string {
+/**
+ * Escapes `& < > " '` for HTML or XML text and attribute values. `null` and
+ * `undefined` render as `''`, like a missing value in a template; anything
+ * else goes through `String()`.
+ */
+export function escapeHtml(value: unknown): string {
+	const text = value == null ? '' : String(value)
 	return text.replace(HTML_ESCAPE_PATTERN, (char) => {
 		switch (char) {
 			case '&':

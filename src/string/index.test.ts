@@ -417,6 +417,15 @@ describe('escapeHtml', () => {
 			'&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;Tom &amp; Jerry&lt;/a&gt;'
 		)
 	})
+
+	test('renders null and undefined as empty and stringifies other values', () => {
+		expect(escapeHtml(null)).toBe('')
+		expect(escapeHtml(undefined)).toBe('')
+		expect(escapeHtml(0)).toBe('0')
+		expect(escapeHtml(false)).toBe('false')
+		expect(escapeHtml(12n)).toBe('12')
+		expect(escapeHtml({ toString: () => '<b>' })).toBe('&lt;b&gt;')
+	})
 })
 
 describe('stripEmoji', () => {
