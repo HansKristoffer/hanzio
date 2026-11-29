@@ -208,9 +208,10 @@ export function stableStringify(value: unknown): string {
 
 /**
  * Cuts text to at most `maxLength` user-visible characters, ellipsis included.
- * Never splits an emoji or accented letter, and drops whitespace before the
- * ellipsis. With `wordBoundary`, cuts at the last space unless that would leave
- * nothing.
+ * With `countEllipsis: false`, keeps up to `maxLength` characters of text and
+ * appends the ellipsis after them. Never splits an emoji or accented letter,
+ * and drops whitespace before the ellipsis. With `wordBoundary`, cuts at the
+ * last space unless that would leave nothing.
  */
 export function truncate(
 	text: string,
@@ -218,6 +219,7 @@ export function truncate(
 	options: {
 		ellipsis?: string | undefined
 		wordBoundary?: boolean | undefined
+		countEllipsis?: boolean | undefined
 	} = {}
 ): string {
 	if (!(maxLength > 0)) return ''
@@ -225,13 +227,16 @@ export function truncate(
 	const limit = Math.floor(maxLength)
 	if (limit <= 0) return ''
 
-	const { ellipsis = '…', wordBoundary = false } = options
+	const { ellipsis = '…', wordBoundary = false, countEllipsis = true } = options
 	const characters = takeGraphemes(text, limit + 1)
 	if (characters.length <= limit) return text
 
-	const ellipsisCharacters = takeGraphemes(ellipsis, limit + 1)
-	const room = limit - ellipsisCharacters.length
-	if (room <= 0) return ellipsisCharacters.slice(0, limit).join('')
+	let room = limit
+	if (countEllipsis) {
+		const ellipsisCharacters = takeGraphemes(ellipsis, limit + 1)
+		room -= ellipsisCharacters.length
+		if (room <= 0) return ellipsisCharacters.slice(0, limit).join('')
+	}
 
 	let cut = characters.slice(0, room).join('')
 	if (wordBoundary && !/^\s/.test(characters[room] ?? '')) {

@@ -390,14 +390,17 @@ slugify('Hello World', { separator: '_', maxLength: 8 }) // "hello_wo"
 ```
 
 `truncate` cuts to a length that includes the ellipsis, never splits emoji,
-and can stop at a word boundary. `normalizeWhitespace` collapses whitespace
-runs (including non-breaking spaces).
+and can stop at a word boundary. Pass `countEllipsis: false` to keep
+`maxLength` characters of text and add the ellipsis after them.
+`normalizeWhitespace` collapses whitespace runs (including non-breaking
+spaces).
 
 ```ts
 import { normalizeWhitespace, truncate } from 'hanzio'
 
 truncate('Hello wonderful world', 12) // "Hello wonde…"
 truncate('Hello wonderful world', 12, { wordBoundary: true }) // "Hello…"
+truncate('Hello wonderful world', 12, { countEllipsis: false }) // "Hello wonder…"
 normalizeWhitespace('  a \n\t b  ') // "a b"
 ```
 

@@ -255,6 +255,21 @@ describe('truncate', () => {
 		)
 	})
 
+	test('countEllipsis: false keeps maxLength characters and appends the ellipsis', () => {
+		const options = { countEllipsis: false }
+		expect(truncate('hello world', 5, options)).toBe('hello…')
+		expect(truncate('hello world', 6, options)).toBe('hello…')
+		expect(truncate('hello', 5, options)).toBe('hello')
+		expect(truncate('hello world', 2, { ...options, ellipsis: '...' })).toBe(
+			'he...'
+		)
+		expect(truncate('😀😀😀', 2, options)).toBe('😀😀…')
+		expect(
+			truncate('hello world again', 13, { ...options, wordBoundary: true })
+		).toBe('hello world…')
+		expect(truncate('hello', 0, options)).toBe('')
+	})
+
 	test('maxLength smaller than the ellipsis or non-positive/non-finite', () => {
 		expect(truncate('hello', 2, { ellipsis: '...' })).toBe('..')
 		expect(truncate('hello', 0)).toBe('')
