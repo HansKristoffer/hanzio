@@ -14,6 +14,11 @@ export type CacheSetOptions<T = unknown> = {
 	 * value isn't stored, though getOrSet still returns it.
 	 */
 	ttlMs?: number | ((value: T) => number) | undefined
+	/**
+	 * Absolute expiry as a Date or epoch ms, instead of `ttlMs` (e.g. a token's
+	 * `expires_at`). A time in the past or an invalid Date means already expired.
+	 */
+	expiresAt?: Date | number | ((value: T) => Date | number) | undefined
 	/** getOrSet recomputes this long before expiry; get still returns the entry until it expires. */
 	staleMarginMs?: number | undefined
 }
@@ -46,6 +51,8 @@ export type KeyValueCache<V = unknown> = {
 		value: T,
 		options?: CacheSetOptions<T>
 	): void
+	/** Keys that `has` would report right now (expired and in-flight-only entries are skipped). */
+	keys(): string[]
 	delete(key: string): void
 	clear(): void
 	readonly size: number
@@ -65,6 +72,13 @@ function assertStaleMargin(value: number | undefined): void {
 			`staleMarginMs must be a non-negative finite number, got ${value}`
 		)
 	}
+}
+
+function assertSetOptions<T>(setOptions: CacheSetOptions<T> = {}): void {
+	if (setOptions.ttlMs !== undefined && setOptions.expiresAt !== undefined) {
+		throw new TypeError('Pass ttlMs or expiresAt, not both')
+	}
+	assertStaleMargin(setOptions.staleMarginMs)
 }
 
 /** A small in-memory key/value cache with TTL, LRU bound and in-flight dedupe. */
@@ -93,23 +107,37 @@ export function createCache<V = unknown>(
 
 	const store = new Map<string, Entry>()
 
-	// Stores `value` on `entry` with an expiry counted from `startedAt`. The
-	// caller drops the entry when it comes back already expired.
+	// When `value` expires: `expiresAt` as given, or `ttlMs` counted from
+	// `startedAt`. NaN from either maps to `startedAt`, so it is already expired.
+	const expiryOf = <T>(
+		value: T,
+		startedAt: number,
+		{ ttlMs = defaultTtlMs, expiresAt }: CacheSetOptions<T>
+	): number | undefined => {
+		if (expiresAt !== undefined) {
+			const at = typeof expiresAt === 'function' ? expiresAt(value) : expiresAt
+			const ms = typeof at === 'number' ? at : at.getTime()
+			return Number.isNaN(ms) ? startedAt : ms
+		}
+		const ttl = typeof ttlMs === 'function' ? ttlMs(value) : ttlMs
+		if (ttl === undefined) return undefined
+		return ttl >= 0 ? startedAt + ttl : startedAt
+	}
+
+	// Stores `value` on `entry` with its expiry. The caller drops the entry
+	// when it comes back already expired.
 	const fill = <T>(
 		entry: Entry,
 		value: T,
 		startedAt: number,
 		setOptions: CacheSetOptions<T> = {}
 	) => {
-		const { ttlMs = defaultTtlMs, staleMarginMs = defaultStaleMarginMs } =
-			setOptions
-		assertStaleMargin(staleMarginMs)
-		const ttl = typeof ttlMs === 'function' ? ttlMs(value) : ttlMs
+		const { staleMarginMs = defaultStaleMarginMs } = setOptions
+		// Computed first: a throwing ttlMs/expiresAt function leaves entry untouched.
+		const expiresAt = expiryOf(value, startedAt, setOptions)
 		entry.value = value
 		entry.hasValue = true
-		// `ttl >= 0` is false for NaN, so NaN expires like a negative ttl.
-		entry.expiresAt =
-			ttl === undefined ? undefined : startedAt + (ttl >= 0 ? ttl : 0)
+		entry.expiresAt = expiresAt
 		entry.refreshAt =
 			entry.expiresAt === undefined
 				? undefined
@@ -174,7 +202,7 @@ export function createCache<V = unknown>(
 			fn: () => Promise<T> | T,
 			setOptions?: CacheSetOptions<T>
 		): Promise<T> {
-			assertStaleMargin(setOptions?.staleMarginMs)
+			assertSetOptions(setOptions)
 			const existing = lookup(key)
 			if (existing?.inflight) {
 				promote(key, existing)
@@ -230,6 +258,7 @@ export function createCache<V = unknown>(
 			value: T,
 			setOptions?: CacheSetOptions<T>
 		): void {
+			assertSetOptions(setOptions)
 			const currentTime = now()
 			const entry = fill({ hasValue: false }, value, currentTime, setOptions)
 			if (isExpired(entry, currentTime)) {
@@ -237,6 +266,18 @@ export function createCache<V = unknown>(
 			} else {
 				write(key, entry)
 			}
+		},
+		keys(): string[] {
+			const currentTime = now()
+			const live: string[] = []
+			for (const [key, entry] of store) {
+				if (hasFreshValue(entry, currentTime)) {
+					live.push(key)
+				} else if (!entry.inflight) {
+					store.delete(key)
+				}
+			}
+			return live
 		},
 		delete(key: string): void {
 			store.delete(key)

@@ -587,16 +587,20 @@ import { createCache } from 'hanzio'
 const tokens = createCache<string>({ defaultTtlMs: 50 * 60_000, maxEntries: 100 })
 const token = await tokens.getOrSet('auth', () => login())
 tokens.delete('auth')
+tokens.keys() // keys of entries that haven't expired
 ```
 
-For token-style entries, `ttlMs` can be computed from the value and
+For token-style entries, compute the expiry from the value: `ttlMs` for a
+relative lifetime, or `expiresAt` for an absolute one (a `Date` or epoch ms).
 `staleMarginMs` refreshes the entry early (`get` still returns the old value
-until it really expires).
+until it really expires). An expiry that is already past (a zero, negative or
+NaN `ttlMs`, or a past `expiresAt`) caches nothing, and `getOrSet` still
+returns the value.
 
 ```ts
-const tokens = createCache<{ accessToken: string; expiresIn: number }>()
+const tokens = createCache<{ accessToken: string; expiresAt: string }>()
 const token = await tokens.getOrSet('shopify', fetchAccessToken, {
-	ttlMs: (token) => token.expiresIn * 1000,
+	expiresAt: (token) => new Date(token.expiresAt),
 	staleMarginMs: 60_000
 })
 ```

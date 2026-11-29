@@ -148,6 +148,80 @@ describe('createCache', () => {
 		expect(cache.get('k')).toBeUndefined()
 	})
 
+	test('expiresAt sets an absolute expiry from a Date, epoch ms or the value', async () => {
+		let time = 1_000
+		const cache = createCache({ now: () => time, defaultTtlMs: 10 })
+		cache.set('date', 1, { expiresAt: new Date(1_500) })
+		cache.set('ms', 2, { expiresAt: 2_000 })
+		const token = await cache.getOrSet(
+			'token',
+			async () => ({ accessToken: 't', expiresAt: 3_000 }),
+			{ expiresAt: (value) => value.expiresAt, staleMarginMs: 100 }
+		)
+		expect(token.accessToken).toBe('t')
+
+		// expiresAt replaces defaultTtlMs.
+		time = 1_499
+		expect(cache.keys().sort()).toEqual(['date', 'ms', 'token'])
+		time = 1_500
+		expect(cache.has('date')).toBe(false)
+		time = 1_999
+		expect(cache.get<number>('ms')).toBe(2)
+		time = 2_000
+		expect(cache.has('ms')).toBe(false)
+
+		// staleMarginMs counts back from expiresAt.
+		time = 2_900
+		let calls = 0
+		await cache.getOrSet(
+			'token',
+			async () => {
+				calls++
+				return { accessToken: 'u', expiresAt: 9_000 }
+			},
+			{ expiresAt: (value) => value.expiresAt, staleMarginMs: 100 }
+		)
+		expect(calls).toBe(1)
+	})
+
+	test('an expiresAt in the past or an invalid Date stores nothing', async () => {
+		const cache = createCache({ now: () => 1_000 })
+		cache.set('a', 1)
+		cache.set('a', 2, { expiresAt: 999 })
+		cache.set('b', 1, { expiresAt: new Date(Number.NaN) })
+		expect(cache.size).toBe(0)
+		expect(
+			await cache.getOrSet('c', async () => 'v', { expiresAt: new Date(0) })
+		).toBe('v')
+		expect(cache.has('c')).toBe(false)
+	})
+
+	test('ttlMs and expiresAt together throw', async () => {
+		const cache = createCache()
+		expect(() => cache.set('a', 1, { ttlMs: 10, expiresAt: 10 })).toThrow(
+			'ttlMs or expiresAt'
+		)
+		await expect(
+			cache.getOrSet('a', async () => 1, { ttlMs: 10, expiresAt: 10 })
+		).rejects.toThrow('ttlMs or expiresAt')
+		expect(cache.has('a')).toBe(false)
+	})
+
+	test('keys lists live entries only', async () => {
+		let time = 0
+		const cache = createCache({ now: () => time })
+		cache.set('a', 1, { ttlMs: 10 })
+		cache.set('b', 2)
+		const gate = Promise.withResolvers<number>()
+		const pending = cache.getOrSet('pending', () => gate.promise)
+		expect(cache.keys()).toEqual(['a', 'b'])
+		time = 10
+		expect(cache.keys()).toEqual(['b'])
+		gate.resolve(3)
+		await pending
+		expect(cache.keys()).toEqual(['b', 'pending'])
+	})
+
 	test('concurrent getOrSet waiters observe ttlMs(value) errors and filled entries identically', async () => {
 		const cache = createCache()
 		const gate = Promise.withResolvers<string>()
