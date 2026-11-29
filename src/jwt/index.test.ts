@@ -1,5 +1,11 @@
 import { describe, expect, spyOn, test } from 'bun:test'
-import { jwtDecode, jwtSign, jwtVerify, jwtVerifyResult } from '.'
+import {
+	jwtDecode,
+	jwtDecodePayload,
+	jwtSign,
+	jwtVerify,
+	jwtVerifyResult
+} from '.'
 
 const secret = 'test-secret-at-least-32-chars-long!!'
 const now = () => Math.floor(Date.now() / 1000)
@@ -122,6 +128,25 @@ describe('jwt', () => {
 		expect(jwtDecode('garbage')).toBeNull()
 	})
 
+	test('jwtDecode needs a string alg; jwtDecodePayload ignores the header', async () => {
+		const payload = b64url({ sub: 'user-1', exp: 1 })
+		const noAlg = `${b64url({ typ: 'JWT' })}.${payload}.sig`
+		const notJson = `notjson.${payload}.`
+
+		expect(jwtDecode(noAlg)).toBeNull()
+		expect(jwtDecode(notJson)).toBeNull()
+		expect(jwtDecodePayload(noAlg)).toEqual({ sub: 'user-1', exp: 1 })
+		expect(jwtDecodePayload(notJson)).toEqual({ sub: 'user-1', exp: 1 })
+
+		const token = await jwtSign({ sub: 'user-2' }, secret)
+		expect(jwtDecodePayload<{ sub: string }>(token)?.sub).toBe('user-2')
+
+		expect(jwtDecodePayload('garbage')).toBeNull()
+		expect(jwtDecodePayload(`a.${payload}`)).toBeNull()
+		expect(jwtDecodePayload(`a.${b64url([])}.b`)).toBeNull()
+		expect(jwtDecodePayload(`a.${btoa('{')}.b`)).toBeNull()
+	})
+
 	test('rejects empty secret upfront in jwtSign and jwtVerifyResult', async () => {
 		await expect(jwtSign({ sub: 'u' }, '')).rejects.toThrow(
 			'JWT secret must not be empty'
@@ -202,6 +227,11 @@ describe('jwt', () => {
 				void _badRole
 			}
 			const decodedRole: 'admin' | 'member' | undefined = decoded?.payload.role
+			const payloadRole: 'admin' | 'member' | undefined =
+				jwtDecodePayload<UserClaims>(token)?.role
+			// @ts-expect-error the payload may be null
+			jwtDecodePayload<UserClaims>(token).sub
+			void payloadRole
 
 			// @ts-expect-error payload must be an object
 			await jwtSign('not-an-object', secret)

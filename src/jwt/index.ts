@@ -190,28 +190,38 @@ export async function jwtVerifyResult<Payload extends object = JWTPayload>(
 	return { ok: true, data: payload as unknown as Payload, error: null }
 }
 
-/** Decodes header and payload WITHOUT verifying the signature. Never trust the result for auth. */
+/**
+ * Decodes header and payload WITHOUT verifying the signature. Never trust the
+ * result for auth. `null` unless the token has three base64url parts, a JSON
+ * object payload, and a JSON object header with a string `alg`.
+ */
 export function jwtDecode<Payload extends object = JWTPayload>(
 	token: string
 ): { header: JwtHeader; payload: Payload } | null {
 	const parts = token.split('.')
-	if (parts.length !== 3 || !parts.every((part) => BASE64URL.test(part))) {
-		return null
+	if (parts.length !== 3) return null
+	const header = decodePart(parts[0] as string)
+	const payload = decodePart(parts[1] as string)
+	if (!header || typeof header.alg !== 'string' || !payload) return null
+	if (!BASE64URL.test(parts[2] as string)) return null
+	return {
+		header: header as JwtHeader,
+		payload: payload as unknown as Payload
 	}
+}
 
-	try {
-		const header = decodeJson(parts[0] as string)
-		const payload = decodeJson(parts[1] as string)
-		if (!isRecord(header) || typeof header.alg !== 'string') return null
-		if (!isRecord(payload)) return null
-
-		return {
-			header: header as JwtHeader,
-			payload: payload as unknown as Payload
-		}
-	} catch {
-		return null
-	}
+/**
+ * Decodes only the payload, WITHOUT verifying the signature, for clients that
+ * read claims such as `exp` from a token they did not sign. The header is not
+ * read, so a header without `alg` still decodes. `null` unless the token has
+ * three parts and its payload is a JSON object.
+ */
+export function jwtDecodePayload<Payload extends object = JWTPayload>(
+	token: string
+): Payload | null {
+	const parts = token.split('.')
+	if (parts.length !== 3) return null
+	return decodePart(parts[1] as string) as Payload | null
 }
 
 function fail(code: JwtVerifyErrorCode): Result<never, JwtVerifyError> {
@@ -256,6 +266,13 @@ function encodeJson(value: JWTPayload): string {
 	return encodeBase64Url(utf8Encode(JSON.stringify(value)))
 }
 
-function decodeJson(value: string): unknown {
-	return JSON.parse(utf8Decode(decodeBase64Url(value)))
+/** A base64url JSON object, or `null` for anything else. */
+function decodePart(value: string): Record<string, unknown> | null {
+	if (!BASE64URL.test(value)) return null
+	try {
+		const decoded: unknown = JSON.parse(utf8Decode(decodeBase64Url(value)))
+		return isRecord(decoded) ? decoded : null
+	} catch {
+		return null
+	}
 }

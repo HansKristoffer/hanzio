@@ -1,11 +1,11 @@
 ---
-description: JWT sign/verify/decode using built-in Web Crypto HMAC (HS256/HS384/HS512).
+description: JWT sign/verify/decode using built-in Web Crypto HMAC (HS256/HS384/HS512), plus payload-only decoding.
 ---
 
 # hanzio/jwt
 
 ```ts
-import { jwtDecode, jwtSign, jwtVerify, jwtVerifyResult } from 'hanzio/jwt'
+import { jwtDecode, jwtDecodePayload, jwtSign, jwtVerify, jwtVerifyResult } from 'hanzio/jwt'
 
 const token = await jwtSign({ sub: 'user-1' }, secret, {
 	expiresIn: 60 * 60, // seconds
@@ -26,7 +26,20 @@ if (!result.ok) console.log(result.error.code) // 'expired', 'invalid_signature'
 
 // Unverified: for reading claims client-side, never for auth
 const decoded = jwtDecode(token) // { header, payload } | null
+const claims = jwtDecodePayload<{ exp?: number }>(token) // payload | null
 ```
+
+## Decoding
+
+Neither decoder checks the signature or any claim.
+
+- `jwtDecode` returns `null` unless the header is a JSON object with a string
+  `alg`, so a token whose header lacks `alg` decodes to `null`.
+- `jwtDecodePayload` does not read the header. Use it to read claims, such as
+  `exp` on an API's access token, when only the payload matters.
+
+Both return `null` for anything that is not three dot-separated parts with a
+base64url JSON object payload.
 
 ## Signing
 
