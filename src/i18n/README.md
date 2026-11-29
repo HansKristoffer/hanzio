@@ -345,4 +345,16 @@ rules: {
 `runtime` also decides plural keys in the generated map: vue-i18n's `a | b`
 messages and i18next's `key_one`/`key_other` (merged into `key`) take a
 `count`. The same checks are available as `validateCatalogs(config, { root })`
-and `writeCatalogTypes(config, { root })`.
+and `writeCatalogTypes(config, { root })`. For a rule of your own,
+`readLocaleMessages` reads a locale's file or area folder the way the check
+does:
+
+```ts
+import { flattenMessages } from 'hanzio/i18n'
+import { readLocaleMessages } from 'hanzio/i18n/check'
+
+for (const catalog of config.catalogs) {
+	const { messages } = readLocaleMessages(catalog, 'da', { root })
+	if (messages) checkCopy(flattenMessages(messages))
+}
+```

@@ -197,6 +197,29 @@ function readLocale(dir: string, catalog: string, locale: string) {
 	}
 }
 
+/**
+ * One locale's messages as the check reads them: `<dir>/<locale>.json`, else
+ * its folder of area files, with `catalog.dir` relative to `root`. `messages`
+ * is missing when the locale cannot be read; `issues` says why, and also lists
+ * problems in messages that were read, such as text that is not NFC.
+ *
+ * ```ts
+ * const { messages } = readLocaleMessages(config.catalogs[0], 'da', { root })
+ * ```
+ */
+export function readLocaleMessages(
+	catalog: Pick<CatalogConfig, 'name' | 'dir'>,
+	locale: string,
+	options: { root: string }
+): { messages?: Messages; issues: CatalogIssue[] } {
+	const { messages, issues } = readLocale(
+		join(options.root, catalog.dir),
+		catalog.name,
+		locale
+	)
+	return messages ? { messages, issues } : { issues }
+}
+
 /** Locales with a `<locale>.json` file or a `<locale>/` folder of JSON files. */
 function discoverLocales(dir: string) {
 	const locales = new Set(

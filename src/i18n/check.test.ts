@@ -15,6 +15,7 @@ import {
 	type CatalogConfig,
 	type ContentRulesConfig,
 	defineI18nConfig,
+	readLocaleMessages,
 	validateCatalogs,
 	writeCatalogTypes
 } from './check'
@@ -494,6 +495,38 @@ describe('area folders', () => {
 				catalog: 'platform',
 				message:
 					'1 unused key(s) under "settings" - nothing in src references them: settings.dead'
+			}
+		])
+	})
+
+	test('readLocaleMessages reads a locale as the check does', () => {
+		const root = tree({
+			'src/locales/en/vault-io.json': { title: 'Import {name}' },
+			'src/locales/en/settings.json': { save: 'Save' },
+			'src/locales/da.json': '{"save":'
+		})
+		const [catalog] = config.catalogs
+		expect(readLocaleMessages(catalog, 'en', { root })).toEqual({
+			messages: {
+				settings: { save: 'Save' },
+				vaultIo: { title: 'Import {name}' }
+			},
+			issues: []
+		})
+		const broken = readLocaleMessages(catalog, 'da', { root })
+		expect(broken.messages).toBeUndefined()
+		expect(broken.issues).toEqual([
+			{
+				catalog: 'platform',
+				locale: 'da',
+				message: expect.stringContaining('invalid JSON')
+			}
+		])
+		expect(readLocaleMessages(catalog, 'nb', { root }).issues).toEqual([
+			{
+				catalog: 'platform',
+				locale: 'nb',
+				message: 'missing locale file: nb.json'
 			}
 		])
 	})
