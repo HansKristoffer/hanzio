@@ -110,16 +110,42 @@ describe('createCache', () => {
 		).toThrow('Infinity')
 
 		const cache = createCache()
-		expect(() => cache.set('a', 1, { ttlMs: -10 })).toThrow('-10')
-		expect(() => cache.set('a', 1, { ttlMs: Number.NaN })).toThrow('NaN')
 		expect(() => cache.set('a', 1, { staleMarginMs: -2 })).toThrow('-2')
 		await expect(
-			cache.getOrSet('a', async () => 1, { ttlMs: -3 })
-		).rejects.toThrow('-3')
-		await expect(
-			cache.getOrSet('a', async () => 1, { ttlMs: () => Number.NaN })
+			cache.getOrSet('a', async () => 1, { staleMarginMs: Number.NaN })
 		).rejects.toThrow('NaN')
 		expect(cache.has('a')).toBe(false)
+	})
+
+	test('a negative or NaN per-call ttlMs means already expired', async () => {
+		const cache = createCache()
+		cache.set('a', 1)
+		cache.set('a', 2, { ttlMs: -10 })
+		expect(cache.get('a')).toBeUndefined()
+		cache.set('b', 1, { ttlMs: Number.NaN })
+		cache.set('c', 1, { ttlMs: () => -1 })
+		expect(cache.has('b')).toBe(false)
+		expect(cache.has('c')).toBe(false)
+		expect(cache.size).toBe(0)
+
+		// getOrSet still hands back the computed value, it just isn't cached.
+		let calls = 0
+		const fn = async () => ++calls
+		expect(await cache.getOrSet('d', fn, { ttlMs: -3 })).toBe(1)
+		expect(await cache.getOrSet('d', fn, { ttlMs: () => Number.NaN })).toBe(2)
+		expect(cache.has('d')).toBe(false)
+		expect(cache.size).toBe(0)
+	})
+
+	test('an already expired getOrSet refresh drops the stale value', async () => {
+		let time = 0
+		const cache = createCache({ now: () => time, staleMarginMs: 20 })
+		cache.set('k', 'old', { ttlMs: 100 })
+		time = 90
+		expect(await cache.getOrSet('k', async () => 'new', { ttlMs: -1 })).toBe(
+			'new'
+		)
+		expect(cache.get('k')).toBeUndefined()
 	})
 
 	test('concurrent getOrSet waiters observe ttlMs(value) errors and filled entries identically', async () => {

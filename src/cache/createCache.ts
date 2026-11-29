@@ -8,7 +8,11 @@ type Entry = {
 }
 
 export type CacheSetOptions<T = unknown> = {
-	/** Lifetime of the entry; a function derives it from the value (e.g. a token's `expires_in`). */
+	/**
+	 * Lifetime of the entry; a function derives it from the value (e.g. a
+	 * token's `expires_in`). Zero, negative or NaN means already expired: the
+	 * value isn't stored, though getOrSet still returns it.
+	 */
 	ttlMs?: number | ((value: T) => number) | undefined
 	/** getOrSet recomputes this long before expiry; get still returns the entry until it expires. */
 	staleMarginMs?: number | undefined
@@ -47,9 +51,11 @@ export type KeyValueCache<V = unknown> = {
 	readonly size: number
 }
 
-function assertTtl(label: string, value: number | undefined): void {
+function assertDefaultTtl(value: number | undefined): void {
 	if (value !== undefined && !(value >= 0)) {
-		throw new RangeError(`${label} must be a non-negative number, got ${value}`)
+		throw new RangeError(
+			`defaultTtlMs must be a non-negative number, got ${value}`
+		)
 	}
 }
 
@@ -59,14 +65,6 @@ function assertStaleMargin(value: number | undefined): void {
 			`staleMarginMs must be a non-negative finite number, got ${value}`
 		)
 	}
-}
-
-function validateSetOptions<T>(setOptions?: CacheSetOptions<T>): void {
-	if (!setOptions) return
-	if (typeof setOptions.ttlMs === 'number') {
-		assertTtl('ttlMs', setOptions.ttlMs)
-	}
-	assertStaleMargin(setOptions.staleMarginMs)
 }
 
 /** A small in-memory key/value cache with TTL, LRU bound and in-flight dedupe. */
@@ -80,7 +78,9 @@ export function createCache<V = unknown>(
 		now = Date.now
 	} = options
 
-	assertTtl('defaultTtlMs', defaultTtlMs)
+	// A per-call ttlMs is often computed and may already be in the past; a
+	// cache-wide default is configuration, so a bad one is a bug worth throwing.
+	assertDefaultTtl(defaultTtlMs)
 	assertStaleMargin(defaultStaleMarginMs)
 	if (
 		maxEntries !== undefined &&
@@ -93,7 +93,8 @@ export function createCache<V = unknown>(
 
 	const store = new Map<string, Entry>()
 
-	// Stores `value` on `entry` with an expiry counted from `startedAt`.
+	// Stores `value` on `entry` with an expiry counted from `startedAt`. The
+	// caller drops the entry when it comes back already expired.
 	const fill = <T>(
 		entry: Entry,
 		value: T,
@@ -104,10 +105,11 @@ export function createCache<V = unknown>(
 			setOptions
 		assertStaleMargin(staleMarginMs)
 		const ttl = typeof ttlMs === 'function' ? ttlMs(value) : ttlMs
-		assertTtl('ttlMs', ttl)
 		entry.value = value
 		entry.hasValue = true
-		entry.expiresAt = ttl === undefined ? undefined : startedAt + ttl
+		// `ttl >= 0` is false for NaN, so NaN expires like a negative ttl.
+		entry.expiresAt =
+			ttl === undefined ? undefined : startedAt + (ttl >= 0 ? ttl : 0)
 		entry.refreshAt =
 			entry.expiresAt === undefined
 				? undefined
@@ -172,7 +174,7 @@ export function createCache<V = unknown>(
 			fn: () => Promise<T> | T,
 			setOptions?: CacheSetOptions<T>
 		): Promise<T> {
-			validateSetOptions(setOptions)
+			assertStaleMargin(setOptions?.staleMarginMs)
 			const existing = lookup(key)
 			if (existing?.inflight) {
 				promote(key, existing)
@@ -194,6 +196,9 @@ export function createCache<V = unknown>(
 			const inflight = (async () => fn())()
 				.then((value) => {
 					fill(entry, value, startedAt, setOptions)
+					if (isExpired(entry) && store.get(key) === entry) {
+						store.delete(key)
+					}
 					return value
 				})
 				.catch((error: unknown) => {
@@ -225,7 +230,13 @@ export function createCache<V = unknown>(
 			value: T,
 			setOptions?: CacheSetOptions<T>
 		): void {
-			write(key, fill({ hasValue: false }, value, now(), setOptions))
+			const currentTime = now()
+			const entry = fill({ hasValue: false }, value, currentTime, setOptions)
+			if (isExpired(entry, currentTime)) {
+				store.delete(key)
+			} else {
+				write(key, entry)
+			}
 		},
 		delete(key: string): void {
 			store.delete(key)
