@@ -1,5 +1,17 @@
 # Changelog
 
+## [5.0.0](https://github.com/HansKristoffer/hanzio/compare/v4.0.2...v5.0.0) (2026-11-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* tighten helper types, speed up hot paths and fix edge cases for 5.0 ([#45](https://github.com/HansKristoffer/hanzio/issues/45))
+
+### Features
+
+* **api-wrapper:** read-only API probe and clearer errors for building API clients ([#44](https://github.com/HansKristoffer/hanzio/issues/44)) ([bf725fe](https://github.com/HansKristoffer/hanzio/commit/bf725fee73ec4295c70d091c81ea366f62aa9861))
+* tighten helper types, speed up hot paths and fix edge cases for 5.0 ([#45](https://github.com/HansKristoffer/hanzio/issues/45)) ([3c416ea](https://github.com/HansKristoffer/hanzio/commit/3c416ea388b0f0280cb2d02935cb8f8f4e1e0d86))
+
 ## [4.0.2](https://github.com/HansKristoffer/hanzio/compare/v4.0.1...v4.0.2) (2026-11-23)
 
 
