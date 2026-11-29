@@ -668,6 +668,8 @@ export async function raceAbort<T>(
 export type LatestGuard = {
 	/** Starts a new generation; earlier tokens become stale. */
 	next(): number
+	/** Reads the latest token without starting a new generation (`0` before the first). */
+	current(): number
 	isCurrent(token: number): boolean
 	/** Marks every outstanding token stale. */
 	invalidate(): void
@@ -679,16 +681,17 @@ export type LatestGuard = {
 
 /** Ignores results of async work superseded by a newer call. */
 export function createLatestGuard(): LatestGuard {
-	let current = 0
-	const isCurrent = (token: number) => token > 0 && token === current
+	let latest = 0
+	const isCurrent = (token: number) => token > 0 && token === latest
 	return {
-		next: () => ++current,
+		next: () => ++latest,
+		current: () => latest,
 		isCurrent,
 		invalidate: () => {
-			current++
+			latest++
 		},
 		async run(fn) {
-			const token = ++current
+			const token = ++latest
 			try {
 				const value = await fn()
 				return isCurrent(token) ? { stale: false, value } : { stale: true }

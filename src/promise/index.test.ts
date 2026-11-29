@@ -364,6 +364,18 @@ describe('promise utilities', () => {
 		).rejects.toThrow('current')
 	})
 
+	test('createLatestGuard current() reads the token without advancing it', () => {
+		const guard = createLatestGuard()
+		expect(guard.current()).toBe(0)
+		const token = guard.next()
+		expect(guard.current()).toBe(token)
+		expect(guard.current()).toBe(token)
+		expect(guard.isCurrent(token)).toBe(true)
+		guard.invalidate()
+		expect(guard.isCurrent(token)).toBe(false)
+		expect(guard.current()).not.toBe(token)
+	})
+
 	test('createLatestGuard treats token 0 as stale before next()', () => {
 		const guard = createLatestGuard()
 		expect(guard.isCurrent(0)).toBe(false)

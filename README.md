@@ -536,7 +536,9 @@ const result = await raceAbort(sdkCallWithoutSignalSupport(), signal)
 ```
 
 `createLatestGuard` ignores results from outdated async calls (e.g. a search
-box where an old request resolves after a newer one).
+box where an old request resolves after a newer one). `next()` starts a new
+generation and returns its token; `current()` reads the latest token without
+advancing it.
 
 ```ts
 import { createLatestGuard } from 'hanzio'
