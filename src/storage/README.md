@@ -4,7 +4,7 @@ description: Typed persisted values over localStorage/sessionStorage or async st
 
 # hanzio/storage
 
-`createStorageItem` wraps one key in `localStorage` (or any `SyncStorageLike`) as a typed value. It never throws:
+`createStorageItem` wraps one key in `localStorage` (or any store with `getItem` and `setItem`) as a typed value. It never throws:
 
 - A missing, corrupt (bad JSON) or invalid (`parse` throws) value reads as `fallback`. `fallback` is returned by reference, so treat object/array fallbacks as immutable rather than mutating the result of `get()`.
 - When the storage throws (quota exceeded, Safari private mode, sandboxed iframes), the latest `set`/`remove` is kept in memory for that item, so reads stay consistent for the session.
@@ -30,13 +30,45 @@ panelPrefs.remove()
 const stop = panelPrefs.subscribe((prefs) => console.log(prefs))
 ```
 
-Use `sessionStorage` or plain strings:
+## Choosing the storage
+
+`storage` is one of:
+
+- a store with `getItem` and `setItem`. Without `removeItem`, `remove()` (and `set` of a value that serializes to nothing) writes the serialized `fallback` instead.
+- `null`: don't persist. The value lives in memory for this item only, and `subscribe` never fires.
+- a function returning either, called on every access. Reading `sessionStorage` throws in sandboxed iframes and does not exist outside browsers; behind a function, a throw counts as `null`.
+
+```ts
+const returnPath = createStorageItem({
+	key: 'billing.returnPath',
+	fallback: null,
+	storage: () => sessionStorage,
+	parse: z.string().nullable().parse
+})
+```
+
+Plain strings, stored without JSON quotes:
+
+```ts
+import { createStorageItem, rawStringCodec } from 'hanzio/storage'
+
+const locale = createStorageItem({ key: 'locale', fallback: 'en', ...rawStringCodec })
+
+const theme = createStorageItem({
+	key: 'theme',
+	fallback: 'light',
+	...rawStringCodec,
+	// Annotate `raw` next to a spread, or TypeScript can't infer the type.
+	parse: (raw: unknown) => (raw === 'dark' ? 'dark' : 'light')
+})
+```
+
+Other formats take `serialize` and `deserialize`:
 
 ```ts
 const sendOnEnter = createStorageItem({
 	key: 'send-on-enter',
 	fallback: false,
-	storage: sessionStorage,
 	serialize: String,
 	deserialize: (raw) => raw === 'true'
 })
@@ -44,7 +76,7 @@ const sendOnEnter = createStorageItem({
 
 ## Async stores
 
-`createAsyncStorageItem` takes the same options, but `storage` is required and the methods return promises. It never rejects.
+`createAsyncStorageItem` takes the same options, but `storage` is a required `AsyncStorageLike` (with `removeItem`) and the methods return promises. It never rejects.
 
 ```ts
 import AsyncStorage from '@react-native-async-storage/async-storage'
@@ -64,8 +96,9 @@ await readIds.set([...(await readIds.get()), 'abc'])
 
 | Export | Description |
 | --- | --- |
-| `createStorageItem(options)` | `{ key, get, set, remove, subscribe }` over a `SyncStorageLike` (default `localStorage`). |
+| `createStorageItem(options)` | `{ key, get, set, remove, subscribe }` over a store, `null` or a function returning one (default `localStorage`). |
 | `createAsyncStorageItem(options)` | `{ key, get, set, remove }` over an `AsyncStorageLike`. |
 | `createMemoryStorage()` | A `Map`-backed `SyncStorageLike`, for tests and SSR. |
+| `rawStringCodec` | `{ serialize, deserialize }` that store strings as they are; spread it into the options. |
 
 Options: `key`, `fallback`, `storage`, `parse` (validate the deserialized value; throwing means `fallback`), `serialize` (default `JSON.stringify`), `deserialize` (default `JSON.parse`).
