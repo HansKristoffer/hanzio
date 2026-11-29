@@ -541,7 +541,7 @@ export async function validateCatalogs(
 				if (source !== undefined) {
 					if (rules.identicalLabel(key, locale, source, value)) {
 						report(
-							`"${key}" is identical to ${baseLocale}: "${value}" - translate it, or allow it in rules.identical.allowKeys if it is correct as-is`,
+							`"${key}" is identical to ${baseLocale}: "${value}" - translate it, or allow the key in rules.identical.allowKeys or its words in rules.identical.sharedWords if it is correct as-is`,
 							locale
 						)
 					}

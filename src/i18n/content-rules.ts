@@ -37,6 +37,24 @@ export type ContentRulesConfig<Locale extends string = string> = {
 		brands?: readonly string[]
 		/** Keys correct as-is, in the listed locales or `'all'`. */
 		allowKeys?: Readonly<Record<string, readonly Locale[] | 'all'>>
+		/**
+		 * Words every locale writes the same (`'Status'`, a brand's own words),
+		 * compared ignoring case. A value made only of them is correct as-is.
+		 */
+		sharedWords?: readonly string[]
+		/** Single words count too, so `'Save'` left as `'Save'` is flagged. */
+		strict?: boolean
+		/**
+		 * Skip values with a letter outside ASCII, which in an English base are
+		 * usually names. Default `true`; turn it off for a base language with
+		 * its own letters.
+		 */
+		skipNonAscii?: boolean
+		/**
+		 * Skip values with a link, path, email or selector. Default `true`;
+		 * `false` checks the words around it instead.
+		 */
+		skipNonProse?: boolean
 	}
 }
 
@@ -85,6 +103,8 @@ const DEFAULT_BRANDS = ['API', 'URL', 'SMS', 'CSV', 'PDF', 'ID', 'OK']
 const NON_ASCII_LETTER = /(?![A-Za-z])\p{L}/u
 /** Paths, selectors, domains, emails and colour codes are not prose. */
 const NON_PROSE = /[/@#=_{}[\]<>]|\.[a-z]{2,}/
+/** A whitespace-free run holding a NON_PROSE character: `lasauna.dk`, `/settings`. */
+const NON_PROSE_TOKEN = /\S*(?:[/@#=_{}[\]<>]|\.[a-z]{2,})\S*/g
 
 /** Compiles the configured rules once; each detector returns why, or null. */
 export function createContentRules(config: ContentRulesConfig = {}) {
@@ -121,7 +141,14 @@ export function createContentRules(config: ContentRulesConfig = {}) {
 		`^[^\\p{L}]*$|^(?:${brands.map(escapeRegExp).join('|')})${WORD_END}`,
 		'iu'
 	)
-	const identicalAllow = config.identical?.allowKeys ?? {}
+	const identical = config.identical ?? {}
+	const identicalAllow = identical.allowKeys ?? {}
+	const sharedWords = new Set(
+		(identical.sharedWords ?? []).map((word) => word.toLowerCase())
+	)
+	const strict = identical.strict ?? false
+	const skipNonAscii = identical.skipNonAscii ?? true
+	const skipNonProse = identical.skipNonProse ?? true
 	const isAllowedIdentical = (key: string, locale: string) => {
 		const locales = Object.hasOwn(identicalAllow, key)
 			? identicalAllow[key]
@@ -168,8 +195,8 @@ export function createContentRules(config: ContentRulesConfig = {}) {
 
 		/**
 		 * A translation of two or more words identical to its source ("Document
-		 * name", a whole English sentence). Single words stay out of scope:
-		 * "Status" and "Email" are correct in many languages.
+		 * name", a whole English sentence). Single words stay out of scope unless
+		 * `strict`: "Status" and "Email" are correct in many languages.
 		 */
 		identicalLabel(
 			key: string,
@@ -179,10 +206,18 @@ export function createContentRules(config: ContentRulesConfig = {}) {
 		): boolean {
 			if (source !== translated) return false
 			if (isAllowedIdentical(key, locale) || isExempt(key)) return false
-			const value = translated.replace(/\{\w+\}/g, ' ').trim()
-			if (NON_PROSE.test(value) || brandOrSymbols.test(value)) return false
-			if (NON_ASCII_LETTER.test(value)) return false
-			return (value.match(/\p{L}{2,}/gu) ?? []).length >= 2
+			let value = translated.replace(/\{\w+\}/g, ' ').trim()
+			if (brandOrSymbols.test(value)) return false
+			if (skipNonAscii && NON_ASCII_LETTER.test(value)) return false
+			if (NON_PROSE.test(value)) {
+				if (skipNonProse) return false
+				value = value.replace(NON_PROSE_TOKEN, ' ')
+			}
+			const words = value.match(strict ? /\p{L}+/gu : /\p{L}{2,}/gu) ?? []
+			return (
+				words.length >= (strict ? 1 : 2) &&
+				words.some((word) => !sharedWords.has(word.toLowerCase()))
+			)
 		}
 	}
 }

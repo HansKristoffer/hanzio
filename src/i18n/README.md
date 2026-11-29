@@ -300,8 +300,11 @@ What `check` reports:
   `LABELS[key]`, `x ?? y`), in every locale. `rules.allowCodeShapes` lists the
   exceptions.
 - Translations of two or more words identical to the base value: an untranslated
-  label or sentence. Single words, brands, acronyms, paths and URLs, and
-  `rules.identical.allowKeys` are allowed.
+  label or sentence. Single words, values led by a brand or acronym, values
+  made only of `rules.identical.sharedWords`, and `rules.identical.allowKeys`
+  are allowed. So are values with a link, path or email, and values with a
+  letter outside ASCII (usually a name in an English base); see below to
+  check those too.
 - With `rules.wrongLanguage`: base values written in that language (two marker
   words, or one plus one of its `letters`).
 - With `rules.bannedWords`: `everywhere` words in any catalog, `translations`
@@ -317,6 +320,24 @@ What `check` reports:
 - `sameValues`: a key two catalogs of a group both have, with different text
   in a locale. i18next's `{{name}}` counts as `{name}`; plural keys
   (`key_one`) compare as written.
+
+The identical-value rule is tuned for an English base and labels that many
+languages share. Tighten it per app:
+
+```ts
+rules: {
+	identical: {
+		// Single words count too: "Save" shipped as "Save" fails.
+		strict: true,
+		// Words every locale writes the same, ignoring case.
+		sharedWords: ['La', 'Sauna', 'Status', 'Video', 'OK'],
+		// Check "Book at lasauna.dk today" by the words around the link.
+		skipNonProse: false,
+		// Check values with æ, ø or å too, e.g. for a Danish base.
+		skipNonAscii: false
+	}
+}
+```
 
 `runtime` also decides plural keys in the generated map: vue-i18n's `a | b`
 messages and i18next's `key_one`/`key_other` (merged into `key`) take a

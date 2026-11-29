@@ -989,6 +989,69 @@ describe('identical labels', () => {
 		).toBe(false)
 	})
 
+	test('skipNonProse: false checks the words around a link, path or email', () => {
+		const checked = createContentRules({ identical: { skipNonProse: false } })
+		const sentence = 'Book your session at lasauna.dk today'
+		expect(rules.identicalLabel('k', 'da', sentence, sentence)).toBe(false)
+		expect(checked.identicalLabel('k', 'da', sentence, sentence)).toBe(true)
+		const path = 'Open /settings/billing to pay'
+		expect(checked.identicalLabel('k', 'da', path, path)).toBe(true)
+		// Nothing but the link and one word is left: still not a sentence.
+		for (const value of [
+			'https://example.com',
+			'support@example.com',
+			'.vehicle-sidebar',
+			'Visit example.com'
+		]) {
+			expect(checked.identicalLabel('k', 'da', value, value)).toBe(false)
+		}
+	})
+
+	test('skipNonAscii: false checks values with non-ASCII letters', () => {
+		const checked = createContentRules({ identical: { skipNonAscii: false } })
+		const value = 'Vælg en dato'
+		expect(rules.identicalLabel('k', 'en', value, value)).toBe(false)
+		expect(checked.identicalLabel('k', 'en', value, value)).toBe(true)
+	})
+
+	test('strict counts single words unless every word is shared', () => {
+		const strict = createContentRules({
+			identical: {
+				strict: true,
+				sharedWords: ['La', 'Sauna', 'Status', 'Team']
+			}
+		})
+		expect(rules.identicalLabel('k', 'da', 'Save', 'Save')).toBe(false)
+		expect(strict.identicalLabel('k', 'da', 'Save', 'Save')).toBe(true)
+		expect(strict.identicalLabel('k', 'da', 'Status', 'Status')).toBe(false)
+		expect(strict.identicalLabel('k', 'da', 'status', 'status')).toBe(false)
+		expect(
+			strict.identicalLabel('k', 'da', 'La Sauna Team', 'La Sauna Team')
+		).toBe(false)
+		expect(
+			strict.identicalLabel('k', 'da', 'Status {count}', 'Status {count}')
+		).toBe(false)
+		expect(
+			strict.identicalLabel('k', 'da', '{kind} · {place}', '{kind} · {place}')
+		).toBe(false)
+		expect(strict.identicalLabel('k', 'da', 'Team plan', 'Team plan')).toBe(
+			true
+		)
+	})
+
+	test('sharedWords outside strict lets labels made only of them through', () => {
+		const shared = createContentRules({
+			identical: { sharedWords: ['Status', 'Video'] }
+		})
+		expect(
+			shared.identicalLabel('k', 'da', 'Status Video', 'Status Video')
+		).toBe(false)
+		expect(
+			shared.identicalLabel('k', 'da', 'Status update', 'Status update')
+		).toBe(true)
+		expect(shared.identicalLabel('k', 'da', 'Save', 'Save')).toBe(false)
+	})
+
 	test('an allowed key is only accepted in its locales', () => {
 		expect(
 			rules.identicalLabel('deal.sendEmail', 'da', 'Send email', 'Send email')
