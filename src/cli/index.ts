@@ -1258,6 +1258,45 @@ complete -F ${fn} ${config.name}
 	}
 }
 
+/**
+ * Parses a script's arguments as a one-command CLI and returns the input, so
+ * a script stays top-level code instead of moving into `run`. `--help` prints
+ * the help and exits 0; bad arguments print the error and exit 2.
+ *
+ * @example
+ * const { url, trials } = await scriptInput({
+ * 	name: 'bun run smoke --',
+ * 	description: 'Smoke-test a deploy',
+ * 	input: z.object({ url: z.url(), trials: z.number().default(3) })
+ * })
+ */
+export async function scriptInput<S extends AnyObject>(
+	script: {
+		/** The command line help shows, e.g. `'bun run smoke --'`. */
+		name: string
+		description?: string | undefined
+		usage?: string | undefined
+		examples?: readonly string[] | undefined
+		input: S
+	},
+	argv?: readonly string[],
+	io?: CliIO
+): Promise<z.output<S>> {
+	const { name, ...command } = script
+	let parsed: { input: z.output<S> } | undefined
+	const exitCode = await defineCli({
+		name,
+		commands: defineCommand({
+			...command,
+			run: (input) => {
+				parsed = { input }
+			}
+		})
+	}).run(argv, io)
+	if (!parsed) process.exit(exitCode)
+	return parsed.input
+}
+
 /** The default `output`: nothing for `undefined`, compact JSON with `--json`, strings as-is or indented JSON otherwise. */
 function printResult(result: unknown, ctx: CommandContext) {
 	if (result === undefined) return
