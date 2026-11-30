@@ -51,8 +51,7 @@ jobs:
         with:
           node-version: 22
       - run: bun install --frozen-lockfile
-      - run: bun test
       - run: bun run build
-      - run: node scripts/verify-exports.mjs
-      - run: node scripts/verify-secrets.mjs
-      - run: bun run verify:package
+      # Tests don't read dist, and each verify script packs into its own temporary folder.
+      - name: Test and verify the packed package
+        run: scripts/parallel.sh 'bun test' 'node scripts/verify-exports.mjs' 'node scripts/verify-secrets.mjs' 'bun run verify:package'
