@@ -4,12 +4,16 @@ import {
 	cloudflareWorkerEnvLoader,
 	createSecretSet,
 	defineSecretSet,
+	defineSecretSpec,
 	getSecretEnvironment,
 	infisicalLoader,
+	listInfisicalSecretKeys,
 	processEnvLoader,
+	secret,
 	type SecretEnvironment,
 	type SecretSet
 } from '.'
+import { checkSecretSets, defineSecretsConfig } from './check'
 import {
 	getViteDefine,
 	readPublicConfig as readVitePublicConfig,
@@ -19,11 +23,13 @@ import {
 	cloudflareWorkerEnvLoader as workerEnvLoader,
 	createSecretSet as createWorkerSecretSet,
 	defineSecretSet as defineWorkerSecretSet,
-	readPublicConfig as readWorkerPublicConfig
+	defineSecretSpec as defineWorkerSecretSpec,
+	readPublicConfig as readWorkerPublicConfig,
+	secret as workerSecret
 } from './worker'
 
 describe('secrets: types', () => {
-	test('hanzio/secrets entry point inference and exactOptionalPropertyTypes compatibility', () => {
+	test('per-key descriptors, defineSecretSpec, and exactOptionalPropertyTypes compatibility', () => {
 		const _typeCheck = async (isTest: boolean, signal?: AbortSignal) => {
 			const env: SecretEnvironment = getSecretEnvironment()
 			const sourceLabel: 'process.env' = processEnvLoader.source
@@ -33,10 +39,36 @@ describe('secrets: types', () => {
 				projectId: 'project-a'
 			}
 
-			// Conditional undefined values on optional properties work under exactOptionalPropertyTypes.
-			const set = await defineSecretSet(['DATABASE_URL', 'PORT'], {
-				...infisical,
-				optional: ['SENTRY_DSN', 'RESEND_API_KEY'],
+			const spec = defineSecretSpec(
+				{
+					DATABASE_URL: secret.required(),
+					PORT: secret.optional({
+						default: '3000',
+						schema: z.coerce.number().int().positive()
+					}),
+					FEEDREPLY_BASE_URL: secret.optional({
+						default: 'https://feedreply.app'
+					}),
+					SENTRY_DSN: secret.optional(),
+					OPTIONAL_PORT: secret.optional({ schema: z.coerce.number() }),
+					RESEND_API_KEY: secret.requiredIn(['staging', 'prod']),
+					STRIPE_CONFIG: secret.requiredIn(['prod'], {
+						schema: z
+							.string()
+							.transform((raw) => JSON.parse(raw) as { live: boolean })
+					}),
+					S3_ENDPOINT: secret.required({ infisical: false }),
+					R2_ENDPOINT: secret.optional({ infisical: ['prod'] })
+				},
+				{
+					...infisical,
+					name: 'api',
+					secretPath: '/backend'
+				}
+			)
+
+			// Spec with Infisical config works with optional overrides (including conditional undefined).
+			const set = await defineSecretSet(spec, {
 				loader: isTest ? processEnvLoader : undefined,
 				auth: isTest ? 'http' : undefined,
 				siteUrl: isTest ? 'https://eu.infisical.com' : undefined,
@@ -47,39 +79,75 @@ describe('secrets: types', () => {
 				writeToProcessEnv: isTest ? false : undefined,
 				logger: isTest ? false : undefined,
 				timeoutMs: isTest ? 5_000 : undefined,
-				signal,
-				schema: z.object({
-					DATABASE_URL: z.string(),
-					PORT: z.coerce.number(),
-					SENTRY_DSN: z.string().optional(),
-					RESEND_API_KEY: z.string().optional()
-				})
-			})
-
-			const dbUrl: string = set.secret('DATABASE_URL')
-			const sentry: string | undefined = set.optional('SENTRY_DSN')
-			const port: number = set.parsed().PORT
-			const requiredOnly: { DATABASE_URL: string; PORT: string } = set.secrets()
-			const sources: {
-				DATABASE_URL: string
-				PORT: string
-				SENTRY_DSN?: string
-				RESEND_API_KEY?: string
-			} = set.sources()
-
-			await set.reload({
-				timeoutMs: isTest ? 1_000 : undefined,
 				signal
 			})
 
-			// @ts-expect-error Optional key is not accepted by secret().
-			set.secret('SENTRY_DSN')
-			// @ts-expect-error Required key is not accepted by optional().
-			set.optional('DATABASE_URL')
-			// @ts-expect-error Unknown key is not accepted by secret().
-			set.secret('UNKNOWN')
-			// @ts-expect-error Optional result may be undefined.
-			const _mustBeString: string = set.optional('RESEND_API_KEY')
+			// Exact inferred return types per key:
+			const dbUrl: string = set.get('DATABASE_URL')
+			const port: number = set.get('PORT')
+			const baseUrl: string = set.get('FEEDREPLY_BASE_URL')
+			const sentry: string | undefined = set.get('SENTRY_DSN')
+			const optPort: number | undefined = set.get('OPTIONAL_PORT')
+			const resend: string | undefined = set.get('RESEND_API_KEY')
+			const stripe: { live: boolean } | undefined = set.get('STRIPE_CONFIG')
+
+			// require() narrows optional / requiredIn keys to non-undefined:
+			const requiredSentry: string = set.require('SENTRY_DSN')
+			const requiredOptPort: number = set.require('OPTIONAL_PORT')
+			const requiredResend: string = set.require('RESEND_API_KEY')
+			const requiredStripe: { live: boolean } = set.require('STRIPE_CONFIG')
+
+			const allValues: {
+				DATABASE_URL: string
+				PORT: number
+				FEEDREPLY_BASE_URL: string
+				SENTRY_DSN: string | undefined
+				OPTIONAL_PORT: number | undefined
+				RESEND_API_KEY: string | undefined
+				STRIPE_CONFIG: { live: boolean } | undefined
+				S3_ENDPOINT: string
+				R2_ENDPOINT: string | undefined
+			} = set.values()
+
+			const sources: {
+				DATABASE_URL: string
+				PORT: string
+				FEEDREPLY_BASE_URL: string
+				S3_ENDPOINT: string
+				SENTRY_DSN?: string
+				OPTIONAL_PORT?: string
+				RESEND_API_KEY?: string
+				STRIPE_CONFIG?: string
+				R2_ENDPOINT?: string
+			} = set.sources()
+
+			// Spec metadata is readable on the set:
+			const projectId: string | undefined = set.spec.infisical?.projectId
+
+			// @ts-expect-error Optional key without default may be undefined.
+			const _badSentry: string = set.get('SENTRY_DSN')
+			// @ts-expect-error requiredIn key may be undefined statically.
+			const _badResend: string = set.get('RESEND_API_KEY')
+			// @ts-expect-error Optional schema key may be undefined.
+			const _badOptPort: number = set.get('OPTIONAL_PORT')
+			// @ts-expect-error Port is inferred as number, not string.
+			const _badPort: string = set.get('PORT')
+			// @ts-expect-error Unknown key is rejected by get().
+			set.get('UNKNOWN')
+			// @ts-expect-error Unknown key is rejected by require().
+			set.require('UNKNOWN')
+			// @ts-expect-error Invalid environment in requiredIn is rejected.
+			secret.requiredIn(['production'])
+			// @ts-expect-error Invalid environment in infisical scope is rejected.
+			secret.required({ infisical: ['production'] })
+
+			// Array shorthand still infers literal required string keys:
+			const shortSet = await defineSecretSet(['DATABASE_URL', 'APP_SECRET'], {
+				...infisical
+			})
+			const shortDb: string = shortSet.get('DATABASE_URL')
+			// @ts-expect-error Unknown key rejected on array shorthand set.
+			shortSet.get('MISSING')
 
 			// Missing Infisical fields without a definite loader must fail typechecking.
 			// @ts-expect-error Loader may be undefined, so organizationId and projectId are required.
@@ -87,11 +155,44 @@ describe('secrets: types', () => {
 				loader: isTest ? processEnvLoader : undefined
 			})
 
+			// Bare spec (no Infisical) requires either Infisical options or a definite loader.
+			const bareSpec = defineSecretSpec({ DATABASE_URL: secret.required() })
+			// @ts-expect-error Bare spec cannot omit options.
+			createSecretSet(bareSpec)
+			// @ts-expect-error Bare spec with conditional loader needs Infisical fields.
+			createSecretSet(bareSpec, {
+				loader: isTest ? processEnvLoader : undefined
+			})
+
+			// Spec with Infisical allows zero-arg createSecretSet(spec).
+			const lazyFromSpec = createSecretSet(spec)
+			await lazyFromSpec.load({ timeoutMs: isTest ? 1_000 : undefined, signal })
+
 			// Custom loader alone requires no Infisical fields.
 			const lazy = createSecretSet(['DATABASE_URL'], {
 				loader: processEnvLoader
 			})
 			await lazy.load({ timeoutMs: isTest ? 1_000 : undefined, signal })
+
+			// Metadata-only Infisical listing + check API types:
+			const listedKeys: readonly string[] = await listInfisicalSecretKeys({
+				...infisical,
+				environment: 'prod'
+			})
+			const cfg = defineSecretsConfig({
+				environments: ['dev', 'staging', 'prod'],
+				checkValues: ['dev'],
+				sets: [
+					spec,
+					lazyFromSpec,
+					{ name: 'api', spec: set },
+					{ name: 'raw', spec }
+				]
+			})
+			const checkResult = await checkSecretSets(cfg, {
+				unused: true,
+				environments: ['prod']
+			})
 
 			// Explicit infisicalLoader allows optional undefined properties.
 			const httpLoader = infisicalLoader<'DATABASE_URL'>({
@@ -107,11 +208,26 @@ describe('secrets: types', () => {
 				env,
 				sourceLabel,
 				dbUrl,
-				sentry,
 				port,
-				requiredOnly,
+				baseUrl,
+				sentry,
+				optPort,
+				resend,
+				stripe,
+				requiredSentry,
+				requiredOptPort,
+				requiredResend,
+				requiredStripe,
+				allValues,
 				sources,
-				_mustBeString,
+				projectId,
+				_badSentry,
+				_badResend,
+				_badOptPort,
+				_badPort,
+				shortDb,
+				listedKeys,
+				checkResult,
 				httpLoader
 			]
 		}
@@ -132,12 +248,12 @@ describe('secrets: types', () => {
 			readonly MODE: string
 		}
 
-		const _typeCheck = async (
-			workerEnv: Env,
-			importMetaEnv: ImportMetaEnv,
-			includeOptional: boolean
-		) => {
-			const set = await defineWorkerSecretSet(['DATABASE_URL', 'APP_SECRET'], {
+		const _typeCheck = async (workerEnv: Env, importMetaEnv: ImportMetaEnv) => {
+			const spec = defineWorkerSecretSpec({
+				DATABASE_URL: workerSecret.required(),
+				FEATURE: workerSecret.optional({ default: 'v1' })
+			})
+			const set = await defineWorkerSecretSet(spec, {
 				loader: workerEnvLoader(workerEnv),
 				environment: 'prod',
 				logger: false
@@ -145,36 +261,46 @@ describe('secrets: types', () => {
 			const sameFromRoot = createWorkerSecretSet(['DATABASE_URL'], {
 				loader: cloudflareWorkerEnvLoader(workerEnv)
 			})
-			const pub = readWorkerPublicConfig(['VITE_API_URL'], importMetaEnv, {
-				optional: includeOptional ? (['VITE_SENTRY_DSN'] as const) : undefined
-			})
+			const pub = readWorkerPublicConfig(
+				{
+					VITE_API_URL: workerSecret.required(),
+					VITE_SENTRY_DSN: workerSecret.optional()
+				},
+				importMetaEnv
+			)
 
 			// @ts-expect-error Worker entry requires an explicit loader.
 			createWorkerSecretSet(['DATABASE_URL'], {})
 
-			const db: string = set.secret('DATABASE_URL')
-			const url: string = pub.secret('VITE_API_URL')
-			const dsn: string | undefined = pub.optional('VITE_SENTRY_DSN')
+			const db: string = set.get('DATABASE_URL')
+			const feature: string = set.get('FEATURE')
+			const url: string = pub.get('VITE_API_URL')
+			const dsn: string | undefined = pub.get('VITE_SENTRY_DSN')
 
-			return [set, sameFromRoot, db, url, dsn]
+			return [set, sameFromRoot, db, feature, url, dsn]
 		}
 
 		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 
-	test('hanzio/secrets/vite enforces NoInfer on publicKeys for both required-only and optional sets', () => {
+	test('hanzio/secrets/vite enforces NoInfer on publicKeys for SecretSet and readPublicConfig', () => {
 		interface ImportMetaEnv {
 			readonly VITE_API_URL: string
 			readonly VITE_OPT?: string
 		}
 
+		const requiredShape = {
+			VITE_API_URL: secret.required(),
+			PRIVATE_KEY: secret.required()
+		}
+		const mixedShape = {
+			VITE_API_URL: secret.required(),
+			VITE_OPT: secret.optional()
+		}
+
 		const _typeCheck = (
-			requiredOnly: SecretSet<'VITE_API_URL' | 'PRIVATE_KEY'>,
-			withOptional: SecretSet<
-				'VITE_API_URL',
-				Record<'VITE_API_URL', string>,
-				'VITE_OPT'
-			>,
+			requiredOnly: SecretSet<typeof requiredShape>,
+			withOptional: SecretSet<typeof mixedShape>,
 			env: ImportMetaEnv,
 			explicit: boolean
 		) => {
@@ -185,16 +311,14 @@ describe('secrets: types', () => {
 				publicKeys: ['VITE_API_URL', 'VITE_OPT']
 			})
 
-			// @ts-expect-error Undeclared key must not widen O on a set without optional keys.
+			// @ts-expect-error Undeclared key must not widen on a required-only set.
 			getViteDefine(requiredOnly, { publicKeys: ['TYPO_KEY'] })
-			// @ts-expect-error Undeclared key must not widen K | O on viteSecretSetPlugin.
+			// @ts-expect-error Undeclared key must not widen on viteSecretSetPlugin.
 			viteSecretSetPlugin(requiredOnly, { publicKeys: ['TYPO_KEY'] })
 			// @ts-expect-error Undeclared key is rejected even when optional keys exist.
 			getViteDefine(withOptional, { publicKeys: ['VITE_API_URL', 'TYPO_KEY'] })
 
-			const pub = readVitePublicConfig(['VITE_API_URL'], env, {
-				optional: ['VITE_OPT']
-			})
+			const pub = readVitePublicConfig(mixedShape, env)
 
 			getViteDefine(pub, { publicKeys: ['VITE_API_URL', 'VITE_OPT'] })
 			// @ts-expect-error Undeclared key is rejected for readPublicConfig sources too.

@@ -1,5 +1,6 @@
 import type { SecretSet } from './core'
 import { SecretLoadError } from './errors'
+import type { SecretShape } from './spec'
 
 export type ViteSecretSetPlugin = {
 	name: string
@@ -11,25 +12,23 @@ export type ViteSecretSetOptions<K extends string> = {
 	readonly publicKeys?: readonly K[] | undefined
 }
 
-/** A secret set or `readPublicConfig` result. `sources` lists optional keys that have a value. */
-export type ViteSecretSource<K extends string, O extends string = never> = Pick<
-	SecretSet<K, unknown, O>,
-	'secrets'
-> &
-	Partial<Pick<SecretSet<K, unknown, O>, 'optional' | 'sources'>>
+/** A secret set or `readPublicConfig` result. */
+export type ViteSecretSource<Shape extends SecretShape = SecretShape> = Pick<
+	SecretSet<Shape>,
+	'spec' | 'values'
+>
 
-export function getViteDefine<K extends string, O extends string = never>(
-	secretSet: ViteSecretSource<K, O>,
-	options: ViteSecretSetOptions<NoInfer<K | O>> = {}
+export function getViteDefine<Shape extends SecretShape>(
+	secretSet: ViteSecretSource<Shape>,
+	options: ViteSecretSetOptions<NoInfer<keyof Shape & string>> = {}
 ): Record<string, string> {
-	const values = secretSet.secrets()
-	const keys =
-		options.publicKeys ??
-		(Object.keys(secretSet.sources?.() ?? values) as (K | O)[])
+	const values = secretSet.values() as Record<string, unknown>
+	const declaredKeys = Object.keys(secretSet.spec.keys)
+	const keys = options.publicKeys ?? declaredKeys
 
 	// An explicit allowlist is required before exposing non-prefixed values.
 	if (!options.publicKeys) {
-		const nonViteKeys = keys.filter((key) => !key.startsWith('VITE_'))
+		const nonViteKeys = declaredKeys.filter((key) => !key.startsWith('VITE_'))
 
 		if (nonViteKeys.length) {
 			throw new SecretLoadError(
@@ -58,21 +57,11 @@ export function getViteDefine<K extends string, O extends string = never>(
 			)
 		}
 
-		let value: string | undefined
-
-		if (Object.hasOwn(values, key)) {
-			value = values[key as K]
-		} else {
-			if (!secretSet.optional) {
-				throw unknownKey(key)
-			}
-
-			try {
-				value = secretSet.optional(key as O)
-			} catch {
-				throw unknownKey(key)
-			}
+		if (!Object.hasOwn(secretSet.spec.keys, key)) {
+			throw unknownKey(key)
 		}
+
+		const value = values[key]
 
 		// An optional key without a value is left out of the bundle.
 		if (value !== undefined) {
@@ -83,9 +72,9 @@ export function getViteDefine<K extends string, O extends string = never>(
 	return define
 }
 
-export function viteSecretSetPlugin<K extends string, O extends string = never>(
-	secretSet: ViteSecretSource<K, O>,
-	options: ViteSecretSetOptions<NoInfer<K | O>> = {}
+export function viteSecretSetPlugin<Shape extends SecretShape>(
+	secretSet: ViteSecretSource<Shape>,
+	options: ViteSecretSetOptions<NoInfer<keyof Shape & string>> = {}
 ): ViteSecretSetPlugin {
 	return {
 		name: 'hanzio-secret-set',
@@ -93,4 +82,5 @@ export function viteSecretSetPlugin<K extends string, O extends string = never>(
 	}
 }
 
-export { readPublicConfig } from './public-config'
+export { readPublicConfig, type PublicConfig } from './public-config'
+export { defineSecretSpec, secret } from './spec'

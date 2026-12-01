@@ -1,48 +1,89 @@
-import type { SecretSet, SecretValues } from './core'
+import type { SecretSet } from './core'
+import {
+	resolveSecretEnvironment,
+	type SecretEnvironmentOption
+} from './environment'
 import { SecretLoadError } from './errors'
+import {
+	createSpecObject,
+	isKeyRequiredInEnvironment,
+	isSecretSpec,
+	normalizeSecretShape,
+	type InferSecretShape,
+	type SecretDescriptorRequiredValue,
+	type SecretDescriptorValue,
+	type SecretKeysInput,
+	type SecretSetSources,
+	type SecretSetValues,
+	type SecretShape,
+	type SecretSpec
+} from './spec'
+
+export type PublicConfig<Shape extends SecretShape = SecretShape> = Pick<
+	SecretSet<Shape>,
+	'spec' | 'get' | 'require' | 'values' | 'sources'
+>
 
 /**
  * Read only explicitly listed public values. No process globals, secret loader,
  * environment writes, or async initialization; safe in frontend tooling.
- * Validate application-specific formats with your schema after secrets().
  */
 export function readPublicConfig<
-	const Keys extends readonly string[],
-	const O extends string = never
+	const Input extends SecretSpec<SecretShape, boolean> | SecretKeysInput
 >(
-	keys: Keys,
+	input: Input,
 	values: object,
-	options: { readonly optional?: readonly O[] | undefined } = {}
-): Pick<
-	SecretSet<Keys[number], Record<Keys[number], string>, O>,
-	'secret' | 'secrets' | 'optional' | 'sources'
-> {
-	type K = Keys[number]
+	options: { readonly environment?: SecretEnvironmentOption | undefined } = {}
+): PublicConfig<InferSecretShape<Input>> {
+	type Shape = InferSecretShape<Input>
+	type K = keyof Shape & string
 
-	const keySet = [...new Set(keys)] as K[]
-	const requiredKeySet = new Set<string>(keySet)
-	const optionalKeys = [...new Set(options.optional ?? [])] as O[]
-	const optionalKeySet = new Set<string>(optionalKeys)
-	const both = optionalKeys.filter((key) => requiredKeySet.has(key))
+	const spec = (
+		isSecretSpec(input)
+			? input
+			: createSpecObject(normalizeSecretShape(input), undefined)
+	) as SecretSpec<Shape>
+	const allKeys = Object.keys(spec.keys) as K[]
 
-	if (both.length) {
-		throw new SecretLoadError(
-			'CONFIGURATION',
-			`Public keys cannot be both required and optional: ${both.join(', ')}`
-		)
+	for (const key of allKeys) {
+		if (spec.keys[key]!.schema) {
+			throw new SecretLoadError(
+				'CONFIGURATION',
+				`readPublicConfig is synchronous and does not support per-key schemas (key ${key}).`
+			)
+		}
 	}
 
+	const environment =
+		options.environment !== undefined
+			? resolveSecretEnvironment(options.environment)
+			: 'dev'
 	const source = values as Record<string, unknown>
 
 	// Read each listed key once, so getters cannot change between check and use.
-	const snapshot = Object.fromEntries(
-		[...keySet, ...optionalKeys].flatMap((key) => {
-			const value = Object.hasOwn(source, key) ? source[key] : undefined
+	const snapshot: Record<string, string | undefined> = Object.create(null)
+	const sources: Record<string, string> = Object.create(null)
 
-			return typeof value === 'string' && value ? [[key, value]] : []
-		})
-	) as Record<string, string>
-	const missing = keySet.filter((key) => !Object.hasOwn(snapshot, key))
+	for (const key of allKeys) {
+		const raw = Object.hasOwn(source, key) ? source[key] : undefined
+		const fallback = spec.keys[key]!.default
+
+		if (typeof raw === 'string' && raw !== '') {
+			snapshot[key] = raw
+			sources[key] = 'public config'
+		} else if (fallback !== undefined) {
+			snapshot[key] = fallback
+			sources[key] = 'default'
+		} else {
+			snapshot[key] = undefined
+		}
+	}
+
+	const missing = allKeys.filter(
+		(key) =>
+			isKeyRequiredInEnvironment(spec.keys[key]!, environment) &&
+			snapshot[key] === undefined
+	)
 
 	if (missing.length) {
 		throw new SecretLoadError(
@@ -51,35 +92,35 @@ export function readPublicConfig<
 		)
 	}
 
-	const configured = Object.fromEntries(
-		keySet.map((key) => [key, snapshot[key]])
-	) as Record<K, string>
-
 	return {
-		secret(key) {
-			if (!Object.hasOwn(configured, key)) {
+		spec,
+		get(key) {
+			if (!Object.hasOwn(spec.keys, key)) {
 				throw new SecretLoadError(
 					'CONFIGURATION',
 					`Public key ${key} is not configured.`
 				)
 			}
 
-			return configured[key]
+			return snapshot[key] as SecretDescriptorValue<Shape[typeof key]>
 		},
-		optional(key) {
-			if (!optionalKeySet.has(key)) {
+		require(key) {
+			const value = this.get(key)
+
+			if (value === undefined) {
 				throw new SecretLoadError(
-					'CONFIGURATION',
-					`Public key ${key} is not declared in optional.`
+					'MISSING_SECRETS',
+					`Missing public configuration: ${key}`
 				)
 			}
 
-			return Object.hasOwn(snapshot, key) ? snapshot[key] : undefined
+			return value as SecretDescriptorRequiredValue<Shape[typeof key]>
 		},
-		secrets: () => ({ ...configured }),
-		sources: () =>
+		values: () =>
 			Object.fromEntries(
-				Object.keys(snapshot).map((key) => [key, 'public config'])
-			) as SecretValues<K, O>
+				allKeys.map((key) => [key, snapshot[key]])
+			) as SecretSetValues<Shape>,
+		sources: () =>
+			Object.fromEntries(Object.entries(sources)) as SecretSetSources<Shape>
 	}
 }

@@ -19,6 +19,7 @@ import {
 	defineSecretSet,
 	fetchInfisicalSecrets,
 	infisicalLoader,
+	listInfisicalSecretKeys,
 	loadInfisicalSecrets,
 	processEnvLoader
 } from '.'
@@ -393,7 +394,7 @@ describe('Infisical CLI fallback', () => {
 			options
 		)
 
-		expect(secretSet.secrets()).toEqual({
+		expect(secretSet.values()).toEqual({
 			TEST_CLI_SECRET: 'remote-value',
 			TEST_CLI_OTHER: 'local-value'
 		})
@@ -412,10 +413,8 @@ describe('Infisical CLI fallback', () => {
 		]
 		await secretSet.reload()
 
-		expect(secretSet.secret('TEST_CLI_SECRET')).toBe(
-			'line one\n"line two"\\end'
-		)
-		expect(secretSet.secret('TEST_CLI_OTHER')).toBe('new-local-value')
+		expect(secretSet.get('TEST_CLI_SECRET')).toBe('line one\n"line two"\\end')
+		expect(secretSet.get('TEST_CLI_OTHER')).toBe('new-local-value')
 		expect(execute).toHaveBeenCalledTimes(2)
 	})
 
@@ -572,7 +571,7 @@ describe('Infisical controls and safe HTTP failures', () => {
 			logger: false
 		})
 
-		expect(secrets.secret('TEST_CLI_SECRET')).toBe('value')
+		expect(secrets.get('TEST_CLI_SECRET')).toBe('value')
 	})
 
 	test.each([
@@ -773,7 +772,7 @@ describe('Infisical organization-scoped CLI sessions', () => {
 		const source =
 			'Infisical CLI session (organization=org-b project=project-id environment=staging)'
 
-		expect(set.secrets()).toEqual({
+		expect(set.values()).toEqual({
 			TEST_CLI_SECRET: 'private-value\nsecond line',
 			TEST_CLI_OTHER: 'local-value'
 		})
@@ -905,8 +904,8 @@ describe('Infisical organization-scoped CLI sessions', () => {
 
 		await Promise.all([first.reload(), second.reload()])
 
-		expect(first.secret('TEST_CLI_SECRET')).toBe('project-b')
-		expect(second.secret('TEST_CLI_SECRET')).toBe('project-c')
+		expect(first.get('TEST_CLI_SECRET')).toBe('project-b')
+		expect(second.get('TEST_CLI_SECRET')).toBe('project-c')
 		expect(process.env.TEST_CLI_SECRET).toBeUndefined()
 		// Concurrent sets share one CLI read: once to load, once to reload.
 		expect(execute).toHaveBeenCalledTimes(2)
@@ -1003,7 +1002,7 @@ describe('Infisical organization-scoped CLI sessions', () => {
 		output = sessionToken('org-b', 1)
 		await expect(set.reload()).rejects.toMatchObject({ code: 'AUTHENTICATION' })
 
-		expect(set.secret('TEST_CLI_SECRET')).toBe('previous-value')
+		expect(set.get('TEST_CLI_SECRET')).toBe('previous-value')
 		expect(execute).toHaveBeenCalledTimes(2)
 		expect(globalThis.fetch).toHaveBeenCalledTimes(1)
 	})
@@ -1175,7 +1174,7 @@ describe('Infisical retries during a network outage', () => {
 			logger: { info: () => {}, error: () => {}, warn }
 		})
 
-		expect(set.secret('TEST_CLI_SECRET')).toBe('remote-value')
+		expect(set.get('TEST_CLI_SECRET')).toBe('remote-value')
 		expect(warn.mock.calls).toEqual(
 			(
 				[
@@ -1683,5 +1682,85 @@ describe('Infisical errors say what to fix', () => {
 		})
 
 		expect(await readInfisicalIdentityFile({}, options.siteUrl)).toBeUndefined()
+	})
+})
+
+describe('listInfisicalSecretKeys', () => {
+	test('requests metadata-only keys with imports and sorts deduplicated names', async () => {
+		process.env.INFISICAL_CLIENT_ID = 'ci-id'
+		process.env.INFISICAL_CLIENT_SECRET = 'ci-secret'
+
+		const queries: Record<string, string>[] = []
+
+		globalThis.fetch = mock(
+			async (url: string | URL | Request, _init?: RequestInit) => {
+				const parsed = new URL(String(url))
+
+				if (parsed.pathname.endsWith('/universal-auth/login')) {
+					return Response.json({ accessToken: 'ci-token' })
+				}
+
+				queries.push(Object.fromEntries(parsed.searchParams))
+
+				return Response.json({
+					imports: [
+						{
+							secrets: [
+								{ secretKey: 'Z_IMPORTED', secretValueHidden: true },
+								{ secretKey: 'SHARED_KEY', secretValueHidden: true }
+							]
+						}
+					],
+					secrets: [
+						{ secretKey: 'SHARED_KEY', secretValueHidden: true },
+						{ secretKey: 'A_NATIVE', secretValueHidden: true }
+					]
+				})
+			}
+		) as unknown as typeof fetch
+
+		const keys = await listInfisicalSecretKeys({
+			organizationId: 'org-a',
+			projectId: 'project-id',
+			environment: 'prod',
+			secretPath: '/backend'
+		})
+
+		expect(keys).toEqual(['A_NATIVE', 'SHARED_KEY', 'Z_IMPORTED'])
+		expect(queries).toEqual([
+			{
+				projectId: 'project-id',
+				environment: 'prod',
+				secretPath: '/backend',
+				viewSecretValue: 'false',
+				expandSecretReferences: 'false',
+				includeImports: 'true'
+			}
+		])
+	})
+
+	test('works with CLI session + org exchange and mentions describeSecret on 403', async () => {
+		process.env.INFISICAL_CLIENT_ID = 'ci-id'
+		process.env.INFISICAL_CLIENT_SECRET = 'ci-secret'
+
+		globalThis.fetch = mock(async (url: string | URL | Request) => {
+			if (String(url).endsWith('/universal-auth/login')) {
+				return Response.json({ accessToken: 'ci-token' })
+			}
+
+			return Response.json({ message: 'private-denied' }, { status: 403 })
+		}) as unknown as typeof fetch
+
+		const error = await rejection(
+			listInfisicalSecretKeys({
+				organizationId: 'org-a',
+				projectId: 'project-id',
+				environment: 'prod'
+			})
+		)
+
+		expect(error).toMatchObject({ code: 'HTTP', status: 403 })
+		expect(error.message).toContain('describeSecret')
+		expect(error.message).not.toContain('private-denied')
 	})
 })

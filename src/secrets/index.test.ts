@@ -3,9 +3,11 @@ import {
 	cloudflareWorkerEnvLoader,
 	createSecretSet,
 	defineSecretSet,
+	defineSecretSpec,
 	getSecretEnvironment,
 	infisicalLoader,
-	processEnvLoader
+	processEnvLoader,
+	secret
 } from '.'
 import type { SecretSetLoader } from '.'
 import { getViteDefine, viteSecretSetPlugin } from './vite'
@@ -22,6 +24,7 @@ const ENV_KEYS = [
 	'OPTIONAL_SET',
 	'OPTIONAL_UNSET',
 	'REMOTE_ONLY',
+	'HOST_ONLY',
 	'SECRETS_ENV'
 ] as const
 
@@ -65,9 +68,9 @@ describe('defineSecretSet', () => {
 			{ loader }
 		)
 
-		expect(backendSecrets.secret('APP_SECRET')).toBe('app-secret')
-		expect(backendSecrets.secret('DATABASE_URL')).toBe('postgres://db')
-		expect(backendSecrets.secrets()).toEqual({
+		expect(backendSecrets.get('APP_SECRET')).toBe('app-secret')
+		expect(backendSecrets.get('DATABASE_URL')).toBe('postgres://db')
+		expect(backendSecrets.values()).toEqual({
 			APP_SECRET: 'app-secret',
 			DATABASE_URL: 'postgres://db'
 		})
@@ -88,7 +91,7 @@ describe('defineSecretSet', () => {
 		})
 
 		expect(calls).toBe(0)
-		expect(secretSet.secret('LOCAL_ONLY')).toBe('from-env')
+		expect(secretSet.get('LOCAL_ONLY')).toBe('from-env')
 	})
 
 	test('process.env values override loaded values', async () => {
@@ -104,8 +107,8 @@ describe('defineSecretSet', () => {
 			}
 		)
 
-		expect(secretSet.secret('APP_SECRET')).toBe('from-env')
-		expect(secretSet.secret('REMOTE_ONLY')).toBe('from-loader')
+		expect(secretSet.get('APP_SECRET')).toBe('from-env')
+		expect(secretSet.get('REMOTE_ONLY')).toBe('from-loader')
 	})
 
 	test('fails fast with all missing configured secrets', async () => {
@@ -127,27 +130,27 @@ describe('defineSecretSet', () => {
 			}
 		})
 
-		expect(secretSet.secret('REMOTE_ONLY')).toBe('value-1')
-		expect(secretSet.secret('REMOTE_ONLY')).toBe('value-1')
+		expect(secretSet.get('REMOTE_ONLY')).toBe('value-1')
+		expect(secretSet.get('REMOTE_ONLY')).toBe('value-1')
 		expect(calls).toBe(1)
 
 		await secretSet.reload()
 
-		expect(secretSet.secret('REMOTE_ONLY')).toBe('value-2')
+		expect(secretSet.get('REMOTE_ONLY')).toBe('value-2')
 		expect(calls).toBe(2)
 	})
 
-	test('secrets returns a copy of cached values', async () => {
+	test('values returns a copy of cached values', async () => {
 		const secretSet = await defineSecretSet(['APP_SECRET'] as const, {
 			loader: async () => ({ APP_SECRET: 'app-secret' })
 		})
 
-		const secrets = secretSet.secrets()
+		const values = secretSet.values()
 
-		secrets.APP_SECRET = 'mutated'
+		values.APP_SECRET = 'mutated'
 
-		expect(secretSet.secret('APP_SECRET')).toBe('app-secret')
-		expect(secretSet.secrets()).toEqual({ APP_SECRET: 'app-secret' })
+		expect(secretSet.get('APP_SECRET')).toBe('app-secret')
+		expect(secretSet.values()).toEqual({ APP_SECRET: 'app-secret' })
 	})
 
 	test('custom loaders receive only missing keys and environment', async () => {
@@ -288,11 +291,54 @@ describe('defineSecretSet', () => {
 			projectId: 'project-id'
 		})
 
-		expect(secretSet.secret('APP_SECRET')).toBe('from-infisical')
+		expect(secretSet.get('APP_SECRET')).toBe('from-infisical')
 		expect(
 			(console.error as ReturnType<typeof mock>).mock.calls.join(' ')
 		).toContain('Infisical HTTP')
 		expect(fetchMock).toHaveBeenCalledTimes(2)
+	})
+
+	test('skips Infisical fetch when only infisical: false keys remain missing', async () => {
+		process.env.APP_SECRET = 'from-env'
+		globalThis.fetch = mock(async () => {
+			throw new Error('fetch should not be called')
+		}) as unknown as typeof fetch
+
+		// Optional host-only key unset: no Infisical round-trip needed.
+		const set = await defineSecretSet(
+			{
+				APP_SECRET: secret.required(),
+				HOST_ONLY: secret.optional({ infisical: false })
+			},
+			{
+				organizationId: 'org-a',
+				projectId: 'project-id',
+				logger: false
+			}
+		)
+
+		expect(set.get('APP_SECRET')).toBe('from-env')
+		expect(set.get('HOST_ONLY')).toBeUndefined()
+		expect(globalThis.fetch).not.toHaveBeenCalled()
+
+		// Required host-only key missing: fails immediately with MISSING_SECRETS, not AUTHENTICATION.
+		await expect(
+			defineSecretSet(
+				{
+					APP_SECRET: secret.required(),
+					HOST_ONLY: secret.required({ infisical: false })
+				},
+				{
+					organizationId: 'org-a',
+					projectId: 'project-id',
+					logger: false
+				}
+			)
+		).rejects.toMatchObject({
+			code: 'MISSING_SECRETS',
+			message: 'Missing secrets: HOST_ONLY'
+		})
+		expect(globalThis.fetch).not.toHaveBeenCalled()
 	})
 
 	test('cloudflareWorkerEnvLoader reads from the passed Worker env object', async () => {
@@ -310,7 +356,7 @@ describe('defineSecretSet', () => {
 			})
 		})
 
-		expect(secretSet.secret('REMOTE_ONLY')).toBe('from-worker-env')
+		expect(secretSet.get('REMOTE_ONLY')).toBe('from-worker-env')
 		expect(fetchMock).toHaveBeenCalledTimes(0)
 	})
 
@@ -323,7 +369,7 @@ describe('defineSecretSet', () => {
 			})
 		})
 
-		expect(secretSet.secret('REMOTE_ONLY')).toBe('from-process')
+		expect(secretSet.get('REMOTE_ONLY')).toBe('from-process')
 	})
 
 	test('processEnvLoader resolves from process.env only without fetch', async () => {
@@ -339,7 +385,7 @@ describe('defineSecretSet', () => {
 			loader: processEnvLoader
 		})
 
-		expect(secretSet.secret('REMOTE_ONLY')).toBe('from-env-direct')
+		expect(secretSet.get('REMOTE_ONLY')).toBe('from-env-direct')
 		expect(fetchMock).toHaveBeenCalledTimes(0)
 	})
 
@@ -389,7 +435,7 @@ describe('defineSecretSet', () => {
 			})
 		})
 
-		expect(secretSet.secret('APP_SECRET')).toBe('from-infisical-explicit')
+		expect(secretSet.get('APP_SECRET')).toBe('from-infisical-explicit')
 		expect(fetchMock).toHaveBeenCalledTimes(2)
 	})
 })
@@ -413,24 +459,61 @@ describe('getSecretEnvironment', () => {
 	})
 })
 
-describe('optional keys and loaders alongside Infisical options', () => {
+describe('specs, spec.infisical preservation, and optional keys', () => {
 	const infisical = { organizationId: 'org-a', projectId: 'project-id' }
 
-	test('a loader replaces Infisical, whose options are then not validated', async () => {
+	test('preserves spec.infisical when a conditional loader overrides Infisical', async () => {
 		process.env.APP_SECRET = 'from-env'
 		globalThis.fetch = mock(async () => {
 			throw new Error('fetch should not be called')
 		}) as unknown as typeof fetch
 
-		const secrets = await defineSecretSet(['APP_SECRET'], {
+		const spec = defineSecretSpec(
+			{ APP_SECRET: secret.required() },
+			{ ...infisical, name: 'api', secretPath: '/backend' }
+		)
+		const fromSpec = createSecretSet(spec, {
+			logger: false,
+			loader: processEnvLoader
+		})
+
+		expect(fromSpec.spec.name).toBe('api')
+		expect(fromSpec.spec.infisical).toEqual({
+			organizationId: 'org-a',
+			projectId: 'project-id',
+			siteUrl: 'https://eu.infisical.com',
+			secretPath: '/backend'
+		})
+
+		const direct = await defineSecretSet(
+			{ APP_SECRET: secret.required() },
+			{
+				...infisical,
+				secretPath: '/direct',
+				logger: false,
+				loader: processEnvLoader
+			}
+		)
+
+		expect(direct.get('APP_SECRET')).toBe('from-env')
+		expect(direct.spec.infisical).toEqual({
+			organizationId: 'org-a',
+			projectId: 'project-id',
+			siteUrl: 'https://eu.infisical.com',
+			secretPath: '/direct'
+		})
+		expect(globalThis.fetch).not.toHaveBeenCalled()
+
+		// A loader alongside an empty projectId still skips Infisical validation.
+		const noProject = await defineSecretSet(['APP_SECRET'], {
 			...infisical,
 			projectId: '',
 			logger: false,
 			loader: processEnvLoader
 		})
 
-		expect(secrets.secret('APP_SECRET')).toBe('from-env')
-		expect(globalThis.fetch).not.toHaveBeenCalled()
+		expect(noProject.get('APP_SECRET')).toBe('from-env')
+		expect(noProject.spec.infisical).toBeUndefined()
 
 		delete process.env.APP_SECRET
 		await expect(
@@ -481,22 +564,31 @@ describe('optional keys and loaders alongside Infisical options', () => {
 			OPTIONAL_UNSET: ''
 		}
 		const contexts: (readonly string[])[] = []
-		const secrets = await defineSecretSet(['APP_SECRET'], {
-			logger: false,
-			optional: ['OPTIONAL_SET', 'OPTIONAL_UNSET'],
-			loader: async (context) => {
-				contexts.push(context.keys)
+		const secrets = await defineSecretSet(
+			{
+				APP_SECRET: secret.required(),
+				OPTIONAL_SET: secret.optional(),
+				OPTIONAL_UNSET: secret.optional()
+			},
+			{
+				logger: false,
+				loader: async (context) => {
+					contexts.push(context.keys)
 
-				return remote
+					return remote
+				}
 			}
-		})
+		)
 
 		expect(contexts).toEqual([['APP_SECRET', 'OPTIONAL_UNSET']])
-		expect(secrets.secret('APP_SECRET')).toBe('app')
-		expect(secrets.optional('OPTIONAL_SET')).toBe('local-optional')
-		expect(secrets.optional('OPTIONAL_UNSET')).toBeUndefined()
-		expect(secrets.secrets()).toEqual({ APP_SECRET: 'app' })
-		expect(secrets.parsed()).toEqual({ APP_SECRET: 'app' })
+		expect(secrets.get('APP_SECRET')).toBe('app')
+		expect(secrets.get('OPTIONAL_SET')).toBe('local-optional')
+		expect(secrets.get('OPTIONAL_UNSET')).toBeUndefined()
+		expect(secrets.values()).toEqual({
+			APP_SECRET: 'app',
+			OPTIONAL_SET: 'local-optional',
+			OPTIONAL_UNSET: undefined
+		})
 		expect(secrets.sources()).toEqual({
 			APP_SECRET: 'custom loader',
 			OPTIONAL_SET: 'process.env'
@@ -507,53 +599,14 @@ describe('optional keys and loaders alongside Infisical options', () => {
 		remote = { APP_SECRET: 'app', OPTIONAL_UNSET: 'added' }
 		await secrets.reload()
 
-		expect(secrets.optional('OPTIONAL_UNSET')).toBe('added')
+		expect(secrets.get('OPTIONAL_UNSET')).toBe('added')
 		expect(process.env.OPTIONAL_UNSET).toBe('added')
 
 		// Removed upstream: the value and its mirror go away.
 		remote = { APP_SECRET: 'app' }
 		await secrets.reload()
 
-		expect(secrets.optional('OPTIONAL_UNSET')).toBeUndefined()
+		expect(secrets.get('OPTIONAL_UNSET')).toBeUndefined()
 		expect('OPTIONAL_UNSET' in process.env).toBe(false)
-	})
-
-	test('rejects a key that is both required and optional at declaration', () => {
-		expect(() =>
-			createSecretSet(['APP_SECRET', 'DATABASE_URL'], {
-				...infisical,
-				optional: ['DATABASE_URL']
-			})
-		).toThrow('both required and optional: DATABASE_URL')
-	})
-
-	test('types: optional keys stay separate from required ones', () => {
-		const _typeCheck = async () => {
-			const secrets = await defineSecretSet(['DATABASE_URL', 'APP_SECRET'], {
-				...infisical,
-				optional: ['RESEND_API_KEY', 'EXA_API_KEY']
-			})
-			const url: string = secrets.secret('DATABASE_URL')
-			const resend: string | undefined = secrets.optional('RESEND_API_KEY')
-			const sources: { RESEND_API_KEY?: string; DATABASE_URL: string } =
-				secrets.sources()
-
-			// @ts-expect-error An optional key is not a required secret.
-			secrets.secret('RESEND_API_KEY')
-			// @ts-expect-error Only declared optional keys are accepted.
-			secrets.optional('DATABASE_URL')
-			// @ts-expect-error The optional result may be undefined.
-			const notString: string = secrets.optional('EXA_API_KEY')
-
-			await defineSecretSet(['DATABASE_URL'], {
-				...infisical,
-				optional: ['RESEND_API_KEY'],
-				loader: processEnvLoader
-			})
-
-			return [url, resend, sources, notString]
-		}
-
-		expect(_typeCheck).toBeInstanceOf(Function)
 	})
 })

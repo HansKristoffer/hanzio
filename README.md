@@ -59,9 +59,10 @@ subpath export:
 | `hanzio/i18n/vite` | Vite dev plugin that reloads edited vue-i18n catalogs ([docs](src/i18n/README.md#vue-i18n)) |
 | `hanzio/i18n/check` | Catalog checks behind the `hanzio-i18n` bin ([docs](src/i18n/README.md#catalog-checks)) |
 | `hanzio/iso` | ISO country, currency and language codes with English names ([docs](src/iso/README.md)) |
-| `hanzio/secrets` | Typed secret sets from env/Infisical ([docs](src/secrets/README.md)) |
-| `hanzio/secrets/vite` | Vite `define` helpers for secret sets |
-| `hanzio/secrets/worker` | Secret sets for Cloudflare Workers |
+| `hanzio/secrets` | Typed secret sets, per-key specs, and Infisical loaders ([docs](src/secrets/README.md)) |
+| `hanzio/secrets/check` | Infisical secret verification behind the `hanzio-secrets` bin ([docs](src/secrets/README.md#checking-infisical-in-ci)) |
+| `hanzio/secrets/vite` | Vite `define` and public config helpers for secret sets |
+| `hanzio/secrets/worker` | Runtime-neutral secret sets for Cloudflare Workers |
 | `hanzio/redis` | Bun Redis: self-healing client with shared subscriptions, fleet-wide concurrency limiter ([docs](src/redis/README.md)) |
 | `hanzio/http` | SSE keep-alive comments and anti-buffering headers ([docs](src/http/README.md)) |
 | `hanzio/cli` | Typed CLIs from Zod schemas: flags, help, completion, exit codes; needs `node:util` ([docs](src/cli/README.md)) |
@@ -69,6 +70,25 @@ subpath export:
 
 `scripts/verify-exports.mjs` imports every entry above from the packed tarball
 in CI, so this table and `package.json#exports` can't drift apart.
+
+## Migrating to 6.0
+
+- `hanzio/secrets`:
+  - Unified per-key declarations replace the split required/optional arrays and
+    set-level `schema`. Declare keys with `secret.required()`,
+    `secret.optional({ default?, schema?, infisical? })`, or
+    `secret.requiredIn(['staging', 'prod'], { schema?, infisical? })`, or wrap
+    them in an import-safe `defineSecretSpec(shape, options)`. The
+    `['KEY_A', 'KEY_B']` array shorthand still works for all-required sets.
+  - `secret(key)`, `optional(key)`, `secrets()`, and `parsed()` are replaced by
+    `get(key)`, `require(key)`, `values()`, and read-only `spec`. Per-key
+    schemas parse directly into `get(key)`, `require(key)`, and `values()`.
+  - `readPublicConfig` takes the same shape, spec, or key-array input and
+    returns `{ spec, get, require, values, sources }`.
+  - `getViteDefine` and `viteSecretSetPlugin` inspect `spec.keys` and `values()`
+    and reject non-`VITE_` optional keys too unless listed in `publicKeys`.
+  - Added `listInfisicalSecretKeys`, `hanzio/secrets/check`
+    (`defineSecretsConfig`, `checkSecretSets`), and the `hanzio-secrets` bin.
 
 ## Migrating to 5.0
 

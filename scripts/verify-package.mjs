@@ -51,6 +51,11 @@ try {
 		writeFileSync(join(temporary, 'locales/da.json'), '{"hi":"Hej"}')
 		writeFileSync(join(temporary, 'i18n.config.ts'), `import { defineI18nConfig } from 'hanzio/i18n/check'\nimport { locales } from './locales'\n\nexport default defineI18nConfig({ baseLocale: 'en', locales, catalogs: [{ name: 'app', dir: 'locales' }] })\n`)
 		execFileSync(process.execPath, ['node_modules/.bin/hanzio-i18n', 'check'], { cwd: temporary, stdio: 'pipe', timeout: 30_000 })
+		// `npx hanzio-secrets check` also runs with Node against a bundler-style TypeScript config.
+		mkdirSync(join(temporary, 'config'))
+		writeFileSync(join(temporary, 'config/index.ts'), `import { defineSecretSpec, secret } from 'hanzio/secrets'\nexport const spec = defineSecretSpec({ HOST_ONLY: secret.required({ infisical: false }) })\n`)
+		writeFileSync(join(temporary, 'secrets.config.ts'), `import { defineSecretsConfig } from 'hanzio/secrets/check'\nimport { spec } from './config'\n\nexport default defineSecretsConfig({ sets: [{ name: 'app', spec }] })\n`)
+		execFileSync(process.execPath, ['node_modules/.bin/hanzio-secrets', 'check'], { cwd: temporary, stdio: 'pipe', timeout: 30_000 })
 	}
 	if (pkg.name === 'expo-release') {
 		execFileSync('bun', ['node_modules/expo-release/dist/cli.js', '--help'], { cwd: temporary, stdio: 'pipe', timeout: 10_000 })

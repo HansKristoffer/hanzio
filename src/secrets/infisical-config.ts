@@ -1,6 +1,10 @@
 import type { SecretRequestOptions } from './deadline'
 import { SecretLoadError } from './errors'
 
+export const DEFAULT_INFISICAL_SITE_URL = 'https://eu.infisical.com'
+
+export type InfisicalAuthMode = 'auto' | 'http' | 'cli'
+
 /** Project scope shared by the public Infisical loaders. */
 export type InfisicalProjectOptions = {
 	readonly projectId: string
@@ -11,12 +15,13 @@ export type InfisicalProjectOptions = {
 	readonly secretPath?: string | undefined
 }
 
-export type InfisicalScope<K extends string> = InfisicalProjectOptions &
-	SecretRequestOptions & {
-		readonly keys: readonly K[]
-		readonly environment: string
-		readonly siteUrl: string
-	}
+export type InfisicalScope<K extends string = string> =
+	InfisicalProjectOptions &
+		SecretRequestOptions & {
+			readonly keys: readonly K[]
+			readonly environment: string
+			readonly siteUrl: string
+		}
 
 /** Everything that can be checked before an environment is resolved. */
 export function validateInfisicalProject(

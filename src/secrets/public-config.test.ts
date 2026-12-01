@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
+import { z } from 'zod'
 import { readPublicConfig } from './public-config'
+import { defineSecretSpec, secret } from './spec'
 import { getViteDefine, viteSecretSetPlugin } from './vite'
 
 test('selects public keys without reading unrelated credentials or mutating inputs', () => {
@@ -11,12 +13,12 @@ test('selects public keys without reading unrelated credentials or mutating inpu
 	}
 	const config = readPublicConfig(['VITE_API_URL'], values)
 
-	expect(config.secrets()).toEqual({ VITE_API_URL: 'https://example.test/api' })
+	expect(config.values()).toEqual({ VITE_API_URL: 'https://example.test/api' })
 	expect(viteSecretSetPlugin(config).config()).toEqual({
 		define: { 'import.meta.env.VITE_API_URL': '"https://example.test/api"' }
 	})
-	config.secrets().VITE_API_URL = 'changed'
-	expect(config.secret('VITE_API_URL')).toBe(values.VITE_API_URL)
+	config.values().VITE_API_URL = 'changed'
+	expect(config.get('VITE_API_URL')).toBe(values.VITE_API_URL)
 })
 
 test('reports missing keys without exposing configured values', () => {
@@ -26,14 +28,18 @@ test('reports missing keys without exposing configured values', () => {
 	expect(() => readPublicConfig(['constructor'], {})).toThrow('constructor')
 })
 
-test('requires explicit browser exposure for keys without a VITE_ prefix', () => {
-	const config = readPublicConfig(['PUBLIC_URL'], {
-		PUBLIC_URL: 'https://example.test'
-	})
+test('requires explicit browser exposure for keys without a VITE_ prefix (including optional)', () => {
+	const config = readPublicConfig(
+		{
+			VITE_URL: secret.required(),
+			PRIVATE_OPT: secret.optional()
+		},
+		{ VITE_URL: 'https://example.test' }
+	)
 
-	expect(() => getViteDefine(config)).toThrow('VITE_')
-	expect(getViteDefine(config, { publicKeys: ['PUBLIC_URL'] })).toEqual({
-		'import.meta.env.PUBLIC_URL': '"https://example.test"'
+	expect(() => getViteDefine(config)).toThrow('Non-VITE_ keys: PRIVATE_OPT.')
+	expect(getViteDefine(config, { publicKeys: ['VITE_URL'] })).toEqual({
+		'import.meta.env.VITE_URL': '"https://example.test"'
 	})
 })
 
@@ -45,26 +51,58 @@ test('validates the same snapshot it returns when inputs are getters', () => {
 		}
 	})
 
-	expect(config.secret('VITE_URL')).toBe('https://example.test')
+	expect(config.get('VITE_URL')).toBe('https://example.test')
 	expect(reads).toBe(1)
 })
 
-test('optional public keys may be missing and are skipped by getViteDefine', () => {
-	const config = readPublicConfig(
-		['VITE_API_URL'],
-		{ VITE_API_URL: 'https://example.test', VITE_POSTHOG_KEY: '' },
-		{ optional: ['VITE_POSTHOG_KEY', 'VITE_SENTRY_DSN'] }
-	)
-	const posthog: string | undefined = config.optional('VITE_POSTHOG_KEY')
+test('supports optional keys, defaults, requiredIn, specs, and require()', () => {
+	const spec = defineSecretSpec({
+		VITE_API_URL: secret.required(),
+		VITE_POSTHOG_HOST: secret.optional({
+			default: 'https://eu.i.posthog.com'
+		}),
+		VITE_SENTRY_DSN: secret.requiredIn(['prod']),
+		VITE_OPT_EMPTY: secret.optional()
+	})
 
-	expect(posthog).toBeUndefined()
-	expect(config.secrets()).toEqual({ VITE_API_URL: 'https://example.test' })
-	expect(
-		getViteDefine(config, { publicKeys: ['VITE_API_URL', 'VITE_SENTRY_DSN'] })
-	).toEqual({ 'import.meta.env.VITE_API_URL': '"https://example.test"' })
+	const devConfig = readPublicConfig(
+		spec,
+		{ VITE_API_URL: 'https://example.test', VITE_OPT_EMPTY: '' },
+		{ environment: 'dev' }
+	)
+
+	expect(devConfig.get('VITE_API_URL')).toBe('https://example.test')
+	expect(devConfig.get('VITE_POSTHOG_HOST')).toBe('https://eu.i.posthog.com')
+	expect(devConfig.get('VITE_SENTRY_DSN')).toBeUndefined()
+	expect(devConfig.get('VITE_OPT_EMPTY')).toBeUndefined()
+	expect(() => devConfig.require('VITE_SENTRY_DSN')).toThrow(
+		'Missing public configuration: VITE_SENTRY_DSN'
+	)
+	expect(devConfig.sources()).toEqual({
+		VITE_API_URL: 'public config',
+		VITE_POSTHOG_HOST: 'default'
+	})
+	expect(getViteDefine(devConfig)).toEqual({
+		'import.meta.env.VITE_API_URL': '"https://example.test"',
+		'import.meta.env.VITE_POSTHOG_HOST': '"https://eu.i.posthog.com"'
+	})
+
 	expect(() =>
-		readPublicConfig(['VITE_A'], { VITE_A: 'a' }, { optional: ['VITE_A'] })
-	).toThrow('both required and optional: VITE_A')
+		readPublicConfig(
+			spec,
+			{ VITE_API_URL: 'https://example.test' },
+			{ environment: 'prod' }
+		)
+	).toThrow('Missing required public configuration: VITE_SENTRY_DSN')
+})
+
+test('rejects per-key async schemas in synchronous readPublicConfig', () => {
+	expect(() =>
+		readPublicConfig(
+			{ VITE_URL: secret.required({ schema: z.url() }) },
+			{ VITE_URL: 'https://example.test' }
+		)
+	).toThrow('readPublicConfig is synchronous')
 })
 
 test('accepts typed interface env objects, deduplicates keys, and reports optional sources', () => {
@@ -84,13 +122,18 @@ test('accepts typed interface env objects, deduplicates keys, and reports option
 		VITE_SENTRY_DSN: 'https://sentry.example.test',
 		MODE: 'production'
 	}
-	const config = readPublicConfig(['VITE_API_URL', 'VITE_API_URL'], env, {
-		optional: ['VITE_SENTRY_DSN', 'VITE_SENTRY_DSN']
-	})
+	const config = readPublicConfig(
+		{
+			VITE_API_URL: secret.required(),
+			VITE_SENTRY_DSN: secret.optional()
+		},
+		env
+	)
 
 	expect(reads).toBe(1)
-	expect(config.secret('VITE_API_URL')).toBe('https://example.test')
-	expect(config.optional('VITE_SENTRY_DSN')).toBe('https://sentry.example.test')
+	expect(config.get('VITE_API_URL')).toBe('https://example.test')
+	expect(config.get('VITE_SENTRY_DSN')).toBe('https://sentry.example.test')
+	expect(config.require('VITE_SENTRY_DSN')).toBe('https://sentry.example.test')
 	expect(config.sources()).toEqual({
 		VITE_API_URL: 'public config',
 		VITE_SENTRY_DSN: 'public config'

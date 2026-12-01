@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { createSecretSet, defineSecretSet, processEnvLoader } from 'hanzio/secrets'
+import {
+	createSecretSet,
+	defineSecretSet,
+	defineSecretSpec,
+	listInfisicalSecretKeys,
+	processEnvLoader,
+	secret
+} from 'hanzio/secrets'
+import { checkSecretSets, defineSecretsConfig } from 'hanzio/secrets/check'
 import { getViteDefine, readPublicConfig } from 'hanzio/secrets/vite'
 
 // Use real HTTP requests to verify the packaged session adapter in both runtimes.
@@ -39,11 +47,15 @@ const server = createServer(async (request, response) => {
 		} else {
 			assert.equal(url.pathname, '/api/v4/secrets')
 			const project = url.searchParams.get('projectId')
+			const viewSecretValue = url.searchParams.get('viewSecretValue')
 
 			assert.equal(claims.organizationId, project.replace('project-', 'org-'))
 			assert.equal(url.searchParams.get('secretPath'), '/backend')
 			result = {
-				secrets: [{ secretKey: 'HANZIO_RUNTIME_SECRET', secretValue: project }]
+				secrets:
+					viewSecretValue === 'false'
+						? [{ secretKey: 'HANZIO_RUNTIME_SECRET', secretValueHidden: true }]
+						: [{ secretKey: 'HANZIO_RUNTIME_SECRET', secretValue: project }]
 			}
 		}
 
@@ -129,8 +141,8 @@ try {
 
 	await Promise.all(sets.map((set) => set.reload()))
 
-	assert.equal(sets[0].secret('HANZIO_RUNTIME_SECRET'), 'project-a')
-	assert.equal(sets[1].secret('HANZIO_RUNTIME_SECRET'), 'project-b')
+	assert.equal(sets[0].get('HANZIO_RUNTIME_SECRET'), 'project-a')
+	assert.equal(sets[1].get('HANZIO_RUNTIME_SECRET'), 'project-b')
 	assert.ok(
 		sets[0]
 			.sources()
@@ -142,12 +154,44 @@ try {
 		4
 	)
 	assert.equal(requests.filter((path) => path.endsWith('/secrets')).length, 4)
+
+	const listedKeys = await listInfisicalSecretKeys({
+		organizationId: 'org-a',
+		projectId: 'project-a',
+		siteUrl: options.siteUrl,
+		secretPath: '/backend',
+		environment: 'prod',
+		auth: 'cli'
+	})
+	assert.deepEqual(listedKeys, ['HANZIO_RUNTIME_SECRET'])
+
+	const spec = defineSecretSpec(
+		{
+			HANZIO_RUNTIME_SECRET: secret.required(),
+			HOST_ONLY: secret.required({ infisical: false })
+		},
+		{
+			organizationId: 'org-a',
+			projectId: 'project-a',
+			siteUrl: options.siteUrl,
+			secretPath: '/backend',
+			auth: 'cli'
+		}
+	)
+	const checkResult = await checkSecretSets(
+		defineSecretsConfig({
+			environments: ['dev', 'prod'],
+			sets: [{ name: 'runtime', spec }]
+		})
+	)
+	assert.equal(checkResult.ok, true)
 } finally {
 	server.closeAllConnections()
 	await new Promise((resolve) => server.close(resolve))
 }
 
-process.env.PATH = ''
+// A nonexistent PATH entry avoids glibc's empty-PATH fallback to /usr/bin on machines with infisical installed.
+process.env.PATH = '/nonexistent-hanzio-bin'
 await assert.rejects(
 	defineSecretSet(['HANZIO_RUNTIME_SECRET'], options),
 	/Infisical CLI not found/
@@ -165,12 +209,13 @@ const local = await defineSecretSet(['HANZIO_RUNTIME_SECRET'], {
 })
 
 await local.reload()
-assert.equal(local.secret('HANZIO_RUNTIME_SECRET'), 'explicit local')
+assert.equal(local.get('HANZIO_RUNTIME_SECRET'), 'explicit local')
 
 // Tooling can import and declare production scopes with neither a CLI nor
 // machine credentials, and validate explicit public values synchronously.
 const declared = createSecretSet(['HANZIO_UNLOADED_SECRET'], options)
-assert.throws(() => declared.secrets(), /Await load/)
+assert.throws(() => declared.values(), /Await load/)
+assert.equal(declared.spec.infisical?.projectId, 'project-a')
 const publicConfig = readPublicConfig(['VITE_API_URL'], { VITE_API_URL: 'https://example.test' })
 assert.deepEqual(getViteDefine(publicConfig), {
 	'import.meta.env.VITE_API_URL': '"https://example.test"'
