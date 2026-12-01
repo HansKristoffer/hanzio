@@ -1,5 +1,16 @@
 # Changelog
 
+## [6.0.0](https://github.com/HansKristoffer/hanzio/compare/v5.1.0...v6.0.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **secrets:** unify per-key specs, add metadata-only listing and hanzio-secrets check CLI ([#50](https://github.com/HansKristoffer/hanzio/issues/50))
+
+### Features
+
+* **secrets:** unify per-key specs, add metadata-only listing and hanzio-secrets check CLI ([#50](https://github.com/HansKristoffer/hanzio/issues/50)) ([6076163](https://github.com/HansKristoffer/hanzio/commit/60761638e8dfa96144519c753ca151e02bdb51ab))
+
 ## [5.1.0](https://github.com/HansKristoffer/hanzio/compare/v5.0.0...v5.1.0) (2026-11-29)
 
 
