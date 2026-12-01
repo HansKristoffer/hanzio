@@ -19,7 +19,7 @@ export default {
 		await set.reload()
 
 		return Response.json({
-			value: set.secret('WORKER_FIXTURE'),
+			value: set.get('WORKER_FIXTURE'),
 			sources: set.sources()
 		})
 	}

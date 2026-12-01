@@ -1,6 +1,12 @@
 import { describe, expect, mock, test } from 'bun:test'
 import { z } from 'zod'
-import { createSecretSet, defineSecretSet, type SecretSetLoader } from './core'
+import {
+	createSecretSet,
+	defineSecretSet,
+	defineSecretSpec,
+	secret,
+	type SecretSetLoader
+} from './core'
 import { withSecretDeadline } from './deadline'
 import { resolveSecretEnvironment } from './environment'
 import { SecretLoadError } from './errors'
@@ -29,7 +35,7 @@ describe('secret ownership and reload', () => {
 			})
 		})
 
-		expect(set.secrets()).toEqual({
+		expect(set.values()).toEqual({
 			constructor: 'constructor-value',
 			toString: 'string-value'
 		})
@@ -42,7 +48,7 @@ describe('secret ownership and reload', () => {
 
 		await set.reload()
 
-		expect(set.secret('A')).toBe('local')
+		expect(set.get('A')).toBe('local')
 		expect(loader).not.toHaveBeenCalled()
 		expect(set.sources()).toEqual({ A: 'process.env' })
 	})
@@ -62,13 +68,13 @@ describe('secret ownership and reload', () => {
 		)
 
 		expect(fetchProd).toHaveBeenCalledTimes(1)
-		expect(prod.secret('A')).toBe('prod')
-		expect(dev.secret('A')).toBe('dev')
+		expect(prod.get('A')).toBe('prod')
+		expect(dev.get('A')).toBe('dev')
 
 		await dev.reload()
 
-		expect(dev.secret('A')).toBe('dev')
-		expect(prod.secret('A')).toBe('prod')
+		expect(dev.get('A')).toBe('dev')
+		expect(prod.get('A')).toBe('prod')
 	})
 
 	test('isolated sets keep values out of the environment', async () => {
@@ -83,7 +89,7 @@ describe('secret ownership and reload', () => {
 			env
 		)
 
-		expect(set.secrets()).toEqual({ A: 'override', B: 'remote' })
+		expect(set.values()).toEqual({ A: 'override', B: 'remote' })
 		expect(env).toEqual({ A: 'override' })
 
 		await set.reload()
@@ -98,7 +104,7 @@ describe('secret ownership and reload', () => {
 
 		await set.reload()
 
-		expect(set.secret('A')).toBe('same')
+		expect(set.get('A')).toBe('same')
 		expect(loader).not.toHaveBeenCalled()
 	})
 
@@ -124,16 +130,16 @@ describe('secret ownership and reload', () => {
 		const second = set.reload()
 
 		expect(calls).toBe(2)
-		expect(set.secret('A')).toBe('old')
+		expect(set.get('A')).toBe('old')
 
 		refresh.resolve({ A: 'new' })
 		await Promise.all([first, second])
 
-		expect(set.secret('A')).toBe('new')
+		expect(set.get('A')).toBe('new')
 
 		await expect(set.reload()).rejects.toThrow('Secret loader failed.')
 
-		expect(set.secret('A')).toBe('new')
+		expect(set.get('A')).toBe('new')
 		expect(env).toEqual({ A: 'new' })
 	})
 
@@ -159,7 +165,7 @@ describe('secret ownership and reload', () => {
 		pending.resolve({ A: 'value' })
 		await patient
 
-		expect(set.secret('A')).toBe('value')
+		expect(set.get('A')).toBe('value')
 		expect(loader).toHaveBeenCalledTimes(1)
 	})
 
@@ -179,7 +185,7 @@ describe('secret ownership and reload', () => {
 		pending.resolve({ A: 'value' })
 		await slow
 
-		expect(set.secret('A')).toBe('value')
+		expect(set.get('A')).toBe('value')
 	})
 
 	test('aborts the shared load only when every waiter gave up', async () => {
@@ -219,7 +225,7 @@ describe('secret ownership and reload', () => {
 		pending.resolve({ A: 'too late' })
 		await set.load()
 
-		expect(set.secret('A')).toBe('fresh')
+		expect(set.get('A')).toBe('fresh')
 		expect(env).toEqual({ A: 'fresh' })
 		expect(calls).toBe(2)
 	})
@@ -238,12 +244,12 @@ describe('secret ownership and reload', () => {
 
 		const set = await loading
 
-		expect(set.secret('A')).toBe('new override')
+		expect(set.get('A')).toBe('new override')
 		expect(set.sources()).toEqual({ A: 'process.env' })
 	})
 })
 
-describe('validation, deadlines, and reporting', () => {
+describe('per-key descriptors, defaults, requiredIn, and schemas', () => {
 	test.each([
 		'production-typo',
 		'',
@@ -273,61 +279,188 @@ describe('validation, deadlines, and reporting', () => {
 		)
 	})
 
-	test('validates and returns typed parsed values without changing raw secrets', async () => {
-		const env = {}
+	test('per-key schemas parse values for get()/values() while mirroring raw strings', async () => {
+		const env: Record<string, string> = {}
 		const set = await defineSecretSet(
-			['URL', 'PORT', 'JSON'],
+			{
+				URL: secret.required({ schema: z.url() }),
+				PORT: secret.required({ schema: z.coerce.number().int().positive() }),
+				JSON: secret.required({
+					schema: z
+						.string()
+						.transform((value) => JSON.parse(value) as { enabled: boolean })
+				})
+			},
 			{
 				...quiet,
 				loader: async () => ({
 					URL: 'https://example.com',
 					PORT: '5432',
 					JSON: '{"enabled":true}'
-				}),
-				schema: z.object({
-					URL: z.url(),
-					PORT: z.coerce.number().int().positive(),
-					JSON: z
-						.string()
-						.transform((value) => JSON.parse(value) as { enabled: boolean })
 				})
 			},
 			env
 		)
-		const port: number = set.parsed().PORT
+
+		const port: number = set.get('PORT')
 
 		expect(port).toBe(5432)
-		expect(set.secret('PORT')).toBe('5432')
+		expect(env.PORT).toBe('5432')
 
-		const copy = set.parsed()
+		const copy = set.values()
 
 		copy.JSON.enabled = false
+		expect(set.get('JSON').enabled).toBe(true)
 
-		expect(set.parsed().JSON.enabled).toBe(true)
+		const direct = set.get('JSON')
+
+		direct.enabled = false
+		expect(set.get('JSON').enabled).toBe(true)
 	})
 
-	test('does not commit failed schema validation or leak validation messages', async () => {
-		const env = {}
+	test('does not commit failed per-key schema validation or leak validation messages', async () => {
+		const env: Record<string, string> = {}
 		let value = 'good'
 		const set = await defineSecretSet(
-			['A'],
+			{
+				A: secret.required({
+					schema: z.literal('good', { error: 'private validation value' })
+				})
+			},
 			{
 				...quiet,
-				loader: async () => ({ A: value }),
-				schema: z.object({
-					A: z.literal('good', { error: 'private validation value' })
-				})
+				loader: async () => ({ A: value })
 			},
 			env
 		)
 
 		value = 'private bad value'
 		await expect(set.reload()).rejects.toThrow(
-			'Secret schema validation failed.'
+			'Secret schema validation failed. Invalid keys: A.'
 		)
 
-		expect(set.secret('A')).toBe('good')
+		expect(set.get('A')).toBe('good')
 		expect(env).toEqual({ A: 'good' })
+	})
+
+	test('optional defaults record "default" source and allow reload() to pick up new remote values', async () => {
+		const env: Record<string, string> = {}
+		let remote: Record<string, string> = {}
+		const set = await defineSecretSet(
+			{
+				BASE_URL: secret.optional({ default: 'https://feedreply.app' }),
+				PORT: secret.optional({ default: '3000', schema: z.coerce.number() })
+			},
+			{
+				...quiet,
+				loader: async () => remote
+			},
+			env
+		)
+
+		expect(set.get('BASE_URL')).toBe('https://feedreply.app')
+		expect(set.get('PORT')).toBe(3000)
+		expect(set.sources()).toEqual({ BASE_URL: 'default', PORT: 'default' })
+		// Default is mirrored to env as a tracked mirror, not a genuine override.
+		expect(env).toEqual({ BASE_URL: 'https://feedreply.app', PORT: '3000' })
+
+		// Newly added remote values supersede defaults on reload.
+		remote = { BASE_URL: 'https://custom.feedreply.app', PORT: '8080' }
+		await set.reload()
+
+		expect(set.get('BASE_URL')).toBe('https://custom.feedreply.app')
+		expect(set.get('PORT')).toBe(8080)
+		expect(set.sources()).toEqual({
+			BASE_URL: 'custom loader',
+			PORT: 'custom loader'
+		})
+		expect(env).toEqual({
+			BASE_URL: 'https://custom.feedreply.app',
+			PORT: '8080'
+		})
+
+		// Removed upstream: falls back to default again.
+		remote = {}
+		await set.reload()
+
+		expect(set.get('BASE_URL')).toBe('https://feedreply.app')
+		expect(set.sources()).toEqual({ BASE_URL: 'default', PORT: 'default' })
+	})
+
+	test('requiredIn enforces keys only in matching environments and require() throws when missing', async () => {
+		const spec = defineSecretSpec({
+			DATABASE_URL: secret.required(),
+			RESEND_API_KEY: secret.requiredIn(['staging', 'prod']),
+			OPTIONAL_KEY: secret.optional()
+		})
+
+		const devSet = await defineSecretSet(
+			spec,
+			{
+				...quiet,
+				environment: 'dev',
+				loader: async () => ({ DATABASE_URL: 'postgres://dev' })
+			},
+			{}
+		)
+
+		expect(devSet.get('DATABASE_URL')).toBe('postgres://dev')
+		expect(devSet.get('RESEND_API_KEY')).toBeUndefined()
+		expect(devSet.get('OPTIONAL_KEY')).toBeUndefined()
+		expect(() => devSet.require('RESEND_API_KEY')).toThrow(
+			'Missing secret: RESEND_API_KEY'
+		)
+		expect(() => devSet.require('OPTIONAL_KEY')).toThrow(
+			'Missing secret: OPTIONAL_KEY'
+		)
+
+		// In staging/prod, RESEND_API_KEY is required at load time.
+		await expect(
+			defineSecretSet(
+				spec,
+				{
+					...quiet,
+					environment: 'prod',
+					loader: async () => ({ DATABASE_URL: 'postgres://prod' })
+				},
+				{}
+			)
+		).rejects.toMatchObject({
+			code: 'MISSING_SECRETS',
+			message: 'Missing secrets: RESEND_API_KEY'
+		})
+
+		const prodSet = await defineSecretSet(
+			spec,
+			{
+				...quiet,
+				environment: 'prod',
+				loader: async () => ({
+					DATABASE_URL: 'postgres://prod',
+					RESEND_API_KEY: 're_prod'
+				})
+			},
+			{}
+		)
+
+		expect(prodSet.require('RESEND_API_KEY')).toBe('re_prod')
+	})
+
+	test('validates descriptor arguments at declaration time', () => {
+		expect(() => secret.optional({ default: '' })).toThrow('nonempty string')
+		expect(() => secret.requiredIn([])).toThrow('at least one environment')
+		expect(() => secret.requiredIn(['production' as 'prod'])).toThrow(
+			'Invalid environment "production"'
+		)
+		expect(() =>
+			secret.required({ infisical: ['production' as 'prod'] })
+		).toThrow('Invalid environment "production"')
+		expect(() =>
+			defineSecretSpec({
+				A: 'bad' as unknown as ReturnType<typeof secret.required>
+			})
+		).toThrow('Invalid secret descriptor for key "A"')
+		expect(() => defineSecretSpec([''])).toThrow('nonempty strings')
 	})
 
 	test('times out ignored cancellation without committing a late result', async () => {
@@ -373,7 +506,7 @@ describe('validation, deadlines, and reporting', () => {
 			set.reload({ signal: controller.signal })
 		).rejects.toMatchObject({ code: 'ABORTED' })
 
-		expect(set.secret('A')).toBe('value')
+		expect(set.get('A')).toBe('value')
 
 		await set.reload()
 	})
@@ -436,7 +569,7 @@ describe('validation, deadlines, and reporting', () => {
 			loader: async () => ({ A: 'value' })
 		})
 
-		expect(set.secret('A')).toBe('value')
+		expect(set.get('A')).toBe('value')
 	})
 
 	test('Worker bindings run without an environment store and preserve isolation', async () => {
@@ -449,7 +582,7 @@ describe('validation, deadlines, and reporting', () => {
 		bindings.A = 'updated'
 		await set.reload()
 
-		expect(set.secret('A')).toBe('updated')
+		expect(set.get('A')).toBe('updated')
 		expect(set.sources()).toEqual({ A: 'Cloudflare Worker bindings' })
 	})
 })
@@ -534,14 +667,16 @@ describe('explicit initialization', () => {
 		const set = createSecretSet(['KEY'], { ...quiet, loader, environment })
 
 		for (const read of [
-			() => set.secret('KEY'),
-			set.secrets,
-			set.parsed,
+			() => set.get('KEY'),
+			() => set.require('KEY'),
+			set.values,
 			set.sources
 		]) {
 			expect(read).toThrow('Await load()')
 		}
 
+		// spec metadata is inspectable before load() without triggering I/O.
+		expect(Object.keys(set.spec.keys)).toEqual(['KEY'])
 		expect(loader).not.toHaveBeenCalled()
 		expect(environment).not.toHaveBeenCalled()
 
@@ -550,7 +685,7 @@ describe('explicit initialization', () => {
 
 		expect(loader).toHaveBeenCalledTimes(1)
 		expect(environment).toHaveBeenCalledTimes(1)
-		expect(set.secret('KEY')).toBe('value')
+		expect(set.get('KEY')).toBe('value')
 
 		await set.reload()
 
@@ -559,67 +694,82 @@ describe('explicit initialization', () => {
 
 	test('retries failed initialization and validates the complete snapshot', async () => {
 		let calls = 0
-		const set = createSecretSet(['KEY'], {
-			...quiet,
-			loader: async () => (++calls === 1 ? {} : { KEY: 'valid' }),
-			schema: z.object({ KEY: z.literal('valid') })
-		})
+		const set = createSecretSet(
+			{ KEY: secret.required({ schema: z.literal('valid') }) },
+			{
+				...quiet,
+				loader: async () => (++calls === 1 ? {} : { KEY: 'valid' })
+			}
+		)
 
 		await expect(set.load()).rejects.toThrow('Missing secrets: KEY')
-		expect(set.secrets).toThrow('Await load()')
+		expect(set.values).toThrow('Await load()')
 		await set.load()
-		expect(set.parsed()).toEqual({ KEY: 'valid' })
+		expect(set.values()).toEqual({ KEY: 'valid' })
 	})
 })
 
 describe('optional keys', () => {
-	test('schema sees optional keys as possibly missing; count counts values', async () => {
+	test('per-key schema skips missing optional keys; count counts present values', async () => {
 		const logger = { info: mock(() => {}), error: mock(() => {}) }
 		const set = await defineSecretSet(
-			['PORT'],
+			{
+				PORT: secret.required({ schema: z.coerce.number() }),
+				SENTRY_DSN: secret.optional({ schema: z.url() }),
+				RESEND_API_KEY: secret.optional()
+			},
 			{
 				logger,
-				optional: ['SENTRY_DSN', 'RESEND_API_KEY'],
-				loader: async () => ({ PORT: '8080', RESEND_API_KEY: 're_1' }),
-				schema: z.object({
-					PORT: z.coerce.number(),
-					SENTRY_DSN: z.string().optional(),
-					RESEND_API_KEY: z.string().optional()
-				})
+				loader: async () => ({ PORT: '8080', RESEND_API_KEY: 're_1' })
 			},
 			{}
 		)
-		const parsed: {
+		const values: {
 			PORT: number
-			SENTRY_DSN?: string | undefined
-			RESEND_API_KEY?: string | undefined
-		} = set.parsed()
+			SENTRY_DSN: string | undefined
+			RESEND_API_KEY: string | undefined
+		} = set.values()
 
-		expect(parsed).toEqual({ PORT: 8080, RESEND_API_KEY: 're_1' })
+		expect(values).toEqual({
+			PORT: 8080,
+			SENTRY_DSN: undefined,
+			RESEND_API_KEY: 're_1'
+		})
 		expect(logger.info.mock.calls[0]).toMatchObject([
 			'Loaded secrets',
 			{ count: 2, sources: { 'custom loader': 2 } }
 		])
 	})
 
-	test('reading an undeclared optional key throws', async () => {
-		const set = await defineSecretSet(['A'], {
-			...quiet,
-			optional: ['B'],
-			loader: async () => ({ A: 'a' })
-		})
+	test('reading an undeclared key throws', async () => {
+		const set = await defineSecretSet(
+			{ A: secret.required(), B: secret.optional() },
+			{
+				...quiet,
+				loader: async () => ({ A: 'a' })
+			}
+		)
 
-		expect(() => (set.optional as (key: string) => unknown)('A')).toThrow(
-			'not declared in optional'
+		expect(() => (set.get as (key: string) => unknown)('NOPE')).toThrow(
+			'Secret NOPE is not declared.'
+		)
+		expect(() => (set.require as (key: string) => unknown)('NOPE')).toThrow(
+			'Secret NOPE is not declared.'
 		)
 	})
 
 	test('getViteDefine skips optional keys without a value', async () => {
-		const set = await defineSecretSet(['VITE_A'], {
-			...quiet,
-			optional: ['VITE_B', 'VITE_C'],
-			loader: async () => ({ VITE_A: 'a', VITE_B: 'b' })
-		})
+		const set = await defineSecretSet(
+			{
+				VITE_A: secret.required(),
+				VITE_B: secret.optional(),
+				VITE_C: secret.optional()
+			},
+			{
+				...quiet,
+				loader: async () => ({ VITE_A: 'a', VITE_B: 'b' })
+			}
+		)
 
 		expect(getViteDefine(set)).toEqual({
 			'import.meta.env.VITE_A': '"a"',
@@ -637,10 +787,9 @@ describe('optional keys', () => {
 		const env: Record<string, string | undefined> = {}
 		let firstRemote: Record<string, string> = { A: 'a1', OPT: 'from-set-1' }
 		const set1 = await defineSecretSet(
-			['A'],
+			{ A: secret.required(), OPT: secret.optional() },
 			{
 				...quiet,
-				optional: ['OPT'],
 				loader: async () => firstRemote
 			},
 			env
@@ -649,35 +798,33 @@ describe('optional keys', () => {
 		expect(env.OPT).toBe('from-set-1')
 
 		const set2 = await defineSecretSet(
-			['B'],
+			{ B: secret.required(), OPT: secret.optional() },
 			{
 				...quiet,
-				optional: ['OPT'],
 				loader: async () => ({ B: 'b2' })
 			},
 			env
 		)
 
-		expect(set2.optional('OPT')).toBeUndefined()
+		expect(set2.get('OPT')).toBeUndefined()
 		expect(env.OPT).toBe('from-set-1')
 
-		// Set 2 mirroring a newer value must survive Set 1 removing its own optional key.
+		// Set 3 mirroring a newer value must survive Set 1 removing its own optional key.
 		const set3 = await defineSecretSet(
-			['C'],
+			{ C: secret.required(), OPT: secret.optional() },
 			{
 				...quiet,
-				optional: ['OPT'],
 				loader: async () => ({ C: 'c3', OPT: 'from-set-3' })
 			},
 			env
 		)
 
-		expect(set3.optional('OPT')).toBe('from-set-3')
+		expect(set3.get('OPT')).toBe('from-set-3')
 		expect(env.OPT).toBe('from-set-3')
 
 		firstRemote = { A: 'a1' }
 		await set1.reload()
-		expect(set1.optional('OPT')).toBeUndefined()
+		expect(set1.get('OPT')).toBeUndefined()
 		expect(env.OPT).toBe('from-set-3')
 	})
 })
@@ -692,22 +839,20 @@ describe('diagnostics, deadlines, and environment retry semantics', () => {
 		)
 	}
 
-	test('schema validation names only declared invalid keys and never leaks values', async () => {
+	test('per-key schema validation names all invalid keys and never leaks values', async () => {
 		const error = await rejection(
 			defineSecretSet(
-				['PORT', 'URL'],
+				{
+					PORT: secret.required({ schema: z.coerce.number().int().positive() }),
+					URL: secret.required({ schema: z.url() }),
+					OPT_URL: secret.optional({ schema: z.url() })
+				},
 				{
 					...quiet,
-					optional: ['OPT_URL'],
 					loader: async () => ({
 						PORT: 'not-a-port-secret',
 						URL: 'https://example.com',
 						OPT_URL: 'not-a-url-secret'
-					}),
-					schema: z.object({
-						PORT: z.coerce.number().int().positive(),
-						URL: z.url(),
-						OPT_URL: z.url().optional()
 					})
 				},
 				{}
@@ -725,34 +870,40 @@ describe('diagnostics, deadlines, and environment retry semantics', () => {
 	test('schema validation reports non-structured-cloneable outputs separately and honors abort', async () => {
 		await expect(
 			defineSecretSet(
-				['A'],
+				{
+					A: secret.required({
+						schema: {
+							parseAsync: async () => ({ fn: () => 'secret-value' })
+						}
+					})
+				},
 				{
 					...quiet,
-					loader: async () => ({ A: 'secret-value' }),
-					schema: {
-						parseAsync: async () => ({ fn: () => 'secret-value' })
-					}
+					loader: async () => ({ A: 'secret-value' })
 				},
 				{}
 			)
 		).rejects.toMatchObject({
 			code: 'VALIDATION',
 			message:
-				'Secret schema output must be structured-cloneable; values are omitted.'
+				'Secret schema output for A must be structured-cloneable; values are omitted.'
 		})
 
 		const error = await defineSecretSet(
-			['A'],
+			{
+				A: secret.required({
+					schema: {
+						parseAsync: async () => {
+							await new Promise((resolve) => setTimeout(resolve, 40))
+							throw new Error('late failure')
+						}
+					}
+				})
+			},
 			{
 				...quiet,
 				timeoutMs: 15,
-				loader: async () => ({ A: 'val' }),
-				schema: {
-					parseAsync: async () => {
-						await new Promise((resolve) => setTimeout(resolve, 40))
-						throw new Error('late failure')
-					}
-				}
+				loader: async () => ({ A: 'val' })
 			},
 			{}
 		).catch((cause: unknown) => cause as SecretLoadError)
@@ -812,12 +963,12 @@ describe('diagnostics, deadlines, and environment retry semantics', () => {
 
 		current = 'staging'
 		await set.load()
-		expect(set.secret('KEY')).toBe('val-staging')
+		expect(set.get('KEY')).toBe('val-staging')
 
 		// After initial success, reload keeps the committed environment.
 		current = 'dev'
 		await set.reload()
-		expect(set.secret('KEY')).toBe('val-staging')
+		expect(set.get('KEY')).toBe('val-staging')
 		expect(seen).toEqual(['dev', 'staging', 'staging'])
 	})
 
@@ -864,7 +1015,7 @@ describe('diagnostics, deadlines, and environment retry semantics', () => {
 			env
 		)
 
-		expect(set.secret('A')).toBe('from-loader')
+		expect(set.get('A')).toBe('from-loader')
 		expect(set.sources()).toEqual({ A: 'custom loader' })
 	})
 })

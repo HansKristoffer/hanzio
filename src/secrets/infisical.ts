@@ -8,21 +8,22 @@ import {
 } from '../api-wrapper'
 import { exponentialBackoff } from '../promise'
 import type { SecretRetry } from './core'
-import { withSecretDeadline } from './deadline'
+import { type SecretRequestOptions, withSecretDeadline } from './deadline'
 import { getProcessEnvironment } from './environment'
 import { SecretLoadError } from './errors'
 import { readInfisicalCliToken } from './infisical-cli'
 import {
+	DEFAULT_INFISICAL_SITE_URL,
+	type InfisicalAuthMode,
+	type InfisicalProjectOptions,
+	type InfisicalScope,
 	validateInfisicalAuthMode,
-	validateInfisicalScope,
-	type InfisicalScope
+	validateInfisicalScope
 } from './infisical-config'
 import { readInfisicalIdentityFile } from './infisical-identity-file'
 import { parseInfisicalSessionToken } from './infisical-session'
 
-export const DEFAULT_INFISICAL_SITE_URL = 'https://eu.infisical.com'
-
-export type InfisicalAuthMode = 'auto' | 'http' | 'cli'
+export { DEFAULT_INFISICAL_SITE_URL, type InfisicalAuthMode }
 
 type ReportRetry = {
 	readonly reportRetry?: ((retry: SecretRetry) => void) | undefined
@@ -36,7 +37,8 @@ const infisicalAuthResponseSchema = /* @__PURE__ */ z.object({
 })
 const infisicalSecretSchema = /* @__PURE__ */ z.object({
 	secretKey: z.string(),
-	secretValue: z.string().nullable().optional()
+	secretValue: z.string().nullable().optional(),
+	secretValueHidden: z.boolean().optional()
 })
 const infisicalImportedSecretsSchema = /* @__PURE__ */ z.object({
 	secrets: /* @__PURE__ */ z.array(infisicalSecretSchema)
@@ -77,26 +79,202 @@ type ClientCredentials = {
 	readonly clientSecret: string
 }
 
+/** Ephemeral per-run token cache passed by `checkSecretSets` (all targets share one signal). */
+export type InfisicalTokenCache = Map<string, Promise<string>>
+
+export type InfisicalFolderSnapshot = {
+	readonly keys: readonly string[]
+	readonly values?: ReadonlyMap<string, string> | undefined
+}
+
+function cachedToken(
+	cache: InfisicalTokenCache | undefined,
+	key: string,
+	acquire: () => Promise<string>
+): Promise<string> {
+	if (!cache) return acquire()
+
+	const hit = cache.get(key)
+	if (hit) return hit
+
+	const pending = acquire().catch((error) => {
+		if (cache.get(key) === pending) cache.delete(key)
+		throw error
+	})
+	cache.set(key, pending)
+
+	return pending
+}
+
+function normalizeSiteUrlKey(siteUrl: string): string {
+	try {
+		const url = new URL(siteUrl)
+
+		return `${url.origin}${url.pathname.replace(/\/+$/, '')}`
+	} catch {
+		return siteUrl.replace(/\/+$/, '')
+	}
+}
+
 export async function fetchInfisicalSecrets<K extends string>(
 	options: InfisicalScope<K> & ReportRetry & ClientCredentials
 ): Promise<Partial<Record<K, string>>> {
 	validateInfisicalScope(options)
 
-	return withSecretDeadline(options, (signal) =>
-		fetchWithClientCredentials(
-			{ ...options, signal },
+	return withSecretDeadline(options, async (signal) => {
+		const snapshot = await fetchFolderWithClientCredentials(
+			{ ...options, viewSecretValue: true, signal },
 			'the client id and secret'
 		)
-	)
+
+		return filterRequestedValues(snapshot.values, options.keys)
+	})
 }
 
-/** `credentials` names where they came from, for a failed login's message. */
-async function fetchWithClientCredentials<K extends string>(
-	options: InfisicalScope<K> &
-		ReportRetry &
-		ClientCredentials & { readonly signal: AbortSignal },
-	credentials: string
+export type LoadInfisicalSecretsFromEnvOptions<K extends string> =
+	InfisicalScope<K> &
+		ReportRetry & {
+			readonly clientIdEnvKey: string
+			readonly clientSecretEnvKey: string
+			readonly auth?: InfisicalAuthMode | undefined
+			readonly reportSource?: ((source: string) => void) | undefined
+		}
+
+export async function loadInfisicalSecrets<K extends string>(
+	options: LoadInfisicalSecretsFromEnvOptions<K>
 ): Promise<Partial<Record<K, string>>> {
+	const snapshot = await loadInfisicalFolder({
+		...options,
+		viewSecretValue: true
+	})
+
+	return filterRequestedValues(snapshot.values, options.keys)
+}
+
+export type ListInfisicalSecretKeysOptions = InfisicalProjectOptions &
+	SecretRequestOptions &
+	ReportRetry & {
+		readonly environment: string
+		readonly auth?: InfisicalAuthMode | undefined
+		readonly clientIdEnvKey?: string | undefined
+		readonly clientSecretEnvKey?: string | undefined
+		readonly reportSource?: ((source: string) => void) | undefined
+	}
+
+/**
+ * List secret key names without requesting plaintext values
+ * (`viewSecretValue: false`, `expandSecretReferences: false`, `includeImports: true`).
+ * Safe with Infisical `describeSecret`-only RBAC.
+ */
+export async function listInfisicalSecretKeys(
+	options: ListInfisicalSecretKeysOptions
+): Promise<readonly string[]> {
+	const snapshot = await loadInfisicalFolder({
+		...options,
+		viewSecretValue: false
+	})
+
+	return snapshot.keys
+}
+
+/** Internal folder loader shared by `loadInfisicalSecrets`, `listInfisicalSecretKeys`, and `checkSecretSets`. */
+export async function loadInfisicalFolder(
+	options: ListInfisicalSecretKeysOptions & {
+		readonly viewSecretValue: boolean
+		readonly tokenCache?: InfisicalTokenCache | undefined
+	}
+): Promise<InfisicalFolderSnapshot> {
+	const siteUrl = options.siteUrl ?? DEFAULT_INFISICAL_SITE_URL
+	const clientIdEnvKey = options.clientIdEnvKey ?? 'INFISICAL_CLIENT_ID'
+	const clientSecretEnvKey =
+		options.clientSecretEnvKey ?? 'INFISICAL_CLIENT_SECRET'
+	const mode = options.auth ?? 'auto'
+
+	validateInfisicalScope({ ...options, siteUrl, keys: [] })
+	validateInfisicalAuthMode(mode)
+
+	return withSecretDeadline(options, async (signal) => {
+		const env = getProcessEnvironment()
+
+		// Environment credentials win; with neither set, a machine identity file
+		// stands in for them (see readInfisicalIdentityFile).
+		const fromEnv = Boolean(env?.[clientIdEnvKey] || env?.[clientSecretEnvKey])
+		const file =
+			mode === 'cli' || fromEnv
+				? undefined
+				: await readInfisicalIdentityFile(env, siteUrl, signal)
+		const clientId = fromEnv ? env?.[clientIdEnvKey] : file?.clientId
+		const clientSecret = fromEnv
+			? env?.[clientSecretEnvKey]
+			: file?.clientSecret
+
+		signal.throwIfAborted()
+
+		// Explicit modes take precedence. Auto mode uses HTTP only when both
+		// credentials exist; a failed HTTP request must not switch accounts.
+		const useHttp =
+			mode === 'http' || (mode === 'auto' && Boolean(clientId && clientSecret))
+
+		if (useHttp) {
+			if (!clientId || !clientSecret) {
+				const missing = [
+					!clientId && clientIdEnvKey,
+					!clientSecret && clientSecretEnvKey
+				].filter(Boolean)
+
+				throw new SecretLoadError(
+					'AUTHENTICATION',
+					`Infisical HTTP authentication requires both client credentials. Missing ${missing.join(' and ')}.`
+				)
+			}
+
+			options.reportSource?.(
+				file ? 'Infisical HTTP (identity file)' : 'Infisical HTTP'
+			)
+
+			return fetchFolderWithClientCredentials(
+				{ ...options, siteUrl, clientId, clientSecret, signal },
+				file
+					? 'the clientId and clientSecret in the Infisical identity file'
+					: `${clientIdEnvKey} and ${clientSecretEnvKey}`
+			)
+		}
+
+		options.reportSource?.(
+			`Infisical CLI session (organization=${options.organizationId} project=${options.projectId} environment=${options.environment})`
+		)
+
+		return fetchFolderWithCliSession({ ...options, siteUrl, signal })
+	})
+}
+
+function filterRequestedValues<K extends string>(
+	values: ReadonlyMap<string, string> | undefined,
+	keys: readonly K[]
+): Partial<Record<K, string>> {
+	if (!values) return {}
+
+	const wanted = new Set<string>(keys)
+
+	return Object.fromEntries(
+		[...values].filter(([key]) => wanted.has(key))
+	) as Partial<Record<K, string>>
+}
+
+type FolderRequest = InfisicalProjectOptions &
+	ReportRetry & {
+		readonly environment: string
+		readonly siteUrl: string
+		readonly viewSecretValue: boolean
+		readonly signal: AbortSignal
+		readonly tokenCache?: InfisicalTokenCache | undefined
+	}
+
+/** `credentials` names where they came from, for a failed login's message. */
+async function fetchFolderWithClientCredentials(
+	options: FolderRequest & ClientCredentials,
+	credentials: string
+): Promise<InfisicalFolderSnapshot> {
 	if (
 		typeof options.clientId !== 'string' ||
 		!options.clientId.trim() ||
@@ -117,109 +295,50 @@ async function fetchWithClientCredentials<K extends string>(
 			options.siteUrl,
 			options.reportRetry
 		)
-		const { data: auth } = await infisical.request('login', {
-			signal,
-			reqBody: {
-				clientId: options.clientId,
-				clientSecret: options.clientSecret
+		const cacheKey = `login:${normalizeSiteUrlKey(options.siteUrl)}\0${options.clientId}\0${options.clientSecret}`
+		const accessToken = await cachedToken(
+			options.tokenCache,
+			cacheKey,
+			async () => {
+				const { data } = await infisical.request('login', {
+					signal,
+					reqBody: {
+						clientId: options.clientId,
+						clientSecret: options.clientSecret
+					}
+				})
+
+				return data.accessToken
 			}
-		})
+		)
 
 		// Authentication and fetching share a deadline. Do not start a second
 		// request if the caller cancelled while authentication was in progress.
 		signal.throwIfAborted()
 		operation = 'listSecrets'
 
-		return await listInfisicalSecrets(infisical, auth.accessToken, options)
+		return await listInfisicalFolder(infisical, accessToken, options)
 	} catch (error) {
 		throwInfisicalHttpError(error, operation, signal, options, credentials)
 	}
 }
 
-export type LoadInfisicalSecretsFromEnvOptions<K extends string> =
-	InfisicalScope<K> &
-		ReportRetry & {
-			readonly clientIdEnvKey: string
-			readonly clientSecretEnvKey: string
-			readonly auth?: InfisicalAuthMode | undefined
-			readonly reportSource?: ((source: string) => void) | undefined
-		}
-
-export async function loadInfisicalSecrets<K extends string>(
-	options: LoadInfisicalSecretsFromEnvOptions<K>
-): Promise<Partial<Record<K, string>>> {
-	validateInfisicalScope(options)
-
-	const env = getProcessEnvironment()
-	const mode = options.auth ?? 'auto'
-
-	validateInfisicalAuthMode(mode)
-
-	return withSecretDeadline(options, async (signal) => {
-		// Environment credentials win; with neither set, a machine identity file
-		// stands in for them (see readInfisicalIdentityFile).
-		const fromEnv = Boolean(
-			env?.[options.clientIdEnvKey] || env?.[options.clientSecretEnvKey]
-		)
-		const file =
-			mode === 'cli' || fromEnv
-				? undefined
-				: await readInfisicalIdentityFile(env, options.siteUrl, signal)
-		const clientId = fromEnv ? env?.[options.clientIdEnvKey] : file?.clientId
-		const clientSecret = fromEnv
-			? env?.[options.clientSecretEnvKey]
-			: file?.clientSecret
-
-		signal.throwIfAborted()
-
-		// Explicit modes take precedence. Auto mode uses HTTP only when both
-		// credentials exist; a failed HTTP request must not switch accounts.
-		const useHttp =
-			mode === 'http' || (mode === 'auto' && Boolean(clientId && clientSecret))
-
-		if (useHttp) {
-			if (!clientId || !clientSecret) {
-				const missing = [
-					!clientId && options.clientIdEnvKey,
-					!clientSecret && options.clientSecretEnvKey
-				].filter(Boolean)
-
-				throw new SecretLoadError(
-					'AUTHENTICATION',
-					`Infisical HTTP authentication requires both client credentials. Missing ${missing.join(' and ')}.`
-				)
-			}
-
-			options.reportSource?.(
-				file ? 'Infisical HTTP (identity file)' : 'Infisical HTTP'
-			)
-
-			return fetchWithClientCredentials(
-				{ ...options, clientId, clientSecret, signal },
-				file
-					? 'the clientId and clientSecret in the Infisical identity file'
-					: `${options.clientIdEnvKey} and ${options.clientSecretEnvKey}`
-			)
-		}
-
-		options.reportSource?.(
-			`Infisical CLI session (organization=${options.organizationId} project=${options.projectId} environment=${options.environment})`
-		)
-
-		return fetchInfisicalSessionSecrets({ ...options, signal })
-	})
-}
-
-async function fetchInfisicalSessionSecrets<K extends string>(
-	options: InfisicalScope<K> & ReportRetry & { signal: AbortSignal }
-): Promise<Partial<Record<K, string>>> {
+async function fetchFolderWithCliSession(
+	options: FolderRequest
+): Promise<InfisicalFolderSnapshot> {
 	const { signal } = options
+	const siteKey = normalizeSiteUrlKey(options.siteUrl)
+
 	// The CLI reads its local session, so only the HTTP calls below retry.
-	let token = await readInfisicalCliToken(options)
+	const baseToken = await cachedToken(
+		options.tokenCache,
+		`cli:${siteKey}`,
+		() => readInfisicalCliToken(options)
+	)
 
 	signal.throwIfAborted()
 
-	const session = parseInfisicalSessionToken(token)
+	const session = parseInfisicalSessionToken(baseToken)
 	const infisical = createInfisicalApiClient(
 		options.siteUrl,
 		options.reportRetry
@@ -229,63 +348,70 @@ async function fetchInfisicalSessionSecrets<K extends string>(
 	try {
 		// JWT claims only guide routing; Infisical verifies authentication and access.
 		// An already scoped session needs no exchange (or additional MFA challenge).
-		if (session.organizationId !== options.organizationId) {
-			const { data } = await infisical.request('selectOrganization', {
-				signal,
-				reqHeaders: {
-					Authorization: `Bearer ${token}`,
-					'User-Agent': 'hanzio/secrets'
-				},
-				reqBody: { organizationId: options.organizationId }
-			})
+		const token =
+			session.organizationId === options.organizationId
+				? baseToken
+				: await cachedToken(
+						options.tokenCache,
+						`org:${siteKey}\0${options.organizationId}`,
+						async () => {
+							const { data } = await infisical.request('selectOrganization', {
+								signal,
+								reqHeaders: {
+									Authorization: `Bearer ${baseToken}`,
+									'User-Agent': 'hanzio/secrets'
+								},
+								reqBody: { organizationId: options.organizationId }
+							})
 
-			signal.throwIfAborted()
+							signal.throwIfAborted()
 
-			if (data.isMfaEnabled) {
-				throw new SecretLoadError(
-					'AUTHENTICATION',
-					'Infisical requires MFA for this organization. Complete infisical login for the target organization and configured domain before loading secrets.',
-					{ operation }
-				)
-			}
+							if (data.isMfaEnabled) {
+								throw new SecretLoadError(
+									'AUTHENTICATION',
+									'Infisical requires MFA for this organization. Complete infisical login for the target organization and configured domain before loading secrets.',
+									{ operation }
+								)
+							}
 
-			if (!data.token) {
-				throw new SecretLoadError(
-					'AUTHENTICATION',
-					'Infisical returned an empty user session token. Run infisical login for the configured domain.',
-					{ operation }
-				)
-			}
+							if (!data.token) {
+								throw new SecretLoadError(
+									'AUTHENTICATION',
+									'Infisical returned an empty user session token. Run infisical login for the configured domain.',
+									{ operation }
+								)
+							}
 
-			const scopedSession = parseInfisicalSessionToken(data.token)
+							const scoped = parseInfisicalSessionToken(data.token)
 
-			if (scopedSession.organizationId !== options.organizationId) {
-				throw new SecretLoadError(
-					'AUTHENTICATION',
-					'Infisical returned a session for a different organization.',
-					{ operation }
-				)
-			}
+							if (scoped.organizationId !== options.organizationId) {
+								throw new SecretLoadError(
+									'AUTHENTICATION',
+									'Infisical returned a session for a different organization.',
+									{ operation }
+								)
+							}
 
-			// Keep the exchanged token local: concurrent sets must never share or
-			// overwrite the CLI's persisted session or another organization's token.
-			token = data.token
-		}
+							// Keep the exchanged token local: concurrent sets must never share or
+							// overwrite the CLI's persisted session or another organization's token.
+							return data.token
+						}
+					)
 
 		signal.throwIfAborted()
 		operation = 'listSecrets'
 
-		return await listInfisicalSecrets(infisical, token, options)
+		return await listInfisicalFolder(infisical, token, options)
 	} catch (error) {
 		throwInfisicalHttpError(error, operation, signal, options)
 	}
 }
 
-async function listInfisicalSecrets<K extends string>(
+async function listInfisicalFolder(
 	infisical: ReturnType<typeof createInfisicalApiClient>,
 	token: string,
-	options: InfisicalScope<K> & { signal: AbortSignal }
-): Promise<Partial<Record<K, string>>> {
+	options: FolderRequest
+): Promise<InfisicalFolderSnapshot> {
 	const { data } = await infisical.request('listSecrets', {
 		signal: options.signal,
 		reqHeaders: { Authorization: `Bearer ${token}` },
@@ -293,45 +419,38 @@ async function listInfisicalSecrets<K extends string>(
 			environment: options.environment,
 			projectId: options.projectId,
 			secretPath: options.secretPath ?? '/',
-			viewSecretValue: true,
-			expandSecretReferences: true,
+			viewSecretValue: options.viewSecretValue,
+			expandSecretReferences: options.viewSecretValue,
 			includeImports: true
 		}
 	})
 
-	// Infisical lists the folder and its imports, but callers only receive their
-	// requested keys. Apply imports first so native folder secrets win.
-	const wantedKeys = new Set<string>(options.keys)
-	const entries: [string, string][] = []
+	// Apply imports first so native folder secrets win.
+	const keySet = new Set<string>()
+	const values = options.viewSecretValue ? new Map<string, string>() : undefined
+	const allSecrets = [
+		...(data.imports ?? []).flatMap((imported) => imported.secrets),
+		...data.secrets
+	]
 
-	for (const imported of data.imports ?? []) {
-		for (const secret of imported.secrets) {
-			if (
-				wantedKeys.has(secret.secretKey) &&
-				typeof secret.secretValue === 'string'
-			) {
-				entries.push([secret.secretKey, secret.secretValue])
-			}
+	for (const entry of allSecrets) {
+		keySet.add(entry.secretKey)
+
+		if (values && typeof entry.secretValue === 'string') {
+			values.set(entry.secretKey, entry.secretValue)
 		}
 	}
 
-	for (const secret of data.secrets) {
-		if (
-			wantedKeys.has(secret.secretKey) &&
-			typeof secret.secretValue === 'string'
-		) {
-			entries.push([secret.secretKey, secret.secretValue])
-		}
-	}
+	const keys = [...keySet].sort()
 
-	return Object.fromEntries(entries) as Partial<Record<K, string>>
+	return values ? { keys, values } : { keys }
 }
 
 function throwInfisicalHttpError(
 	error: unknown,
 	operation: string,
 	signal: AbortSignal,
-	scope: InfisicalScope<string>,
+	scope: FolderRequest,
 	credentials?: string
 ): never {
 	if (signal.aborted) {
@@ -358,7 +477,7 @@ function throwInfisicalHttpError(
 function describeFix(
 	operation: string,
 	status: number | undefined,
-	scope: InfisicalScope<string>,
+	scope: FolderRequest,
 	credentials?: string
 ): string {
 	const denied = status === 401 || status === 403
@@ -374,6 +493,12 @@ function describeFix(
 	}
 
 	if (operation === 'listSecrets' && (status === 403 || status === 404)) {
+		if (!scope.viewSecretValue) {
+			return credentials
+				? ` The identity cannot list secret metadata for project ${scope.projectId}, environment ${scope.environment}, path ${scope.secretPath ?? '/'}. Grant describeSecret in Infisical RBAC for CI checks.`
+				: ` The session cannot list secret metadata for project ${scope.projectId}, environment ${scope.environment}, path ${scope.secretPath ?? '/'}. Verify project access or run infisical login --domain=${scope.siteUrl}.`
+		}
+
 		return ` The identity cannot read project ${scope.projectId}, environment ${scope.environment}, path ${scope.secretPath ?? '/'}.`
 	}
 

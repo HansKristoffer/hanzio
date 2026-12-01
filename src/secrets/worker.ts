@@ -3,4 +3,4 @@ export * from './core'
 export { cloudflareWorkerEnvLoader } from './worker-loader'
 export type { SecretRequestOptions } from './deadline'
 
-export { readPublicConfig } from './public-config'
+export { readPublicConfig, type PublicConfig } from './public-config'

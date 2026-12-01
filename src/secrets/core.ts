@@ -9,9 +9,37 @@ import {
 	type SecretEnvironmentOption
 } from './environment'
 import { SecretLoadError } from './errors'
+import {
+	createSpecObject,
+	isKeyRequiredInEnvironment,
+	isSecretSpec,
+	normalizeSecretShape,
+	type InferSecretShape,
+	type SecretDescriptorRequiredValue,
+	type SecretDescriptorValue,
+	type SecretKeysInput,
+	type SecretSetSources,
+	type SecretSetValues,
+	type SecretShape,
+	type SecretSpec
+} from './spec'
 
 export type { SecretEnvironment, SecretEnvironmentOption } from './environment'
 export { SecretLoadError } from './errors'
+export {
+	defineSecretSpec,
+	secret,
+	type InferSecretShape,
+	type SecretDescriptor,
+	type SecretInfisicalScope,
+	type SecretKeysInput,
+	type SecretSetSources,
+	type SecretSetValues,
+	type SecretShape,
+	type SecretSpec,
+	type SecretSpecInfisical,
+	type SecretValueSchema
+} from './spec'
 
 export type SecretLogAttributes = {
 	readonly environment: string
@@ -45,37 +73,16 @@ export type SecretLogger = {
 		| undefined
 }
 
-/** Required keys as strings, plus the optional keys that have a value. */
-export type SecretValues<K extends string, O extends string = never> = Record<
-	K,
-	string
-> &
-	Partial<Record<O, string>>
-
-export type SecretSchema<K extends string, Parsed, O extends string = never> = {
-	parseAsync: (values: SecretValues<K, O>) => Promise<Parsed>
-}
-
-export type CommonSecretSetOptions<
-	K extends string,
-	Parsed = Record<K, string>,
-	O extends string = never
-> = SecretRequestOptions & {
+export type CommonSecretSetOptions = SecretRequestOptions & {
 	readonly environment?: SecretEnvironmentOption | undefined
 	readonly writeToProcessEnv?: boolean | undefined
 	readonly logger?: SecretLogger | false | undefined
-	/** Keys that may be missing. List them here only, not in the required keys. */
-	readonly optional?: readonly O[] | undefined
-	readonly schema?: SecretSchema<K, Parsed, O> | undefined
 }
 
-export type CustomLoaderDefineSecretSetOptions<
-	K extends string,
-	Parsed = Record<K, string>,
-	O extends string = never
-> = CommonSecretSetOptions<K, Parsed, O> & {
-	readonly loader: SecretSetLoader<NoInfer<K | O>>
-}
+export type CustomLoaderDefineSecretSetOptions<K extends string = string> =
+	CommonSecretSetOptions & {
+		readonly loader: SecretSetLoader<NoInfer<K>>
+	}
 
 export type SecretSetLoaderContext<K extends string> = {
 	readonly keys: readonly K[]
@@ -100,31 +107,33 @@ export type SecretSetLoader<K extends string> = ((
 	readonly source?: string | undefined
 }
 
-export type SecretSet<
-	K extends string,
-	Parsed = Record<K, string>,
-	O extends string = never
-> = {
-	secret: (key: K) => string
-	/** An optional key's value, or undefined when it is missing or empty. */
-	optional: (key: O) => string | undefined
-	/** Required keys only. */
-	secrets: () => Record<K, string>
-	parsed: () => Parsed
-	/** Labels for required keys and for the optional keys that have a value. */
-	sources: () => SecretValues<K, O>
-	reload: (options?: SecretRequestOptions) => Promise<SecretSet<K, Parsed, O>>
+export type SecretSet<Shape extends SecretShape = SecretShape> = {
+	/** Read-only declaration metadata (keys and Infisical config, never values). */
+	readonly spec: SecretSpec<Shape>
+	/** Return the resolved value for a declared key. */
+	get: <K extends keyof Shape & string>(
+		key: K
+	) => SecretDescriptorValue<Shape[K]>
+	/**
+	 * Return the resolved value for an optional or `requiredIn` key, or throw
+	 * `SecretLoadError('MISSING_SECRETS', ...)` when it is missing.
+	 */
+	require: <K extends keyof Shape & string>(
+		key: K
+	) => SecretDescriptorRequiredValue<Shape[K]>
+	/** Shallow copy of all declared keys with their resolved values. */
+	values: () => SecretSetValues<Shape>
+	/** Source labels for every key that has a value (including `'default'`). */
+	sources: () => SecretSetSources<Shape>
+	reload: (options?: SecretRequestOptions) => Promise<SecretSet<Shape>>
 }
 
 /** A declaration that must be loaded explicitly before its values can be read. */
-export type LazySecretSet<
-	K extends string,
-	Parsed = Record<K, string>,
-	O extends string = never
-> = SecretSet<K, Parsed, O> & {
-	/** Initialize once. Concurrent calls share a load; use reload to refresh. */
-	load: (options?: SecretRequestOptions) => Promise<LazySecretSet<K, Parsed, O>>
-}
+export type LazySecretSet<Shape extends SecretShape = SecretShape> =
+	SecretSet<Shape> & {
+		/** Initialize once. Concurrent calls share a load; use reload to refresh. */
+		load: (options?: SecretRequestOptions) => Promise<LazySecretSet<Shape>>
+	}
 
 type SharedLoad = {
 	readonly promise: Promise<void>
@@ -156,33 +165,10 @@ function getEnvironmentWrites(): WeakMap<
 	return writes
 }
 
-// Duck-type schema validation issues without importing zod in core.ts.
-// Only top-level key names declared on the set are surfaced; never values or messages.
-function extractInvalidSchemaKeys(
-	error: unknown,
-	allowedKeys: ReadonlySet<string>
-): string[] {
-	const issues = (error as { issues?: unknown } | null | undefined)?.issues
-
-	if (!Array.isArray(issues)) {
-		return []
-	}
-
-	const keys = new Set<string>()
-
-	for (const issue of issues) {
-		const path = (issue as { path?: unknown } | null | undefined)?.path
-
-		if (
-			Array.isArray(path) &&
-			typeof path[0] === 'string' &&
-			allowedKeys.has(path[0])
-		) {
-			keys.add(path[0])
-		}
-	}
-
-	return [...keys]
+function cloneValue<T>(value: T): T {
+	return typeof value === 'object' && value !== null
+		? structuredClone(value)
+		: value
 }
 
 const defaultLogger: SecretLogger = {
@@ -229,31 +215,23 @@ function readOverrides<K extends string>(
 }
 
 export function createSecretSet<
-	const Keys extends readonly string[],
-	Parsed = Record<Keys[number], string>,
-	const O extends string = never
+	const Input extends SecretSpec<SecretShape, boolean> | SecretKeysInput
 >(
-	keys: Keys,
-	options: CustomLoaderDefineSecretSetOptions<Keys[number], Parsed, O>,
+	input: Input,
+	options: CustomLoaderDefineSecretSetOptions<
+		keyof InferSecretShape<Input> & string
+	>,
 	environmentVariables?: EnvironmentVariables
-): LazySecretSet<Keys[number], Parsed, O> {
-	type K = Keys[number]
+): LazySecretSet<InferSecretShape<Input>> {
+	type Shape = InferSecretShape<Input>
+	type K = keyof Shape & string
 
-	const keySet = [...new Set(keys)] as K[]
-	const requiredKeySet = new Set<string>(keySet)
-	const optionalKeys = [...new Set(options.optional ?? [])] as O[]
-	const optionalKeySet = new Set<string>(optionalKeys)
-	const both = optionalKeys.filter((key) => requiredKeySet.has(key))
-
-	if (both.length) {
-		throw new SecretLoadError(
-			'CONFIGURATION',
-			`Secret keys cannot be both required and optional: ${both.join(', ')}`
-		)
-	}
-
-	const allKeys: (K | O)[] = [...keySet, ...optionalKeys]
-	const allKeySet = new Set<string>(allKeys)
+	const spec = (
+		isSecretSpec(input)
+			? input
+			: createSpecObject(normalizeSecretShape(input), undefined)
+	) as SecretSpec<Shape>
+	const allKeys = Object.keys(spec.keys) as K[]
 	const ownWrites = new Map<string, string>()
 	let environment: string | undefined
 	let initialized = false
@@ -261,10 +239,8 @@ export function createSecretSet<
 		options.logger === false ? undefined : (options.logger ?? defaultLogger)
 
 	// These snapshots change together only after an entire load succeeds.
-	let cached: Record<K, string>
-	let optionalValues: Partial<Record<O, string>>
-	let parsed: Parsed
-	let sources: SecretValues<K, O>
+	let cachedValues: Record<string, unknown>
+	let cachedSources: Record<string, string>
 	let inFlight: SharedLoad | undefined
 
 	const log = (
@@ -288,7 +264,7 @@ export function createSecretSet<
 		const local = readOverrides(allKeys, environmentVariables)
 		const missing = allKeys.filter((key) => !Object.hasOwn(local, key))
 		let loaderSource = options.loader.source ?? 'custom loader'
-		let loaded: Partial<Record<K | O, string>> = {}
+		let loaded: Partial<Record<K, string>> = {}
 
 		if (missing.length) {
 			try {
@@ -320,20 +296,35 @@ export function createSecretSet<
 		}
 
 		// Honor overrides changed while the loader was running. Keep only
-		// nonempty strings: a missing optional key is simply absent.
+		// nonempty strings; absent keys with a default fall back to `default`.
 		const overrides = readOverrides(allKeys, environmentVariables)
-		const values = Object.fromEntries(
-			allKeys.flatMap((key) => {
-				const value = Object.hasOwn(overrides, key)
-					? overrides[key]
-					: Object.hasOwn(loaded, key)
-						? loaded[key]
-						: undefined
+		const rawValues = new Map<K, string>()
+		const nextSources: Record<string, string> = Object.create(null)
 
-				return typeof value === 'string' && value ? [[key, value]] : []
-			})
-		) as Partial<Record<K | O, string>>
-		const missingKeys = keySet.filter((key) => !Object.hasOwn(values, key))
+		for (const key of allKeys) {
+			const descriptor = spec.keys[key]!
+
+			if (Object.hasOwn(overrides, key)) {
+				rawValues.set(key, overrides[key]!)
+				nextSources[key] = 'process.env'
+			} else if (
+				Object.hasOwn(loaded, key) &&
+				typeof loaded[key] === 'string' &&
+				loaded[key] !== ''
+			) {
+				rawValues.set(key, loaded[key]!)
+				nextSources[key] = loaderSource
+			} else if (descriptor.default !== undefined) {
+				rawValues.set(key, descriptor.default)
+				nextSources[key] = 'default'
+			}
+		}
+
+		const missingKeys = allKeys.filter(
+			(key) =>
+				isKeyRequiredInEnvironment(spec.keys[key]!, resolvedEnvironment) &&
+				!rawValues.has(key)
+		)
 
 		if (missingKeys.length) {
 			throw new SecretLoadError(
@@ -342,59 +333,67 @@ export function createSecretSet<
 			)
 		}
 
-		const next = Object.fromEntries(
-			keySet.map((key) => [key, values[key]])
-		) as Record<K, string>
+		// Validate per-key schemas before touching the cache or environment.
+		const nextValues: Record<string, unknown> = Object.create(null)
+		const invalidKeys: string[] = []
+		let nonCloneableKey: string | undefined
 
-		// Validate the merged snapshot before touching the cache or environment.
-		let nextParsed: Parsed
+		for (const key of allKeys) {
+			const raw = rawValues.get(key)
 
-		if (options.schema) {
+			if (raw === undefined) {
+				nextValues[key] = undefined
+				continue
+			}
+
+			const descriptor = spec.keys[key]!
+
+			if (!descriptor.schema) {
+				nextValues[key] = raw
+				continue
+			}
+
+			let parsedValue: unknown
+
 			try {
-				nextParsed = await options.schema.parseAsync({
-					...values
-				} as SecretValues<K, O>)
-			} catch (error) {
+				parsedValue = await descriptor.schema.parseAsync(raw)
+			} catch {
 				if (signal.aborted) {
 					throw signal.reason
 				}
 
-				const invalidKeys = extractInvalidSchemaKeys(error, allKeySet)
-				const detail = invalidKeys.length
-					? ` Invalid keys: ${invalidKeys.join(', ')}.`
-					: ''
-
-				throw new SecretLoadError(
-					'VALIDATION',
-					`Secret schema validation failed.${detail} Check the configured schema; values are omitted.`
-				)
+				invalidKeys.push(key)
+				continue
 			}
 
 			// Validate copyability before committing anything.
 			try {
-				nextParsed = structuredClone(nextParsed)
+				nextValues[key] = cloneValue(parsedValue)
 			} catch {
-				throw new SecretLoadError(
-					'VALIDATION',
-					'Secret schema output must be structured-cloneable; values are omitted.'
-				)
+				nonCloneableKey ??= key
 			}
-		} else {
-			nextParsed = { ...next } as Parsed
+		}
+
+		if (invalidKeys.length) {
+			throw new SecretLoadError(
+				'VALIDATION',
+				`Secret schema validation failed. Invalid keys: ${invalidKeys.join(', ')}. Check the configured schema; values are omitted.`
+			)
+		}
+
+		if (nonCloneableKey !== undefined) {
+			throw new SecretLoadError(
+				'VALIDATION',
+				`Secret schema output for ${nonCloneableKey} must be structured-cloneable; values are omitted.`
+			)
 		}
 
 		// A custom loader or schema may ignore cancellation while awaiting.
 		// Its late result must never replace the last successful snapshot.
 		signal.throwIfAborted()
 
-		const nextSources = Object.fromEntries(
-			Object.keys(values).map((key) => [
-				key,
-				Object.hasOwn(overrides, key) ? 'process.env' : loaderSource
-			])
-		) as SecretValues<K, O>
-
-		// Register only fetched values so future loads can identify our mirrors.
+		// Mirror fetched and defaulted raw strings while tracking our writes so
+		// reload() never mistakes a mirror or default for a genuine override.
 		if (options.writeToProcessEnv !== false && environmentVariables) {
 			const environmentWrites = getEnvironmentWrites()
 			let writes = environmentWrites.get(environmentVariables)
@@ -410,12 +409,12 @@ export function createSecretSet<
 					continue
 				}
 
-				const value = values[key]
+				const raw = rawValues.get(key)
 
-				if (value !== undefined) {
-					environmentVariables[key] = value
-					writes.set(key, value)
-					ownWrites.set(key, value)
+				if (raw !== undefined) {
+					environmentVariables[key] = raw
+					writes.set(key, raw)
+					ownWrites.set(key, raw)
 				} else if (ownWrites.has(key)) {
 					const ownValue = ownWrites.get(key)
 
@@ -433,14 +432,8 @@ export function createSecretSet<
 			}
 		}
 
-		cached = next
-		optionalValues = Object.fromEntries(
-			optionalKeys.flatMap((key) =>
-				Object.hasOwn(values, key) ? [[key, values[key]]] : []
-			)
-		) as Partial<Record<O, string>>
-		parsed = nextParsed
-		sources = nextSources
+		cachedValues = nextValues
+		cachedSources = nextSources
 		environment = resolvedEnvironment
 		initialized = true
 	}
@@ -460,7 +453,7 @@ export function createSecretSet<
 
 			// Report the sources of committed values, not attempted fetches.
 			const sourceCounts = new Map<string, number>()
-			const labels = Object.values<string>(sources)
+			const labels = Object.values(cachedSources)
 
 			for (const source of labels) {
 				sourceCounts.set(source, (sourceCounts.get(source) ?? 0) + 1)
@@ -483,7 +476,11 @@ export function createSecretSet<
 
 			log('error', 'Secret loading failed', {
 				environment: resolvedEnvironment ?? 'unresolved',
-				count: keySet.length,
+				count: resolvedEnvironment
+					? allKeys.filter((key) =>
+							isKeyRequiredInEnvironment(spec.keys[key]!, resolvedEnvironment!)
+						).length
+					: allKeys.length,
 				durationMs: Date.now() - start,
 				code: safe.code
 			})
@@ -542,48 +539,57 @@ export function createSecretSet<
 		}
 	}
 
-	const secretSet: LazySecretSet<K, Parsed, O> = {
-		secret(key) {
+	const secretSet: LazySecretSet<Shape> = {
+		spec,
+		get(key) {
 			assertLoaded()
 
-			if (!Object.hasOwn(cached, key)) {
-				throw new SecretLoadError('MISSING_SECRETS', `Secret ${key} not found`)
-			}
-
-			return cached[key]
-		},
-		optional(key) {
-			assertLoaded()
-
-			if (!optionalKeySet.has(key)) {
+			if (!Object.hasOwn(spec.keys, key)) {
 				throw new SecretLoadError(
 					'CONFIGURATION',
-					`Secret ${key} is not declared in optional.`
+					`Secret ${key} is not declared.`
 				)
 			}
 
-			return Object.hasOwn(optionalValues, key)
-				? optionalValues[key]
-				: undefined
+			return cloneValue(cachedValues[key]) as SecretDescriptorValue<
+				Shape[typeof key]
+			>
+		},
+		require(key) {
+			assertLoaded()
+
+			if (!Object.hasOwn(spec.keys, key)) {
+				throw new SecretLoadError(
+					'CONFIGURATION',
+					`Secret ${key} is not declared.`
+				)
+			}
+
+			const value = cachedValues[key]
+
+			if (value === undefined) {
+				throw new SecretLoadError('MISSING_SECRETS', `Missing secret: ${key}`)
+			}
+
+			return cloneValue(value) as SecretDescriptorRequiredValue<
+				Shape[typeof key]
+			>
 		},
 
 		// Return copies so consumers cannot mutate the internal snapshots.
-		secrets() {
+		values() {
 			assertLoaded()
 
-			return { ...cached }
-		},
-		parsed() {
-			assertLoaded()
-
-			return options.schema
-				? structuredClone(parsed)
-				: ({ ...cached } as Parsed)
+			return Object.fromEntries(
+				allKeys.map((key) => [key, cloneValue(cachedValues[key])])
+			) as SecretSetValues<Shape>
 		},
 		sources() {
 			assertLoaded()
 
-			return { ...sources }
+			return Object.fromEntries(
+				Object.entries(cachedSources)
+			) as SecretSetSources<Shape>
 		},
 
 		async load(request) {
@@ -604,15 +610,15 @@ export function createSecretSet<
 	return secretSet
 }
 
-/** Compatibility API: declares and loads a complete snapshot before returning. */
+/** Eager API: declares and loads a complete snapshot before returning. */
 export async function defineSecretSet<
-	const Keys extends readonly string[],
-	Parsed = Record<Keys[number], string>,
-	const O extends string = never
+	const Input extends SecretSpec<SecretShape, boolean> | SecretKeysInput
 >(
-	keys: Keys,
-	options: CustomLoaderDefineSecretSetOptions<Keys[number], Parsed, O>,
+	input: Input,
+	options: CustomLoaderDefineSecretSetOptions<
+		keyof InferSecretShape<Input> & string
+	>,
 	environmentVariables?: EnvironmentVariables
-): Promise<SecretSet<Keys[number], Parsed, O>> {
-	return createSecretSet(keys, options, environmentVariables).load()
+): Promise<SecretSet<InferSecretShape<Input>>> {
+	return createSecretSet(input, options, environmentVariables).load()
 }

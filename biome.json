@@ -155,6 +155,8 @@
 			"includes": [
 				"src/secrets/worker.ts",
 				"src/secrets/core.ts",
+				"src/secrets/spec.ts",
+				"src/secrets/infisical-config.ts",
 				"src/secrets/deadline.ts",
 				"src/secrets/environment.ts",
 				"src/secrets/errors.ts",
