@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.1.0](https://github.com/HansKristoffer/hanzio/compare/v6.0.0...v6.1.0) (2026-12-02)
+
+
+### Features
+
+* **secrets:** fix the rough edges from the 6.0 rollout ([#52](https://github.com/HansKristoffer/hanzio/issues/52)) ([360d20f](https://github.com/HansKristoffer/hanzio/commit/360d20f2bd8690922182286a280dea4679573322))
+
 ## [6.0.0](https://github.com/HansKristoffer/hanzio/compare/v5.1.0...v6.0.0) (2026-12-01)
 
 
