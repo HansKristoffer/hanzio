@@ -8,10 +8,14 @@ import {
 	getSecretEnvironment,
 	infisicalLoader,
 	listInfisicalSecretKeys,
+	loadInfisicalSecrets,
 	processEnvLoader,
 	secret,
 	type SecretEnvironment,
-	type SecretSet
+	type SecretSet,
+	type SecretSetArgs,
+	type SecretSetInput,
+	type SecretSetOptions
 } from '.'
 import { checkSecretSets, defineSecretsConfig } from './check'
 import {
@@ -29,6 +33,63 @@ import {
 } from './worker'
 
 describe('secrets: types', () => {
+	test('wrappers forward input and options without losing types', () => {
+		const _typeCheck = async () => {
+			function createAppSecretSet<const Input extends SecretSetInput>(
+				input: Input,
+				...options: SecretSetArgs<Input>
+			) {
+				return createSecretSet(input, ...options)
+			}
+
+			const spec = defineSecretSpec(
+				{
+					DATABASE_URL: secret.required(),
+					PORT: secret.optional({ schema: z.coerce.number() })
+				},
+				{ organizationId: 'org-a', projectId: 'project-a' }
+			)
+			const fromSpec = createAppSecretSet(spec)
+			const url: string = fromSpec.get('DATABASE_URL')
+			const port: number | undefined = fromSpec.get('PORT')
+			// @ts-expect-error Undeclared keys stay rejected through the wrapper.
+			fromSpec.get('MISSING')
+
+			const fromKeys = createAppSecretSet(['API_KEY'], {
+				loader: processEnvLoader
+			})
+			const apiKey: string = fromKeys.get('API_KEY')
+			// @ts-expect-error Keys without Infisical options still need options.
+			createAppSecretSet(['API_KEY'])
+
+			// The options type is nameable for a given input.
+			const overrides: SecretSetOptions<typeof spec> = { logger: false }
+			const eager: SecretSet<typeof spec.keys> = await defineSecretSet(
+				spec,
+				overrides
+			)
+
+			// A spec's Infisical options pass straight to the low-level loader.
+			const loaded: Partial<Record<'DATABASE_URL', string>> =
+				await loadInfisicalSecrets({
+					...spec.infisical,
+					keys: ['DATABASE_URL'],
+					environment: 'prod'
+				})
+
+			// An id can come from a deploy's environment.
+			defineSecretSpec(['DATABASE_URL'], {
+				organizationId: 'org-a',
+				projectId: process.env.INFISICAL_PROJECT_ID ?? ''
+			})
+			createSecretSet(spec, { readFromProcessEnv: false })
+
+			return [url, port, apiKey, eager, loaded]
+		}
+
+		expect(_typeCheck).toBeFunction()
+	})
+
 	test('per-key descriptors, defineSecretSpec, and exactOptionalPropertyTypes compatibility', () => {
 		const _typeCheck = async (isTest: boolean, signal?: AbortSignal) => {
 			const env: SecretEnvironment = getSecretEnvironment()

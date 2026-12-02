@@ -131,14 +131,24 @@ export async function fetchInfisicalSecrets<K extends string>(
 	})
 }
 
-export type LoadInfisicalSecretsFromEnvOptions<K extends string> =
-	InfisicalScope<K> &
-		ReportRetry & {
-			readonly clientIdEnvKey: string
-			readonly clientSecretEnvKey: string
-			readonly auth?: InfisicalAuthMode | undefined
-			readonly reportSource?: ((source: string) => void) | undefined
-		}
+/**
+ * Takes a spec's Infisical options as they are (`{ ...spec.infisical, keys,
+ * environment }`). `siteUrl`, `clientIdEnvKey` and `clientSecretEnvKey`
+ * default as they do for a set.
+ */
+export type LoadInfisicalSecretsFromEnvOptions<K extends string> = Omit<
+	InfisicalScope<K>,
+	'siteUrl'
+> &
+	ReportRetry & {
+		readonly siteUrl?: string | undefined
+		/** Default `INFISICAL_CLIENT_ID`. */
+		readonly clientIdEnvKey?: string | undefined
+		/** Default `INFISICAL_CLIENT_SECRET`. */
+		readonly clientSecretEnvKey?: string | undefined
+		readonly auth?: InfisicalAuthMode | undefined
+		readonly reportSource?: ((source: string) => void) | undefined
+	}
 
 export async function loadInfisicalSecrets<K extends string>(
 	options: LoadInfisicalSecretsFromEnvOptions<K>

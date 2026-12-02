@@ -245,9 +245,10 @@ from the current directory; paths in it are relative to the config file, and
 a `--config` file that does not exist is an error naming its path.
 `defineI18nConfig` rejects a `baseLocale`, `disjointNamespaces` or
 `sameValues` catalog, or `identical.allowKeys` locale the config does not
-declare. A `.ts` config needs Bun or Node 22.18+. Its relative imports may leave out the
-extension or `/index`, as TypeScript's bundler resolution allows, so
-`npx hanzio-i18n check` works without `bun --bun`. The bin is built
+declare. A `.ts` config runs under Bun when `bun` is on PATH, so
+`npx hanzio-i18n check` works without `bun --bun`; without Bun it needs Node
+22.18+, and its relative imports may still leave out the extension or
+`/index`, as TypeScript's bundler resolution allows. The bin is built
 on [`hanzio/cli`](../cli/README.md), so it needs `zod` installed; `--help`
 lists its options and it exits 1 on catalog problems, 2 on bad arguments.
 

@@ -75,6 +75,17 @@ export type SecretLogger = {
 
 export type CommonSecretSetOptions = SecretRequestOptions & {
 	readonly environment?: SecretEnvironmentOption | undefined
+	/**
+	 * Default `true`: a key set in `process.env` wins over the loader. Pass
+	 * `false` to load every key from the loader even when it is set locally,
+	 * for example a script that reads production next to a local `.env`.
+	 * Writing to `process.env` then defaults to off as well.
+	 */
+	readonly readFromProcessEnv?: boolean | undefined
+	/**
+	 * Default `true` (`false` when `readFromProcessEnv` is `false`): mirror
+	 * values from the loader into `process.env`. Defaults are never mirrored.
+	 */
 	readonly writeToProcessEnv?: boolean | undefined
 	readonly logger?: SecretLogger | false | undefined
 }
@@ -185,6 +196,11 @@ const defaultLogger: SecretLogger = {
 		)
 }
 
+/** Empty and whitespace-only strings count as missing. Values are never trimmed. */
+function hasValue(value: unknown): value is string {
+	return typeof value === 'string' && value.trim() !== ''
+}
+
 function readOverrides<K extends string>(
 	keys: readonly K[],
 	env?: EnvironmentVariables
@@ -209,7 +225,7 @@ function readOverrides<K extends string>(
 				writes.delete(key)
 			}
 
-			return typeof value === 'string' && value ? [[key, value]] : []
+			return hasValue(value) ? [[key, value]] : []
 		})
 	) as Partial<Record<K, string>>
 }
@@ -237,6 +253,12 @@ export function createSecretSet<
 	let initialized = false
 	const logger =
 		options.logger === false ? undefined : (options.logger ?? defaultLogger)
+	const readEnvironment =
+		options.readFromProcessEnv === false ? undefined : environmentVariables
+	const writeEnvironment =
+		(options.writeToProcessEnv ?? options.readFromProcessEnv !== false)
+			? environmentVariables
+			: undefined
 
 	// These snapshots change together only after an entire load succeeds.
 	let cachedValues: Record<string, unknown>
@@ -261,7 +283,7 @@ export function createSecretSet<
 		resolvedEnvironment: string
 	) => {
 		// Fetch only keys that lack genuine local overrides.
-		const local = readOverrides(allKeys, environmentVariables)
+		const local = readOverrides(allKeys, readEnvironment)
 		const missing = allKeys.filter((key) => !Object.hasOwn(local, key))
 		let loaderSource = options.loader.source ?? 'custom loader'
 		let loaded: Partial<Record<K, string>> = {}
@@ -296,8 +318,8 @@ export function createSecretSet<
 		}
 
 		// Honor overrides changed while the loader was running. Keep only
-		// nonempty strings; absent keys with a default fall back to `default`.
-		const overrides = readOverrides(allKeys, environmentVariables)
+		// values that are not blank; absent keys with a default fall back to `default`.
+		const overrides = readOverrides(allKeys, readEnvironment)
 		const rawValues = new Map<K, string>()
 		const nextSources: Record<string, string> = Object.create(null)
 
@@ -307,11 +329,7 @@ export function createSecretSet<
 			if (Object.hasOwn(overrides, key)) {
 				rawValues.set(key, overrides[key]!)
 				nextSources[key] = 'process.env'
-			} else if (
-				Object.hasOwn(loaded, key) &&
-				typeof loaded[key] === 'string' &&
-				loaded[key] !== ''
-			) {
+			} else if (Object.hasOwn(loaded, key) && hasValue(loaded[key])) {
 				rawValues.set(key, loaded[key]!)
 				nextSources[key] = loaderSource
 			} else if (descriptor.default !== undefined) {
@@ -392,15 +410,17 @@ export function createSecretSet<
 		// Its late result must never replace the last successful snapshot.
 		signal.throwIfAborted()
 
-		// Mirror fetched and defaulted raw strings while tracking our writes so
-		// reload() never mistakes a mirror or default for a genuine override.
-		if (options.writeToProcessEnv !== false && environmentVariables) {
+		// Mirror loaded raw strings while tracking our writes so reload() never
+		// mistakes a mirror for a genuine override. A default stays inside the
+		// set: code that reads process.env itself sees the key as unset, and
+		// reload() still asks the loader for it.
+		if (writeEnvironment) {
 			const environmentWrites = getEnvironmentWrites()
-			let writes = environmentWrites.get(environmentVariables)
+			let writes = environmentWrites.get(writeEnvironment)
 
 			if (!writes) {
 				writes = new Map()
-				environmentWrites.set(environmentVariables, writes)
+				environmentWrites.set(writeEnvironment, writes)
 			}
 
 			for (const key of allKeys) {
@@ -409,10 +429,11 @@ export function createSecretSet<
 					continue
 				}
 
-				const raw = rawValues.get(key)
+				const raw =
+					nextSources[key] === 'default' ? undefined : rawValues.get(key)
 
 				if (raw !== undefined) {
-					environmentVariables[key] = raw
+					writeEnvironment[key] = raw
 					writes.set(key, raw)
 					ownWrites.set(key, raw)
 				} else if (ownWrites.has(key)) {
@@ -423,9 +444,9 @@ export function createSecretSet<
 					// An optional key removed upstream: drop our mirror only if still ours.
 					if (
 						writes.get(key) === ownValue &&
-						environmentVariables[key] === ownValue
+						writeEnvironment[key] === ownValue
 					) {
-						delete environmentVariables[key]
+						delete writeEnvironment[key]
 						writes.delete(key)
 					}
 				}

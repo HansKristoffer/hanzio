@@ -208,14 +208,59 @@ Run "hanzio-secrets <command> --help" for a command's options.
 			code: 0,
 			stderr: '',
 			stdout:
-				'✅ api/dev: 3 key(s) valid (values)\n✅ api/prod: 2 key(s) valid (metadata)\n'
+				'✅ api/dev: 1 required key(s) valid, 1/2 optional key(s) set (missing: RESEND_API_KEY) (values)\n' +
+				'✅ api/prod: 2 required key(s) present, 0/1 optional key(s) set (missing: PORT) (metadata)\n'
 		})
 
 		expect(await run(['check', '--env', 'dev', '--unused'])).toEqual({
 			code: 0,
 			stderr: '',
 			stdout:
-				'✅ api/dev: 3 key(s) valid (values)\nℹ️ Unused Infisical key(s) in project proj-cli/dev: EXTRA_OLD_KEY\n'
+				'✅ api/dev: 1 required key(s) valid, 1/2 optional key(s) set (missing: RESEND_API_KEY) (values)\n' +
+				'ℹ️ Unused Infisical key(s) in project proj-cli/dev: EXTRA_OLD_KEY\n'
+		})
+	})
+
+	test('--unused says so when every Infisical key is declared', async () => {
+		expect(await run(['check', '--env', 'prod', '--unused'])).toEqual({
+			code: 0,
+			stderr: '',
+			stdout:
+				'✅ api/prod: 2 required key(s) present, 0/1 optional key(s) set (missing: PORT) (metadata)\n' +
+				'ℹ️ No unused Infisical keys\n'
+		})
+	})
+
+	test('a set with only optional keys reports which are set', async () => {
+		writeFileSync(
+			join(root, 'optional.config.ts'),
+			`import { defineSecretSpec, secret } from ${JSON.stringify(secretsEntry)}
+
+export default {
+	environments: ['dev'],
+	sets: [
+		defineSecretSpec(
+			{ PORT: secret.optional(), SENTRY_DSN: secret.optional() },
+			{ name: 'web', organizationId: 'org-cli', projectId: 'proj-cli', siteUrl: ${JSON.stringify(siteUrl)} }
+		)
+	]
+}
+`
+		)
+
+		expect(await run(['check', '--config', 'optional.config.ts'])).toEqual({
+			code: 0,
+			stderr: '',
+			stdout:
+				'✅ web/dev: 1/2 optional key(s) set (missing: SENTRY_DSN) (metadata)\n'
+		})
+	})
+
+	test('--env for an environment no set checks exits 1 and names the known ones', async () => {
+		expect(await run(['check', '--env', 'staging'])).toEqual({
+			code: 1,
+			stdout: '',
+			stderr: 'No secret set checks staging. Known environments: dev, prod.\n'
 		})
 	})
 

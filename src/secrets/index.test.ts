@@ -528,7 +528,22 @@ describe('specs, spec.infisical preservation, and optional keys', () => {
 	test.each([
 		[{ projectId: ' ' }, 'Infisical projectId is required'],
 		[{ projectId: 'project id' }, 'Infisical projectId is required'],
-		[{ organizationId: 'org\na' }, 'Infisical organizationId is required'],
+		[{ organizationId: 'org\na' }, 'Infisical organizationId is required']
+	])('checks Infisical ids when a load needs Infisical (%j)', async (bad, message) => {
+		// An id may come from a deploy's environment, so declaring never checks it.
+		const spec = defineSecretSpec(['APP_SECRET'], { ...infisical, ...bad })
+		process.env.APP_SECRET = 'from-env'
+
+		const local = await defineSecretSet(spec, { logger: false })
+		expect(local.get('APP_SECRET')).toBe('from-env')
+
+		delete process.env.APP_SECRET
+		await expect(defineSecretSet(spec, { logger: false })).rejects.toThrow(
+			message
+		)
+	})
+
+	test.each([
 		[{ siteUrl: 'not a url' }, 'Invalid Infisical siteUrl.'],
 		[{ siteUrl: 'https://user:pass@eu.infisical.com' }, 'Infisical siteUrl'],
 		[{ secretPath: 'backend' }, 'Infisical secretPath must start with /'],
