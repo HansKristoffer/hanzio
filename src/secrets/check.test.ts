@@ -223,7 +223,9 @@ describe('checkSecretSets', () => {
 				DATABASE_URL: secret.required({ schema: z.url() }),
 				PORT: secret.required({ schema: z.coerce.number().int().positive() }),
 				EMPTY_REQUIRED: secret.required(),
-				OPTIONAL_URL: secret.optional({ schema: z.url() })
+				BLANK_REQUIRED: secret.required(),
+				OPTIONAL_URL: secret.optional({ schema: z.url() }),
+				BLANK_OPTIONAL: secret.optional()
 			},
 			{
 				name: 'api',
@@ -237,12 +239,15 @@ describe('checkSecretSets', () => {
 				DATABASE_URL: 'postgres://valid.example.com/db',
 				PORT: 'not-a-secret-port',
 				EMPTY_REQUIRED: '',
-				OPTIONAL_URL: 'not-a-secret-url'
+				BLANK_REQUIRED: ' \n ',
+				OPTIONAL_URL: 'not-a-secret-url',
+				BLANK_OPTIONAL: '  '
 			},
 			'proj-api:prod:/': {
 				DATABASE_URL: 'ok',
 				PORT: 'bad-but-not-checked-in-prod-metadata-mode',
-				EMPTY_REQUIRED: ''
+				EMPTY_REQUIRED: '',
+				BLANK_REQUIRED: ' '
 			}
 		})
 
@@ -268,8 +273,9 @@ describe('checkSecretSets', () => {
 				projectId: 'proj-api',
 				secretPath: '/',
 				kind: 'empty',
-				keys: ['EMPTY_REQUIRED'],
-				message: 'Empty required Infisical key(s): EMPTY_REQUIRED'
+				keys: ['EMPTY_REQUIRED', 'BLANK_REQUIRED'],
+				message:
+					'Empty required Infisical key(s): EMPTY_REQUIRED, BLANK_REQUIRED'
 			},
 			{
 				set: 'api',
@@ -282,6 +288,13 @@ describe('checkSecretSets', () => {
 					'Schema validation failed for Infisical key(s): PORT, OPTIONAL_URL. Values are omitted.'
 			}
 		])
+		// A blank optional value loads as unset, so the summary counts it missing.
+		expect(
+			result.summaries.find((summary) => summary.environment === 'dev')
+		).toMatchObject({
+			optionalPresent: ['OPTIONAL_URL'],
+			optionalMissing: ['BLANK_OPTIONAL']
+		})
 		expect(JSON.stringify(result)).not.toContain('not-a-secret-port')
 		expect(JSON.stringify(result)).not.toContain('not-a-secret-url')
 	})

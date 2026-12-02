@@ -80,7 +80,14 @@ export type SecretCheckSummary = {
 	readonly secretPath: string
 	readonly environment: string
 	readonly mode: 'keys' | 'values'
+	/** Keys checked: required keys, or every Infisical key in `values` mode. */
 	readonly checkedCount: number
+	/** Required keys in this environment that Infisical has. */
+	readonly requiredCount: number
+	/** Optional keys Infisical has (with a value that is not blank in `values` mode). */
+	readonly optionalPresent: readonly string[]
+	/** Optional keys Infisical lacks in this environment. */
+	readonly optionalMissing: readonly string[]
 	readonly ok: boolean
 }
 
@@ -217,6 +224,7 @@ export async function checkSecretSets(
 	const unused: SecretUnusedKeys[] = []
 	const folders = new Map<string, FolderCheck>()
 	const checks: SetEnvCheck[] = []
+	const knownEnvs = new Set<SecretEnvironment>()
 
 	for (const [index, entry] of config.sets.entries()) {
 		const isDirect =
@@ -245,6 +253,8 @@ export async function checkSecretSets(
 		const environments = filterEnvs
 			? entryEnvs.filter((env) => filterEnvs.includes(env))
 			: entryEnvs
+
+		for (const env of entryEnvs) knownEnvs.add(env)
 		const allKeys = Object.keys(spec.keys)
 		const infisical = spec.infisical
 
@@ -305,10 +315,8 @@ export async function checkSecretSets(
 				entryCheckValues === true ||
 				(Array.isArray(entryCheckValues) &&
 					entryCheckValues.includes(environment))
-			const needsFetch =
-				requiredKeys.length > 0 ||
-				(checkValues && infisicalKeys.length > 0) ||
-				options.unused === true
+			// Optional keys are fetched too, so the summary can say which are set.
+			const needsFetch = infisicalKeys.length > 0 || options.unused === true
 
 			let folder: FolderCheck | undefined
 
@@ -355,6 +363,19 @@ export async function checkSecretSets(
 		}
 	}
 
+	// A filter no set covers would check nothing and pass, which hides a typo
+	// or a missing environment in the config.
+	const unknownEnvs = filterEnvs?.filter((env) => !knownEnvs.has(env)) ?? []
+
+	if (unknownEnvs.length) {
+		const known = DEFAULT_ENVIRONMENTS.filter((env) => knownEnvs.has(env))
+
+		throw new SecretLoadError(
+			'CONFIGURATION',
+			`No secret set checks ${unknownEnvs.join(', ')}. Known environments: ${known.join(', ') || 'none'}.`
+		)
+	}
+
 	if (folders.size > 0) {
 		await withSecretDeadline(options, async (signal) => {
 			// Share Universal Auth logins and CLI org exchanges within this check run.
@@ -398,8 +419,20 @@ export async function checkSecretSets(
 			secretPath
 		}
 
+		const optionalKeys = check.infisicalKeys.filter(
+			(key) => !check.requiredKeys.includes(key)
+		)
+
 		if (!check.folder) {
-			summaries.push({ ...issueBase, mode, checkedCount: 0, ok: true })
+			summaries.push({
+				...issueBase,
+				mode,
+				checkedCount: 0,
+				requiredCount: 0,
+				optionalPresent: [],
+				optionalMissing: [],
+				ok: true
+			})
 			continue
 		}
 
@@ -413,6 +446,9 @@ export async function checkSecretSets(
 				...issueBase,
 				mode,
 				checkedCount: check.requiredKeys.length,
+				requiredCount: 0,
+				optionalPresent: [],
+				optionalMissing: optionalKeys,
 				ok: false
 			})
 			continue
@@ -420,20 +456,21 @@ export async function checkSecretSets(
 
 		const { snapshot } = check.folder
 		const remoteKeys = new Set(snapshot.keys)
+		const values = check.checkValues ? snapshot.values : undefined
+		// A blank value loads as missing, so it is only set when it is not blank.
+		const isSet = (key: string) =>
+			remoteKeys.has(key) && (!values || (values.get(key)?.trim() ?? '') !== '')
 		const missing = check.requiredKeys.filter((key) => !remoteKeys.has(key))
-		const empty =
-			check.checkValues && snapshot.values
-				? check.requiredKeys.filter(
-						(key) => remoteKeys.has(key) && !snapshot.values!.get(key)
-					)
-				: []
+		const empty = values
+			? check.requiredKeys.filter((key) => remoteKeys.has(key) && !isSet(key))
+			: []
 		const invalid: string[] = []
 
 		if (check.checkValues && snapshot.values) {
 			for (const key of check.infisicalKeys) {
 				const schema = check.spec.keys[key]!.schema
 				const value = snapshot.values.get(key)
-				if (!schema || !value) continue
+				if (!schema || !value?.trim()) continue
 
 				try {
 					const parsed = await schema.parseAsync(value)
@@ -479,6 +516,9 @@ export async function checkSecretSets(
 			checkedCount: check.checkValues
 				? check.infisicalKeys.length
 				: check.requiredKeys.length,
+			requiredCount: check.requiredKeys.filter(isSet).length,
+			optionalPresent: optionalKeys.filter(isSet),
+			optionalMissing: optionalKeys.filter((key) => !isSet(key)),
 			ok: missing.length === 0 && empty.length === 0 && invalid.length === 0
 		})
 	}

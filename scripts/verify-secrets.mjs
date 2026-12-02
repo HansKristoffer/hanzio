@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
 	mkdtemp,
 	mkdir,
@@ -84,6 +84,59 @@ try {
 			`${runtime === bun ? 'Bun' : 'Node'}: packaged API, multi-organization sessions over HTTP, fake CLI, cancellation, reload, and missing CLI passed`
 		)
 	}
+
+	// The bin has a node shebang. A TypeScript config Node cannot load (an
+	// enum, an extensionless import) runs under Bun when Bun is on PATH, and
+	// fails with a message that says so when it is not.
+	await writeFile(
+		join(temporary, 'spec.ts'),
+		`import { defineSecretSpec, secret } from 'hanzio/secrets'
+
+export const spec = defineSecretSpec(
+	{ HOST_ONLY: secret.required({ infisical: false }) },
+	{ name: 'fixture', organizationId: 'org-a', projectId: 'project-a' }
+)
+`
+	)
+	await writeFile(
+		join(temporary, 'secrets.config.ts'),
+		`import { spec } from './spec'
+
+enum Environment {
+	Dev = 'dev'
+}
+
+export default { environments: [Environment.Dev], sets: [spec] }
+`
+	)
+
+	const secretsBin = join(temporary, 'package/dist/src/secrets/cli.js')
+	const runBin = (path) =>
+		spawnSync(process.execPath, [secretsBin, 'check'], {
+			cwd: temporary,
+			env: { ...env, PATH: path },
+			encoding: 'utf8',
+			timeout: 20_000
+		})
+	const underBun = runBin(`${dirname(bun)}:${temporary}`)
+
+	assert.equal(underBun.status, 0, underBun.stderr)
+	assert.equal(
+		underBun.stdout,
+		'✅ fixture/dev: no Infisical keys (metadata)\n'
+	)
+
+	const withoutBun = runBin(temporary)
+
+	assert.equal(withoutBun.status, 1)
+	assert.match(
+		withoutBun.stderr,
+		/could not load .*secrets\.config\.ts[\s\S]*hanzio-secrets runs a TypeScript config under Bun when `bun` is on PATH/
+	)
+
+	console.log(
+		'CLI: a TypeScript config runs under Bun from the node shebang, with a clear error without Bun'
+	)
 
 	// Build a real browser bundle and verify that only the public fixture appears.
 	const secretModule = await import(

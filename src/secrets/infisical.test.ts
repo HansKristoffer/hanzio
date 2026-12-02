@@ -1062,12 +1062,21 @@ describe('Infisical organization-scoped CLI sessions', () => {
 })
 
 describe('required Infisical organization configuration', () => {
-	test('rejects omitted organizationId in the public API even with all-local values', async () => {
+	test('checks an omitted organizationId when a load needs Infisical', async () => {
 		process.env.TEST_CLI_SECRET = 'local-value'
 
+		// Every key is set locally, so nothing reaches Infisical.
+		const local = await defineSecretSet(
+			options.keys,
+			// @ts-expect-error Infisical configuration requires organizationId.
+			{ projectId: 'project-id', logger: false }
+		)
+		expect(local.sources()).toEqual({ TEST_CLI_SECRET: 'process.env' })
+
+		delete process.env.TEST_CLI_SECRET
 		await expect(
 			// @ts-expect-error Infisical configuration requires organizationId.
-			defineSecretSet(options.keys, { projectId: 'project-id' })
+			defineSecretSet(options.keys, { projectId: 'project-id', logger: false })
 		).rejects.toMatchObject({
 			code: 'CONFIGURATION'
 		})
@@ -1106,7 +1115,7 @@ describe('required Infisical organization configuration', () => {
 		'  ',
 		123
 	])('rejects invalid IDs from JavaScript callers: %j', async (organizationId) => {
-		process.env.TEST_CLI_SECRET = 'local-value'
+		delete process.env.TEST_CLI_SECRET
 
 		await expect(
 			defineSecretSet(options.keys, {
@@ -1419,12 +1428,13 @@ describe('Infisical errors say what to fix', () => {
 		expect(execute).not.toHaveBeenCalled()
 	})
 
-	test('a missing projectId fails at declaration', async () => {
-		process.env.TEST_CLI_SECRET = 'local-value'
+	test('a missing projectId fails when the set loads from Infisical', async () => {
+		delete process.env.TEST_CLI_SECRET
 
 		await expect(
 			defineSecretSet(options.keys, { ...options, projectId: '' })
-		).rejects.toMatchObject({ code: 'CONFIGURATION' })
+		).rejects.toThrow('Infisical projectId is required')
+		expect(execute).not.toHaveBeenCalled()
 		expect(() =>
 			infisicalLoader({
 				organizationId: 'org-a',

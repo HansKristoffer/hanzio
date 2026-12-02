@@ -24,7 +24,7 @@ import {
 	isKeyInInfisicalForEnvironment,
 	isSecretSpec,
 	normalizeSecretShape,
-	type NormalizeSecretShape,
+	type InferSecretShape,
 	type PartialInfisicalOptions,
 	type SecretKeysInput,
 	type SecretShape,
@@ -91,20 +91,43 @@ function mergeInfisicalOptions(
 	}
 }
 
-export function createSecretSet<Shape extends SecretShape>(
-	spec: SecretSpec<Shape, true>,
-	options?: SecretSetOverrides<keyof Shape & string>
-): LazySecretSet<Shape>
-export function createSecretSet<Shape extends SecretShape>(
-	spec: SecretSpec<Shape, false>,
-	options: DefineSecretSetOptions<keyof Shape & string>
-): LazySecretSet<Shape>
-export function createSecretSet<const Input extends SecretKeysInput>(
-	keys: Input,
-	options: DefineSecretSetOptions<keyof NormalizeSecretShape<Input> & string>
-): LazySecretSet<NormalizeSecretShape<Input>>
+/** What `createSecretSet` and `defineSecretSet` declare a set from. */
+export type SecretSetInput = SecretSpec<SecretShape, boolean> | SecretKeysInput
+
+/**
+ * The options `createSecretSet(input, options)` accepts for `input`: optional
+ * overrides for a spec with an Infisical project, otherwise Infisical options
+ * or a `loader`.
+ */
+export type SecretSetOptions<Input extends SecretSetInput> =
+	Input extends SecretSpec<infer Shape, true>
+		? SecretSetOverrides<keyof Shape & string>
+		: DefineSecretSetOptions<keyof InferSecretShape<Input> & string>
+
+/**
+ * The arguments after `input`. A wrapper that forwards them keeps the same
+ * types and the same required or optional `options`:
+ *
+ * ```ts
+ * function createAppSecretSet<const Input extends SecretSetInput>(
+ * 	input: Input,
+ * 	...options: SecretSetArgs<Input>
+ * ) {
+ * 	return createSecretSet(input, ...options)
+ * }
+ * ```
+ */
+export type SecretSetArgs<Input extends SecretSetInput> =
+	Input extends SecretSpec<SecretShape, true>
+		? [options?: SecretSetOptions<Input>]
+		: [options: SecretSetOptions<Input>]
+
+export function createSecretSet<const Input extends SecretSetInput>(
+	input: Input,
+	...args: SecretSetArgs<Input>
+): LazySecretSet<InferSecretShape<Input>>
 export function createSecretSet(
-	input: SecretSpec<SecretShape, boolean> | SecretKeysInput,
+	input: SecretSetInput,
 	options: SecretSetOverrides<string> = {}
 ): LazySecretSet<SecretShape> {
 	const baseSpec = isSecretSpec(input) ? input : undefined
@@ -117,8 +140,9 @@ export function createSecretSet(
 	let resolvedInfisical: SecretSpecInfisical | undefined
 
 	if (!loader) {
-		// Without a loader only the Infisical variant fits. Validate even when
-		// environment overrides satisfy every key.
+		// Without a loader only the Infisical variant fits. The ids are checked
+		// when a load reaches Infisical, so they can come from a deploy's
+		// environment and stay empty where every key is set locally.
 		resolvedInfisical = buildInfisicalSpec(mergedInfisical, true)
 
 		if (!resolvedInfisical) {
@@ -180,21 +204,13 @@ function createDefaultInfisicalLoader(
 }
 
 /** Eager API: load immediately and fail before application startup. */
-export async function defineSecretSet<Shape extends SecretShape>(
-	spec: SecretSpec<Shape, true>,
-	options?: SecretSetOverrides<keyof Shape & string>
-): Promise<SecretSet<Shape>>
-export async function defineSecretSet<Shape extends SecretShape>(
-	spec: SecretSpec<Shape, false>,
-	options: DefineSecretSetOptions<keyof Shape & string>
-): Promise<SecretSet<Shape>>
-export async function defineSecretSet<const Input extends SecretKeysInput>(
-	keys: Input,
-	options: DefineSecretSetOptions<keyof NormalizeSecretShape<Input> & string>
-): Promise<SecretSet<NormalizeSecretShape<Input>>>
+export async function defineSecretSet<const Input extends SecretSetInput>(
+	input: Input,
+	...args: SecretSetArgs<Input>
+): Promise<SecretSet<InferSecretShape<Input>>>
 export async function defineSecretSet(
-	input: SecretSpec<SecretShape, boolean> | SecretKeysInput,
+	input: SecretSetInput,
 	options?: SecretSetOverrides<string>
 ): Promise<SecretSet<SecretShape>> {
-	return createSecretSet(input as SecretSpec<SecretShape, true>, options).load()
+	return createSecretSet(input, options as SecretSetOverrides<string>).load()
 }

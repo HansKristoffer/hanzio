@@ -68,7 +68,8 @@ export function readPublicConfig<
 		const raw = Object.hasOwn(source, key) ? source[key] : undefined
 		const fallback = spec.keys[key]!.default
 
-		if (typeof raw === 'string' && raw !== '') {
+		// A blank value counts as unset, as it does when a set loads.
+		if (typeof raw === 'string' && raw.trim() !== '') {
 			snapshot[key] = raw
 			sources[key] = 'public config'
 		} else if (fallback !== undefined) {

@@ -27,9 +27,23 @@ export type InfisicalScope<K extends string = string> =
 export function validateInfisicalProject(
 	options: InfisicalProjectOptions
 ): void {
+	validateInfisicalIds(options)
+	validateInfisicalLocation(options)
+}
+
+/**
+ * The organization and project ids. Specs check them only when they load or
+ * are checked, so an id may come from a deploy's environment.
+ */
+export function validateInfisicalIds(options: InfisicalProjectOptions): void {
 	validateInfisicalId('organizationId', options.organizationId)
 	validateInfisicalId('projectId', options.projectId)
+}
 
+/** The site URL and secret path, which a spec checks as soon as it is declared. */
+export function validateInfisicalLocation(
+	options: Pick<InfisicalProjectOptions, 'siteUrl' | 'secretPath'>
+): void {
 	if (options.siteUrl !== undefined) {
 		validateInfisicalSiteUrl(options.siteUrl)
 	}

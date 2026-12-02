@@ -196,12 +196,21 @@ await assert.rejects(
 	defineSecretSet(['HANZIO_RUNTIME_SECRET'], options),
 	/Infisical CLI not found/
 )
-process.env.HANZIO_RUNTIME_SECRET = 'explicit local'
+// Infisical ids are checked only when a load reaches Infisical.
 await assert.rejects(
-	defineSecretSet(['HANZIO_RUNTIME_SECRET'], { projectId: 'project-a' }),
+	defineSecretSet(['HANZIO_RUNTIME_SECRET'], {
+		projectId: 'project-a',
+		logger: false
+	}),
 	(error) =>
 		error.code === 'CONFIGURATION' && /organizationId/.test(error.message)
 )
+process.env.HANZIO_RUNTIME_SECRET = 'explicit local'
+const localOnly = await defineSecretSet(['HANZIO_RUNTIME_SECRET'], {
+	projectId: 'project-a',
+	logger: false
+})
+assert.equal(localOnly.get('HANZIO_RUNTIME_SECRET'), 'explicit local')
 
 const local = await defineSecretSet(['HANZIO_RUNTIME_SECRET'], {
 	loader: processEnvLoader,

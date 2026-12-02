@@ -50,9 +50,11 @@ secrets.get('DATABASE_URL') // string
 
 - `secret.required({ infisical?, schema? })`: required in every environment.
 - `secret.optional({ default?, infisical?, schema? })`: optional in every
-  environment. Supplying a nonempty `default` narrows `get(key)` from
-  `T | undefined` to `T`, records `'default'` in `sources()`, and still lets
-  `reload()` pick up newly added Infisical values.
+  environment. Supplying a `default` narrows `get(key)` from `T | undefined`
+  to `T`, records `'default'` in `sources()`, and still lets `reload()` pick up
+  newly added Infisical values. The default stays inside the set and is never
+  written to `process.env`, so code that reads `process.env` itself (such as a
+  dev-only override) still sees the key as unset.
 - `secret.requiredIn(envs, { infisical?, schema? })`: required when the resolved
   environment matches `envs` (such as `['staging', 'prod']`), optional
   otherwise. Use `require(key)` at call sites that need a value or fail with
@@ -61,7 +63,12 @@ secrets.get('DATABASE_URL') // string
   as Railway `S3_*`) or an environment list (such as `['prod']`) when `dev`
   comes from local config. Runtime `load()` still loads and validates them as
   declared, while Infisical loaders and `hanzio-secrets check` skip environments
-  not covered by `infisical`.
+  not covered by `infisical`. `infisical: ['staging', 'prod']` says "from
+  `.env` in dev, from Infisical when deployed"; `false` would skip Infisical in
+  every environment.
+- Empty and whitespace-only values count as missing wherever they come from
+  (`process.env`, Infisical, a loader): a required key fails, an optional key
+  is `undefined` or its default. Other values are never trimmed.
 - `schema`: any object with `parseAsync(value: string)` (including Zod schemas).
   Missing optional/`requiredIn` keys stay `undefined` without calling the
   schema. Parsed values are returned by `get(key)`, `require(key)`, and
@@ -99,6 +106,12 @@ export const secrets = createSecretSet(apiSecretsSpec, {
 await secrets.load()
 ```
 
+`defineSecretSpec` checks `siteUrl`, `secretPath` and `auth` right away, but
+`organizationId` and `projectId` only when a set loads from Infisical or
+`hanzio-secrets check` runs. An id can come from the deploy, such as
+`projectId: process.env.INFISICAL_PROJECT_ID ?? ''`, and stay empty in a
+checkout where `.env` sets every key.
+
 `createSecretSet` and `defineSecretSet` accept a `SecretSpec`, a shape object,
 or an array of key names. Reading before `load()` throws `CONFIGURATION`.
 `load()` is idempotent after success, shares concurrent loads, and retries after
@@ -108,6 +121,35 @@ Every `SecretSet` and `LazySecretSet` exposes a read-only `spec` property
 (`{ name?, keys, infisical }`, never values). `spec.infisical` is preserved even
 when a conditional `loader` (such as `processEnvLoader` in tests) overrides
 Infisical at runtime, so `hanzio-secrets check` can import `secrets` directly.
+
+To wrap `createSecretSet` without losing its types, take `SecretSetInput` and
+forward `SecretSetArgs`. `SecretSetOptions<typeof spec>` names the options for
+one input.
+
+```ts
+import { createSecretSet, type SecretSetArgs, type SecretSetInput } from 'hanzio/secrets'
+
+export function createAppSecretSet<const Input extends SecretSetInput>(
+	input: Input,
+	...options: SecretSetArgs<Input>
+) {
+	return createSecretSet(input, ...options)
+}
+```
+
+## Backends that read secrets at import
+
+Prisma, Better Auth and similar libraries read their secrets when they load,
+so a backend has to load its set before anything imports them:
+
+1. Put the spec in its own module (`secretSpec.ts`) with `defineSecretSpec`.
+   It does no I/O, so `secrets.config.ts`, scripts and tests can import it.
+2. Load the set in another module (`secrets.ts`):
+   `export const secrets = await defineSecretSet(secretSpec)`.
+3. Make that module the entry point's first import, so every later import sees
+   loaded secrets.
+4. In tests, replace `secrets.ts` (for example with `mock.module` in a Bun
+   preload) so unit tests never reach Infisical.
 
 ## Checking Infisical in CI
 
@@ -144,16 +186,32 @@ npx hanzio-secrets check --env dev --check-values
 npx hanzio-secrets check --unused
 ```
 
+Each environment prints one line: how many required keys Infisical has, and
+which optional keys are set or missing.
+
+```text
+✅ api/prod: 2 required key(s) present, 1/2 optional key(s) set (missing: SENTRY_DSN) (metadata)
+```
+
 - `checkValues: true` (or `--check-values`) fetches plaintext values in memory to
-  catch empty strings and per-key schema failures (values are never logged or
-  returned).
+  catch empty or whitespace-only strings and per-key schema failures (values
+  are never logged or returned).
+- `--env` naming an environment that no set checks is an error that lists the
+  environments the config does check.
 - `--unused` reports extra keys present in Infisical that no checked spec
-  declares for that `(projectId, secretPath, environment)` folder. It is
-  informational and does not fail the command.
+  declares for that `(projectId, secretPath, environment)` folder, or says
+  there are none. It is informational and does not fail the command.
 - Universal Auth logins and CLI organization exchanges are reused across all
   `(projectId, environment)` targets within one check run.
 - Use `listInfisicalSecretKeys(options)` from `hanzio/secrets` directly when
   building custom tooling.
+- The bin has a `node` shebang. A `secrets.config.ts` runs under Bun when `bun`
+  is on PATH, so its imports resolve as they do in your app; without Bun,
+  Node 22.18+ loads it and a failure says to install Bun.
+- With isolated installs (`linker = "isolated"` in `bunfig.toml`), the
+  `hanzio-secrets` bin exists only in packages that depend on `hanzio`
+  directly. Add `hanzio` to the root `package.json` to run it from the
+  repository root.
 
 ## Authentication and scope
 
@@ -204,10 +262,27 @@ from `SECRETS_ENV` and `NODE_ENV`.
 ## Overrides, isolation, and reload
 
 Genuine `process.env` overrides take precedence over loaders and defaults. By
-default, fetched and defaulted raw strings are mirrored to `process.env` and
-tracked in memory so `reload()` and other sets never mistake a mirror or default
-for a genuine override. Pass `writeToProcessEnv: false` to keep values inside
-the set (recommended for multi-organization processes and frontend builds).
+default, loaded raw strings are mirrored to `process.env` and tracked in memory
+so `reload()` and other sets never mistake a mirror for a genuine override.
+Defaults are never mirrored. Pass `writeToProcessEnv: false` to keep values
+inside the set (recommended for multi-organization processes and frontend
+builds).
+
+Pass `readFromProcessEnv: false` to load every key from Infisical (or the
+`loader`) even when it is set locally, for example a script that reads
+production data next to a local `.env`. It also turns `writeToProcessEnv` off
+unless you set it, so the local values stay as they were:
+
+```ts
+const prod = await defineSecretSet(secretSpec, {
+	environment: 'prod',
+	readFromProcessEnv: false
+})
+```
+
+To skip the set altogether, `loadInfisicalSecrets` takes a spec's Infisical
+options as they are: `loadInfisicalSecrets({ ...spec.infisical, keys,
+environment })`.
 
 Concurrent `load()` and `reload()` calls share one load while each caller keeps
 its own `timeoutMs` (default 60,000) and `signal`. Transient Infisical HTTP

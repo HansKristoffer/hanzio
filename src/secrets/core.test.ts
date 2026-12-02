@@ -361,8 +361,8 @@ describe('per-key descriptors, defaults, requiredIn, and schemas', () => {
 		expect(set.get('BASE_URL')).toBe('https://feedreply.app')
 		expect(set.get('PORT')).toBe(3000)
 		expect(set.sources()).toEqual({ BASE_URL: 'default', PORT: 'default' })
-		// Default is mirrored to env as a tracked mirror, not a genuine override.
-		expect(env).toEqual({ BASE_URL: 'https://feedreply.app', PORT: '3000' })
+		// A default stays in the set, so code reading env sees the key as unset.
+		expect(env).toEqual({})
 
 		// Newly added remote values supersede defaults on reload.
 		remote = { BASE_URL: 'https://custom.feedreply.app', PORT: '8080' }
@@ -379,12 +379,13 @@ describe('per-key descriptors, defaults, requiredIn, and schemas', () => {
 			PORT: '8080'
 		})
 
-		// Removed upstream: falls back to default again.
+		// Removed upstream: falls back to default again and drops the mirror.
 		remote = {}
 		await set.reload()
 
 		expect(set.get('BASE_URL')).toBe('https://feedreply.app')
 		expect(set.sources()).toEqual({ BASE_URL: 'default', PORT: 'default' })
+		expect(env).toEqual({})
 	})
 
 	test('requiredIn enforces keys only in matching environments and require() throws when missing', async () => {
@@ -1017,5 +1018,116 @@ describe('diagnostics, deadlines, and environment retry semantics', () => {
 
 		expect(set.get('A')).toBe('from-loader')
 		expect(set.sources()).toEqual({ A: 'custom loader' })
+	})
+})
+
+describe('blank values', () => {
+	test('whitespace-only values count as missing but real values keep their spaces', async () => {
+		const env: Record<string, string> = {
+			REQUIRED: '   ',
+			OPTIONAL: '\t',
+			DEFAULTED: ' \n '
+		}
+		const shape = {
+			REQUIRED: secret.required(),
+			OPTIONAL: secret.optional(),
+			DEFAULTED: secret.optional({ default: 'fallback' }),
+			PADDED: secret.optional()
+		}
+
+		await expect(
+			defineSecretSet(
+				shape,
+				{ ...quiet, loader: async () => ({ REQUIRED: '  ' }) },
+				env
+			)
+		).rejects.toThrow('Missing secrets: REQUIRED')
+
+		const set = await defineSecretSet(
+			shape,
+			{
+				...quiet,
+				loader: async () => ({
+					REQUIRED: 'from-loader',
+					OPTIONAL: ' ',
+					PADDED: ' keep me '
+				})
+			},
+			{ ...env }
+		)
+
+		expect(set.values()).toEqual({
+			REQUIRED: 'from-loader',
+			OPTIONAL: undefined,
+			DEFAULTED: 'fallback',
+			PADDED: ' keep me '
+		})
+		expect(set.sources()).toEqual({
+			REQUIRED: 'custom loader',
+			DEFAULTED: 'default',
+			PADDED: 'custom loader'
+		})
+	})
+
+	test('a whitespace-only default is rejected at declaration', () => {
+		expect(() => secret.optional({ default: '  ' })).toThrow(
+			'Secret default must be a nonempty string, got "  ".'
+		)
+	})
+})
+
+describe('defaults and process.env', () => {
+	test('a default is never written to the environment', async () => {
+		const env: Record<string, string> = {}
+		const set = await defineSecretSet(
+			{ BASE_URL: secret.optional({ default: 'https://feedreply.app' }) },
+			{ ...quiet, loader: async () => ({}) },
+			env
+		)
+
+		expect(set.get('BASE_URL')).toBe('https://feedreply.app')
+		expect(set.sources()).toEqual({ BASE_URL: 'default' })
+		expect(env).toEqual({})
+
+		// A dev-only override set later is a genuine override, not a stale mirror.
+		env.BASE_URL = 'http://localhost:3000'
+		await set.reload()
+		expect(set.sources()).toEqual({ BASE_URL: 'process.env' })
+	})
+})
+
+describe('readFromProcessEnv: false', () => {
+	test('loads every key from the loader and leaves local values alone', async () => {
+		const env: Record<string, string> = {
+			DATABASE_URL: 'postgres://localhost/dev'
+		}
+		const set = await defineSecretSet(
+			['DATABASE_URL'],
+			{
+				...quiet,
+				readFromProcessEnv: false,
+				loader: async ({ keys }) => {
+					expect(keys).toEqual(['DATABASE_URL'])
+
+					return { DATABASE_URL: 'postgres://prod/app' }
+				}
+			},
+			env
+		)
+
+		expect(set.get('DATABASE_URL')).toBe('postgres://prod/app')
+		expect(set.sources()).toEqual({ DATABASE_URL: 'custom loader' })
+		// Writing defaults to off too, so the local value survives.
+		expect(env).toEqual({ DATABASE_URL: 'postgres://localhost/dev' })
+	})
+
+	test('a key the loader lacks is missing even when set locally', async () => {
+		await expect(
+			defineSecretSet(
+				['DATABASE_URL'],
+				{ ...quiet, readFromProcessEnv: false, loader: async () => ({}) },
+				{ DATABASE_URL: 'postgres://localhost/dev' }
+			)
+		).rejects.toThrow('Missing secrets: DATABASE_URL')
 	})
 })

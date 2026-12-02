@@ -5,7 +5,7 @@ import {
 	type InfisicalAuthMode,
 	type InfisicalProjectOptions,
 	validateInfisicalAuthMode,
-	validateInfisicalProject
+	validateInfisicalLocation
 } from './infisical-config'
 
 const DESCRIPTOR_TAG = Symbol.for('hanzio.secrets.descriptor.v1')
@@ -220,7 +220,7 @@ export const secret = /* @__PURE__ */ Object.freeze({
 	> {
 		if (
 			options?.default !== undefined &&
-			(typeof options.default !== 'string' || options.default === '')
+			(typeof options.default !== 'string' || options.default.trim() === '')
 		) {
 			throw new SecretLoadError(
 				'CONFIGURATION',
@@ -333,7 +333,9 @@ export function buildInfisicalSpec(
 	if (!hasAny) return undefined
 
 	if (validate) {
-		validateInfisicalProject(options as InfisicalProjectOptions)
+		// The ids wait for load() or a check, so they can come from a deploy's
+		// environment and still be empty in a local checkout.
+		validateInfisicalLocation(options)
 		validateInfisicalAuthMode(options.auth)
 	} else if (
 		typeof options.organizationId !== 'string' ||
@@ -345,8 +347,8 @@ export function buildInfisicalSpec(
 	}
 
 	return Object.freeze({
-		organizationId: options.organizationId as string,
-		projectId: options.projectId as string,
+		organizationId: options.organizationId ?? '',
+		projectId: options.projectId ?? '',
 		siteUrl: options.siteUrl ?? DEFAULT_INFISICAL_SITE_URL,
 		secretPath: options.secretPath ?? '/',
 		...(options.auth !== undefined && { auth: options.auth }),
@@ -378,6 +380,8 @@ export function createSpecObject<
 /**
  * Declare an import-safe secret spec (zero I/O, pure metadata) for reuse
  * across `createSecretSet`, `defineSecretSet`, and `checkSecretSets`.
+ * `organizationId` and `projectId` are checked when a set loads from
+ * Infisical or `checkSecretSets` runs, not here.
  */
 export function defineSecretSpec<const Input extends SecretKeysInput>(
 	keys: Input,
