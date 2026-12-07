@@ -43,7 +43,7 @@ export function hmacSignSync(
 ): string {
 	const { algorithm = 'SHA-256', encoding = 'hex' } = options
 	const key = hmacKeyBytes(secret, algorithm, encoding)
-	// 'SHA-256' → 'sha256'
+	// 'SHA-256' → 'sha256', 'SHA-1' → 'sha1'
 	return createHmac(algorithm.replace('-', '').toLowerCase(), key)
 		.update(toBytes(data))
 		.digest(encoding)

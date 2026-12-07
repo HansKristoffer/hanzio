@@ -9,7 +9,8 @@ import {
 	toBytes
 } from './encoding'
 
-export type HmacAlgorithm = 'SHA-256' | 'SHA-384' | 'SHA-512'
+/** `'SHA-1'` exists only to verify legacy webhook senders (Twilio, `x-hub-signature`). */
+export type HmacAlgorithm = 'SHA-1' | 'SHA-256' | 'SHA-384' | 'SHA-512'
 export type SignatureEncoding = 'hex' | 'base64' | 'base64url'
 
 export type HmacSignOptions = {
@@ -24,7 +25,12 @@ export type HmacVerifyOptions = HmacSignOptions & {
 	prefix?: string | undefined
 }
 
-const HMAC_ALGORITHMS: readonly string[] = ['SHA-256', 'SHA-384', 'SHA-512']
+const HMAC_ALGORITHMS: readonly string[] = [
+	'SHA-1',
+	'SHA-256',
+	'SHA-384',
+	'SHA-512'
+]
 const RANDOM_CHUNK_SIZE = 0x10000
 const ENCODERS: Record<SignatureEncoding, (bytes: Uint8Array) => string> = {
 	hex: bytesToHex,
