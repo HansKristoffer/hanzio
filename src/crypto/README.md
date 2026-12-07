@@ -61,13 +61,26 @@ await hmacSign(secret, body, { algorithm: 'SHA-512', encoding: 'base64url' })
 await verifyHmacSignature(appSecret, rawBody, request.headers.get('x-hub-signature-256') ?? '', {
 	prefix: 'sha256='
 })
+
+// Twilio: `X-Twilio-Signature` is base64 HMAC-SHA-1 over the full URL followed by
+// each POST field's name and value, sorted by name
+const form = new URLSearchParams(rawBody)
+const signed = request.url + [...form.keys()].sort().map((name) => name + form.get(name)).join('')
+await verifyHmacSignature(env.TWILIO_AUTH_TOKEN, signed, request.headers.get('x-twilio-signature') ?? '', {
+	algorithm: 'SHA-1',
+	encoding: 'base64'
+})
 ```
 
 | Option | Default | Values |
 | --- | --- | --- |
-| `algorithm` | `'SHA-256'` | `'SHA-256' \| 'SHA-384' \| 'SHA-512'` |
+| `algorithm` | `'SHA-256'` | `'SHA-256' \| 'SHA-384' \| 'SHA-512' \| 'SHA-1'` |
 | `encoding` | `'hex'` | `'hex' \| 'base64' \| 'base64url'` |
 | `prefix` (verify only) | none | stripped before decoding; if it is missing, the result is `false` |
+
+`'SHA-1'` exists only to verify legacy webhook senders, such as Twilio and
+Intercom or GitHub's `x-hub-signature: sha1=<hex>`. Don't use it to sign
+anything new.
 
 `verifyHmacSignature` decodes the signature and checks it with
 `crypto.subtle.verify`, which compares in constant time. A malformed, truncated

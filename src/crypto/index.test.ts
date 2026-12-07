@@ -221,6 +221,57 @@ describe('hmac', () => {
 		}
 	})
 
+	test('SHA-1 matches RFC 2202 test case 1', async () => {
+		const hex = 'b617318655057264e28bc0b6fb378c8ef146be00'
+		const options = { algorithm: 'SHA-1' } as const
+		expect(await hmacSign(key1, 'Hi There', options)).toBe(hex)
+		expect(await verifyHmacSignature(key1, 'Hi There', hex, options)).toBe(true)
+	})
+
+	test("Twilio X-Twilio-Signature: Twilio's published example", async () => {
+		// https://www.twilio.com/docs/usage/security#validating-requests
+		const params = {
+			To: '+18005551212',
+			CallSid: 'CA1234567890ABCDE',
+			Caller: '+14158675310',
+			From: '+14158675310',
+			Digits: '1234'
+		}
+		const signed =
+			'https://example.com/myapp.php?foo=1&bar=2' +
+			Object.keys(params)
+				.sort()
+				.map((name) => name + params[name as keyof typeof params])
+				.join('')
+		const options = { algorithm: 'SHA-1', encoding: 'base64' } as const
+		const signature = 'L/OH5YylLD5NRKLltdqwSvS0BnU='
+		expect(await verifyHmacSignature('12345', signed, signature, options)).toBe(
+			true
+		)
+		expect(
+			await verifyHmacSignature('12345', `${signed}x`, signature, options)
+		).toBe(false)
+		expect(
+			await verifyHmacSignature(
+				'12345',
+				signed,
+				'M/OH5YylLD5NRKLltdqwSvS0BnU=',
+				options
+			)
+		).toBe(false)
+	})
+
+	test('Intercom / GitHub x-hub-signature: sha1=<hex>', async () => {
+		const secret = 'client-secret'
+		const body = '{"type":"notification_event"}'
+		const header = `sha1=${createHmac('sha1', secret).update(body).digest('hex')}`
+		const options = { algorithm: 'SHA-1', prefix: 'sha1=' } as const
+		expect(await verifyHmacSignature(secret, body, header, options)).toBe(true)
+		expect(await verifyHmacSignature(secret, `${body} `, header, options)).toBe(
+			false
+		)
+	})
+
 	test('encodings', async () => {
 		const bytes = hexToBytes(vectors[0].hex)
 		for (const [encoding, expected] of [
@@ -607,8 +658,9 @@ describe('crypto: types', () => {
 				encoding: undefined,
 				prefix: undefined
 			})
-			// @ts-expect-error invalid HMAC algorithm
 			await hmacSign('k', 'd', { algorithm: 'SHA-1' })
+			// @ts-expect-error invalid HMAC algorithm
+			await hmacSign('k', 'd', { algorithm: 'MD5' })
 
 			await verifySvixSignature({
 				secret: 'whsec_AA==',

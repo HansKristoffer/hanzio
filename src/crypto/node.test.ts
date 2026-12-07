@@ -176,7 +176,12 @@ describe('sha256HexSync and hmacSignSync', () => {
 			expect(sha256HexSync(data)).toBe(await sha256Hex(data))
 		}
 
-		const algorithms: HmacAlgorithm[] = ['SHA-256', 'SHA-384', 'SHA-512']
+		const algorithms: HmacAlgorithm[] = [
+			'SHA-1',
+			'SHA-256',
+			'SHA-384',
+			'SHA-512'
+		]
 		const encodings: SignatureEncoding[] = ['hex', 'base64', 'base64url']
 		for (const algorithm of algorithms) {
 			for (const encoding of encodings) {
@@ -188,6 +193,13 @@ describe('sha256HexSync and hmacSignSync', () => {
 		}
 		const keyBytes = new Uint8Array([1, 2, 3]).buffer
 		expect(hmacSignSync(keyBytes, 'x')).toBe(await hmacSign(keyBytes, 'x'))
+	})
+
+	test('SHA-1 matches RFC 2202 test case 1', () => {
+		const key = new Uint8Array(20).fill(0x0b)
+		expect(hmacSignSync(key, 'Hi There', { algorithm: 'SHA-1' })).toBe(
+			'b617318655057264e28bc0b6fb378c8ef146be00'
+		)
 	})
 
 	test('reject the same bad arguments as the async versions', () => {
