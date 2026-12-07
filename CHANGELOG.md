@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.1.0](https://github.com/HansKristoffer/hanzio/compare/v6.0.0...v6.1.0) (2026-12-07)
+
+
+### Features
+
+* **crypto:** accept SHA-1 in HMAC helpers to verify Twilio and Intercom webhooks ([#54](https://github.com/HansKristoffer/hanzio/issues/54)) ([ca7d0ab](https://github.com/HansKristoffer/hanzio/commit/ca7d0abc6bc780913fd598b1671881d02c6d2bcf))
+* **secrets:** fix the rough edges from the 6.0 rollout ([#52](https://github.com/HansKristoffer/hanzio/issues/52)) ([360d20f](https://github.com/HansKristoffer/hanzio/commit/360d20f2bd8690922182286a280dea4679573322))
+
 ## [6.0.0](https://github.com/HansKristoffer/hanzio/compare/v5.1.0...v6.0.0) (2026-12-01)
 
 
