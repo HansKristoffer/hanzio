@@ -509,6 +509,47 @@ const fetch = createMockFetch([
 ])
 ```
 
+## Classifying Mutations
+
+`classifyApiWrite` wraps a write call through `api.safe` into a three-state
+`WriteClassification` (`applied | rejected | unknown`):
+
+- Passes `{ retries: 0 }` (and `signal` when defined) to `send` so the wrapper
+  never retries a non-idempotent write on `429` or `5xx`.
+- Routes `2xx` responses with `retryCount === 0` to `classifyResponse`, so an
+  HTTP 200 soft-decline is never assumed to be applied.
+- Maps pre-execution failures (`input_validation`, `config`) to `rejected`
+  (passing them through `classifyPreExecutionError` when provided).
+- Routes first-attempt `client_error` (`HttpResponseError`) and
+  `response_rejected` (`ApiResponseError`) to `classifyRejectedError` (default
+  `unknown`).
+- Maps retried calls (`retryCount > 0` on `2xx`, or `error.context.attempt > 0`
+  on `client_error`/`response_rejected`), `server_error`, `output_validation`,
+  `network`, `timeout`, `aborted`, `action`, `unknown`, and thrown errors to
+  `unknown` without calling classifiers.
+
+```ts
+import {
+	classifyApiWrite,
+	isHttpResponseError,
+	type WriteClassification
+} from 'hanzio/api-wrapper'
+
+const outcome = await classifyApiWrite({
+	signal,
+	send: (options) => api.safe.createCharge({ reqBody: input, ...options }),
+	classifyResponse: (res): WriteClassification<Charge, Rejection> =>
+		res.data.status === 'approved'
+			? { classification: 'applied', value: res.data }
+			: { classification: 'rejected', rejection: { code: res.data.reason } },
+	classifyRejectedError: (error) =>
+		isHttpResponseError(error, [400, 422])
+			? { classification: 'rejected', rejection: { code: 'invalid_request' } }
+			: { classification: 'unknown', reason: 'client_error', error },
+	classifyPreExecutionError: (error) => ({ code: error.category })
+})
+```
+
 ## Pagination
 
 `paginate(fetchPage, getNext, { maxPages?, signal? })` is an async generator

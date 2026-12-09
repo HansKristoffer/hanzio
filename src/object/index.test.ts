@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
+	deepFreeze,
 	getAtPath,
 	mapValues,
 	omit,
@@ -251,5 +252,115 @@ describe('setAtPath', () => {
 
 	test('rejects empty paths', () => {
 		expect(() => setAtPath({}, '', 1)).toThrow('Path must not be empty')
+	})
+})
+
+describe('deepFreeze', () => {
+	test('recursively freezes nested plain objects, null-prototype objects, arrays, and symbol keys', () => {
+		const sym = Symbol('nested')
+		const nullProto = Object.assign(
+			Object.create(null) as { inner: { x: number } },
+			{
+				inner: { x: 1 }
+			}
+		)
+		const target = {
+			nested: { count: 1 },
+			items: [{ label: 'a' }],
+			nullProto,
+			[sym]: { secret: 'ok' }
+		}
+
+		const frozen = deepFreeze(target)
+
+		expect(frozen).toBe(target)
+		expect(Object.isFrozen(frozen)).toBe(true)
+		expect(Object.isFrozen(frozen.nested)).toBe(true)
+		expect(Object.isFrozen(frozen.items)).toBe(true)
+		expect(Object.isFrozen(frozen.items[0])).toBe(true)
+		expect(Object.isFrozen(frozen.nullProto)).toBe(true)
+		expect(Object.isFrozen(frozen.nullProto.inner)).toBe(true)
+		expect(Object.isFrozen(frozen[sym])).toBe(true)
+
+		const _typeCheck = () => {
+			// @ts-expect-error nested properties are readonly
+			frozen.nested.count = 2
+			// @ts-expect-error arrays are readonly
+			frozen.items.push({ label: 'b' })
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
+
+	test('handles cyclic graphs without infinite recursion', () => {
+		type Node = { name: string; self?: Node; list: Node[] }
+		const node: Node = { name: 'root', list: [] }
+		node.self = node
+		node.list.push(node)
+
+		const frozen = deepFreeze(node)
+
+		expect(Object.isFrozen(frozen)).toBe(true)
+		expect(Object.isFrozen(frozen.list)).toBe(true)
+		expect(frozen.self).toBe(frozen)
+	})
+
+	test('skips non-plain prototypes, functions, typed arrays, and _zod leaves', () => {
+		class Counter {
+			value = 0
+		}
+		const counter = new Counter()
+		const map = new Map<string, { n: number }>([['a', { n: 1 }]])
+		const set = new Set<{ n: number }>([{ n: 2 }])
+		const bytes = new Uint8Array([1, 2, 3])
+		const date = new Date(0)
+		const regex = /abc/
+		const fn = Object.assign(() => 1, { meta: { mutable: true } })
+		const zodLeaf = { _zod: { def: { type: 'string' } }, cache: { hits: 0 } }
+
+		const container = deepFreeze({
+			counter,
+			map,
+			set,
+			bytes,
+			date,
+			regex,
+			fn,
+			zodLeaf
+		})
+
+		expect(Object.isFrozen(container)).toBe(true)
+		expect(Object.isFrozen(counter)).toBe(false)
+		expect(Object.isFrozen(map)).toBe(false)
+		expect(Object.isFrozen(set)).toBe(false)
+		expect(Object.isFrozen(bytes)).toBe(false)
+		expect(Object.isFrozen(date)).toBe(false)
+		expect(Object.isFrozen(regex)).toBe(false)
+		expect(Object.isFrozen(fn)).toBe(false)
+		expect(Object.isFrozen(fn.meta)).toBe(false)
+		expect(Object.isFrozen(zodLeaf)).toBe(false)
+		expect(Object.isFrozen(zodLeaf.cache)).toBe(false)
+
+		// Non-plain prototypes and _zod leaves remain usable at runtime.
+		counter.value = 1
+		map.set('b', { n: 3 })
+		set.add({ n: 4 })
+		bytes[0] = 9
+		zodLeaf.cache.hits = 1
+		expect(counter.value).toBe(1)
+		expect(map.size).toBe(2)
+		expect(set.size).toBe(2)
+		expect(bytes[0]).toBe(9)
+		expect(zodLeaf.cache.hits).toBe(1)
+
+		// Primitives pass through untouched.
+		expect(deepFreeze(42)).toBe(42)
+		expect(deepFreeze(null)).toBeNull()
+	})
+
+	test('still freezes unfrozen children inside an already-frozen parent', () => {
+		const child = { value: 1 }
+		const parent = Object.freeze({ child })
+		deepFreeze(parent)
+		expect(Object.isFrozen(child)).toBe(true)
 	})
 })

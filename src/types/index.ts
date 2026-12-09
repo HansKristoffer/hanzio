@@ -17,3 +17,24 @@ export type Simplify<T> = T extends
 	: { [K in keyof T]: T[K] } & {}
 
 export type Nullable<T> = T | null | undefined
+
+type Primitive = string | number | boolean | bigint | symbol | null | undefined
+
+/**
+ * Recursive readonly type. Primitives, functions, Dates, RegExps, Errors, Promises,
+ * typed arrays, and Zod schemas (`_zod`) are leaves. `Map` and `Set` become `ReadonlyMap`
+ * / `ReadonlySet` at the type level (note: `deepFreeze` skips non-plain prototypes at runtime).
+ */
+export type DeepReadonly<T> = T extends Primitive
+	? T
+	: T extends (...args: never[]) => unknown
+		? T
+		: T extends { readonly _zod: unknown }
+			? T
+			: T extends Date | RegExp | Error | Promise<unknown> | ArrayBufferView
+				? T
+				: T extends ReadonlyMap<infer K, infer V>
+					? ReadonlyMap<DeepReadonly<K>, DeepReadonly<V>>
+					: T extends ReadonlySet<infer V>
+						? ReadonlySet<DeepReadonly<V>>
+						: { readonly [K in keyof T]: DeepReadonly<T[K]> }

@@ -136,3 +136,66 @@ Each config function returns the field's schema input, and the result is the par
 // Accepts either a single value or an array of values
 zSingleOrArray(z.string()).parse('one') // 'one'
 ```
+
+## Registry unions
+
+`zRegistryUnion` derives a real `z.discriminatedUnion` from a keyed registry of schemas (or contract objects via `pick`) while keeping the correlated union types. Branches use `z.strictObject` by default; pass `strict: false` when migrating existing stripping wire schemas. Empty registries return `z.never()`.
+
+```ts
+import { zRegistryUnion } from 'hanzio/zod'
+
+const contracts = {
+	card: { key: 'card', payload: z.strictObject({ last4: z.string() }) },
+	cash: { key: 'cash', payload: z.strictObject({ amount: z.number() }) }
+} as const
+
+const Payment = zRegistryUnion(contracts, {
+	discriminator: 'kind',
+	pick: 'payload',
+	as: 'details',
+	extra: { version: z.literal(1) }
+})
+```
+
+## Versioned schemas and fallback checks
+
+`findSchemaFallbacks` recursively walks a Zod 4 schema (including composed sub-schemas, both sides of pipes, and cyclic `z.lazy`) and reports any `.default()`, `.prefault()`, or `.catch()` findings.
+
+`zVersioned` validates every version branch at construction time — rejecting missing or duplicate literal version keys and any `findSchemaFallbacks` findings — and accepts both object schemas and nested `zRegistryUnion` branches. Pass `upcast` to keep the raw `schema` transform-free (JSON-Schema-safe) while exposing `{ schema, latest, parse, parseResult }`.
+
+```ts
+import { findSchemaFallbacks, zVersioned } from 'hanzio/zod'
+
+const v1 = z.strictObject({ version: z.literal(1), name: z.string() })
+const v2 = z.strictObject({ version: z.literal(2), fullName: z.string() })
+
+const record = zVersioned([v1, v2], {
+	upcast: (row) =>
+		row.version === 2 ? row : { version: 2 as const, fullName: row.name }
+})
+
+record.parse({ version: 1, name: 'Ada' }) // { version: 2, fullName: 'Ada' }
+record.parseResult(input) // Result<V2, z.ZodError>
+findSchemaFallbacks(record.schema) // []
+```
+
+## Error catalogs and PII-safe issues
+
+`defineErrorCatalog` maps error codes to detail schemas, returning `{ detailSchemas, codes, schema, make }`. `safeZodIssues` extracts `{ path, pathString, code }` from a `ZodError` without reading `issue.input` or raw `issue.message`.
+
+```ts
+import {
+	defineErrorCatalog,
+	safeZodIssues,
+	type CatalogError
+} from 'hanzio/zod'
+
+const errors = defineErrorCatalog({
+	not_found: z.strictObject({ id: z.string() }),
+	limit_exceeded: z.strictObject({ max: z.number().int() })
+})
+
+type DomainError = CatalogError<typeof errors.detailSchemas>
+const err: DomainError = errors.make('not_found', { id: 'ord_1' })
+const safe = safeZodIssues(zodError) // [{ path, pathString, code }]
+```

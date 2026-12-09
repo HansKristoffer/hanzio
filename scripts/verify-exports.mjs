@@ -33,10 +33,26 @@ const expectedExports = {
 		'groupByMap',
 		'countByMap',
 		'sum',
-		'typedKeysNonEmpty'
+		'typedKeysNonEmpty',
+		'defineRegistry',
+		'assertPairedRegistry',
+		'deepFreeze'
 	],
-	'hanzio/zod': ['createZId', 'zodToTypeString', 'zOptionalE164'],
-	'hanzio/api-wrapper': ['createApiClient', 'isHttpResponseError'],
+	'hanzio/zod': [
+		'createZId',
+		'zodToTypeString',
+		'zOptionalE164',
+		'zRegistryUnion',
+		'findSchemaFallbacks',
+		'zVersioned',
+		'defineErrorCatalog',
+		'safeZodIssues'
+	],
+	'hanzio/api-wrapper': [
+		'createApiClient',
+		'isHttpResponseError',
+		'classifyApiWrite'
+	],
 	'hanzio/api-wrapper/testing': ['createMockFetch', 'jsonResponse'],
 	'hanzio/api-wrapper/dev': [
 		'createApiProbe',
@@ -67,7 +83,20 @@ const expectedExports = {
 	'hanzio/redis': ['createManagedRedis', 'createRedisConcurrencyLimit', 'createLuaScript', 'RedisUnavailableError'],
 	'hanzio/http': ['withSseKeepAlive', 'createSseKeepAliveTransform'],
 	'hanzio/cli': ['defineCli', 'defineCommand', 'CliError', 'CliUsageError', 'scriptInput'],
-	'hanzio/testing': ['ModuleMocker', 'createPrismaMock', 'connectionAuthContract', 'installWindowShim', 'noopLogger', 'mockCallArg', 'createTestStorage']
+	'hanzio/testing': [
+		'ModuleMocker',
+		'createPrismaMock',
+		'connectionAuthContract',
+		'installWindowShim',
+		'noopLogger',
+		'mockCallArg',
+		'createTestStorage',
+		'seededRandom',
+		'roundTripFailures',
+		'assertJsonSchemaSafe',
+		'forEachRegistered',
+		'transitionGraphProblems'
+	]
 }
 
 // Runs an ESM snippet from inside the temporary project and returns stdout.
@@ -130,6 +159,21 @@ try {
 		!rootKeys.includes('createApiClient'),
 		'hanzio root must not re-export subpath-only modules'
 	)
+
+	// hanzio/testing must load and run in Node with zero optional peers (including zod) installed.
+	const testingKeys = JSON.parse(
+		run(`
+			const testing = await import('hanzio/testing')
+			const rand = testing.seededRandom(42)
+			if (rand() !== testing.seededRandom(42)()) throw new Error('seededRandom not deterministic')
+			const problems = testing.transitionGraphProblems({ initial: 'a', transitions: { a: ['b'], b: [] }, terminal: ['b'] })
+			if (problems.length !== 0) throw new Error('unexpected transitionGraphProblems')
+			console.log(JSON.stringify(Object.keys(testing)))
+		`)
+	)
+	for (const name of expectedExports['hanzio/testing']) {
+		assert.ok(testingKeys.includes(name), `hanzio/testing is missing ${name}`)
+	}
 
 	// Optional peers, for the subpaths that load them.
 	for (const peer of Object.keys(pkg.peerDependencies)) {
