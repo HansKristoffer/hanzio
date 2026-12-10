@@ -161,7 +161,7 @@ const Payment = zRegistryUnion(contracts, {
 
 `findSchemaFallbacks` recursively walks a Zod 4 schema (including composed sub-schemas, both sides of pipes, and cyclic `z.lazy`) and reports any `.default()`, `.prefault()`, or `.catch()` findings.
 
-`zVersioned` validates every version branch at construction time — rejecting missing or duplicate literal version keys and any `findSchemaFallbacks` findings — and accepts both object schemas and nested `zRegistryUnion` branches. Pass `upcast` to keep the raw `schema` transform-free (JSON-Schema-safe) while exposing `{ schema, latest, parse, parseResult }`.
+`zVersioned` validates every version branch at construction time. It rejects missing or duplicate literal version keys and any `findSchemaFallbacks` findings, and accepts both object schemas and nested `zRegistryUnion` branches. Pass `upcast` to keep the raw `schema` transform-free (JSON-Schema-safe) while exposing `{ schema, latest, parse, parseResult }`.
 
 ```ts
 import { findSchemaFallbacks, zVersioned } from 'hanzio/zod'
@@ -179,9 +179,9 @@ record.parseResult(input) // Result<V2, z.ZodError>
 findSchemaFallbacks(record.schema) // []
 ```
 
-## Error catalogs and PII-safe issues
+## Error catalogs and safe issue extraction
 
-`defineErrorCatalog` maps error codes to detail schemas, returning `{ detailSchemas, codes, schema, make }`. `safeZodIssues` extracts `{ path, pathString, code }` from a `ZodError` without reading `issue.input` or raw `issue.message`.
+`defineErrorCatalog` maps error codes to detail schemas, returning `{ detailSchemas, codes, schema, make }`. `safeZodIssues` extracts `{ path, pathString, code }` from a `ZodError` without reading `issue.input` or raw `issue.message` (note that `z.record` and `z.map` issue paths can still include keys taken from the input).
 
 ```ts
 import {

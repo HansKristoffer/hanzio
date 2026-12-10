@@ -65,6 +65,8 @@ test('DeepReadonly preserves leaves and freezes nested containers', () => {
 	type FakeZod = { readonly _zod: { readonly def: string }; parse: () => void }
 	const checks: [
 		Equal<DeepReadonly<string>, string>,
+		Equal<DeepReadonly<unknown>, unknown>,
+		Equal<DeepReadonly<never>, never>,
 		Equal<DeepReadonly<() => void>, () => void>,
 		Equal<DeepReadonly<Date>, Date>,
 		Equal<DeepReadonly<RegExp>, RegExp>,
@@ -72,6 +74,13 @@ test('DeepReadonly preserves leaves and freezes nested containers', () => {
 		Equal<DeepReadonly<Promise<number>>, Promise<number>>,
 		Equal<DeepReadonly<Uint8Array>, Uint8Array>,
 		Equal<DeepReadonly<FakeZod>, FakeZod>,
+		Equal<
+			DeepReadonly<{ raw: unknown; meta: Record<string, unknown> }>,
+			{
+				readonly raw: unknown
+				readonly meta: { readonly [x: string]: unknown }
+			}
+		>,
 		Equal<
 			DeepReadonly<{ a: { b: number[] } }>,
 			{ readonly a: { readonly b: readonly number[] } }
@@ -81,6 +90,21 @@ test('DeepReadonly preserves leaves and freezes nested containers', () => {
 			ReadonlyMap<string, { readonly x: number }>
 		>,
 		Equal<DeepReadonly<Set<{ x: number }>>, ReadonlySet<{ readonly x: number }>>
-	] = [true, true, true, true, true, true, true, true, true, true, true]
+	] = [
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true
+	]
 	expect(checks.every(Boolean)).toBe(true)
 })

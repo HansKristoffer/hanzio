@@ -49,12 +49,24 @@ export function roundTripFailures<V>(
 	const failures: RoundTripFailure<V>[] = []
 
 	for (const value of samples) {
-		const encoded = codec.safeEncode(value)
+		let encoded: ReturnType<SafeCodec<V>['safeEncode']>
+		try {
+			encoded = codec.safeEncode(value)
+		} catch (error) {
+			failures.push({ value, encoded: error, decoded: undefined })
+			continue
+		}
 		if (!encoded.success) {
 			failures.push({ value, encoded: encoded.error, decoded: undefined })
 			continue
 		}
-		const decoded = codec.safeDecode(encoded.data)
+		let decoded: ReturnType<SafeCodec<V>['safeDecode']>
+		try {
+			decoded = codec.safeDecode(encoded.data)
+		} catch (error) {
+			failures.push({ value, encoded: encoded.data, decoded: error })
+			continue
+		}
 		if (!decoded.success) {
 			failures.push({ value, encoded: encoded.data, decoded: decoded.error })
 			continue

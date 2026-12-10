@@ -162,14 +162,14 @@ runJob({ logger: noopLogger }) // trace…fatal discard; bind/child return itsel
 
 ## Engine and schema test helpers
 
-Synchronous, runtime-neutral (Bun and Node 22) helpers with zero `zod` import — they call `.toJSONSchema()`, `.safeEncode()`, and `.safeDecode()` directly on schemas passed by the caller.
+Synchronous, runtime-neutral (Bun and Node 22) helpers with zero `zod` import. They call `.toJSONSchema()`, `.safeEncode()`, and `.safeDecode()` directly on schemas passed by the caller.
 
-- `Equal`, `Expect`, `IsAny`, `NoAny` — compile-time type-test assertions.
-- `seededRandom(seed)` — deterministic PRNG returning floats in `[0, 1)`.
-- `roundTripFailures(codec, samples, { equals? })` — checks `safeDecode(safeEncode(x))` against `x` using `node:util`'s `isDeepStrictEqual` by default.
-- `assertJsonSchemaSafe(schema, label?)` — calls `toJSONSchema({ io: 'input' })` and `toJSONSchema({ io: 'output' })`, throwing with the failing direction (e.g. `.transform()` on `output`).
-- `forEachRegistered(registry, fixtures, visit)` — pairs every registry key with a total fixture map (`NoExtraKeys` at compile time and exact parity at runtime).
-- `transitionGraphProblems({ initial, transitions, terminal? })` — checks any transition table (including `createStateMachine(...).config.stateTransitions`) for unreachable states, unknown targets, and outgoing edges from terminal states.
+- `Equal`, `Expect`, `IsAny`, `NoAny`: compile-time type-test assertions.
+- `seededRandom(seed)`: deterministic PRNG returning floats in `[0, 1)`.
+- `roundTripFailures(codec, samples, { equals? })`: checks `safeDecode(safeEncode(x))` against `x` using `node:util`'s `isDeepStrictEqual` by default (reporting failures when encode/decode fails or throws, e.g. on unidirectional `.transform()`).
+- `assertJsonSchemaSafe(schema, label?)`: calls `toJSONSchema({ io: 'input' })` and `toJSONSchema({ io: 'output' })`, throwing with the failing direction (e.g. `.transform()` on `output`).
+- `forEachRegistered(registry, fixtures, visit)`: pairs every registry key with a total fixture map (`NoExtraKeys` at compile time and exact parity at runtime).
+- `transitionGraphProblems({ initial, transitions, terminal? })`: checks any transition table (including `createStateMachine(...).config.stateTransitions`) for unreachable states, unknown targets, and outgoing edges from terminal states.
 
 ```ts
 import {

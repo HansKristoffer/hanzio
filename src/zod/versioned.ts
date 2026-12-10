@@ -173,7 +173,11 @@ function extractBranchVersions(
 			return new Set<string | number>([value])
 		}
 
-		if (def.type === 'union') {
+		if (
+			def.type === 'union' &&
+			'discriminator' in def &&
+			typeof def.discriminator === 'string'
+		) {
 			if (def.options.length === 0) {
 				throw new Error(
 					`zVersioned: branch ${branchIndex} union has no options for version key "${versionKey}"`
@@ -235,9 +239,7 @@ export function zVersioned<
 		...VersionedBranch<Key>[]
 	]
 		? unknown
-		: {
-				readonly 'zVersioned requires every branch to carry a literal version key': VersionedBranch<Key>
-			})
+		: never)
 ): {
 	readonly schema: z.ZodDiscriminatedUnion<Versions, Key>
 	readonly latest: Versions extends readonly [...unknown[], infer Last]

@@ -18,7 +18,7 @@ export {
 } from './introspect'
 
 export { jsonToZodSchemaMapper } from './jsonToZodSchemaMapper'
-export { zRegistryUnion } from './registry'
+export { type RegistryBranches, zRegistryUnion } from './registry'
 export {
 	findSchemaFallbacks,
 	type SchemaFallbackFinding,

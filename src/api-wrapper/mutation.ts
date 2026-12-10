@@ -40,17 +40,18 @@ const CATEGORY_DISPOSITION = {
 } as const satisfies Record<ApiErrorCategory, ErrorDisposition>
 
 /**
- * Executes a mutation through `hanzio/api-wrapper`'s `api.safe`, passing `{ retries: 0 }`
- * (and `signal` only when defined, EOPT-safe) and enforcing a total `Record<ApiErrorCategory, ...>`
- * classification table:
+ * Executes a single write endpoint through `hanzio/api-wrapper`'s `api.safe`, passing
+ * `{ retries: 0 }` (and `signal` only when defined, EOPT-safe) and enforcing a total
+ * `Record<ApiErrorCategory, ...>` classification table:
  * - `ok` (2xx) with `retryCount > 0` -> `{ classification: 'unknown', reason: 'retried' }`
  *   (never throws away a possibly-applied write response)
  * - `ok` (2xx) with `retryCount === 0` -> `classifyResponse(res)` (HTTP 200 is never blindly `applied`)
- * - `input_validation` | `config` -> `rejected` (nothing sent)
- * - `client_error` (`HttpResponseError`) | `response_rejected` (`ApiResponseError`):
- *   if `error.context.attempt > 0` (0-based retry count in `api-wrapper`: `0` = first attempt,
- *   `>= 1` = retried) -> `unknown` (`reason: 'retried'`); otherwise `classifyRejectedError(error)`
- *   (defaults to `unknown`)
+ * - any error with `error.context.attempt > 0` (0-based retry count in `api-wrapper`: `0` = first
+ *   attempt, `>= 1` = retried) -> `{ classification: 'unknown', reason: 'retried', error }`
+ * - `input_validation` | `config` on first attempt -> `rejected` (nothing sent; `send` must wrap a
+ *   single endpoint call rather than a multi-call action)
+ * - `client_error` (`HttpResponseError`) | `response_rejected` (`ApiResponseError`) on first
+ *   attempt -> `classifyRejectedError(error)` (defaults to `unknown`)
  * - `timeout` | `network` | `aborted` | `server_error` (5xx) | `output_validation` |
  *   `action` | `unknown` | thrown error -> ALWAYS `unknown` (classifiers are never called)
  */
@@ -58,7 +59,7 @@ export function classifyApiWrite<TResponse, TApplied, TRejected>(input: {
 	readonly send: (
 		options: MutationCallOptions
 	) => Promise<Result<ApiWrapperResponse<TResponse>, ApiClientError>>
-	readonly signal?: AbortSignal
+	readonly signal?: AbortSignal | undefined
 	readonly classifyResponse: (
 		response: ApiWrapperResponse<TResponse>
 	) => WriteClassification<TApplied, TRejected>
@@ -75,7 +76,7 @@ export function classifyApiWrite<
 	readonly send: (
 		options: MutationCallOptions
 	) => Promise<Result<ApiWrapperResponse<TResponse>, ApiClientError>>
-	readonly signal?: AbortSignal
+	readonly signal?: AbortSignal | undefined
 	readonly classifyResponse: (
 		response: ApiWrapperResponse<TResponse>
 	) => WriteClassification<TApplied, TRejected>
@@ -91,7 +92,7 @@ export async function classifyApiWrite<
 	readonly send: (
 		options: MutationCallOptions
 	) => Promise<Result<ApiWrapperResponse<TResponse>, ApiClientError>>
-	readonly signal?: AbortSignal
+	readonly signal?: AbortSignal | undefined
 	readonly classifyResponse: (
 		response: ApiWrapperResponse<TResponse>
 	) => WriteClassification<TApplied, TRejected>
@@ -127,7 +128,15 @@ export async function classifyApiWrite<
 	}
 
 	const error = result.error
-	const disposition = CATEGORY_DISPOSITION[error.category] ?? 'unknown'
+	if (error.context.attempt > 0) {
+		return {
+			classification: 'unknown',
+			reason: 'retried',
+			error
+		}
+	}
+
+	const disposition = CATEGORY_DISPOSITION[error.category]
 
 	if (disposition === 'pre_execution') {
 		return {
@@ -138,25 +147,12 @@ export async function classifyApiWrite<
 		}
 	}
 
-	if (disposition === 'rejected_response') {
-		if (error.context.attempt > 0) {
-			return {
-				classification: 'unknown',
-				reason: 'retried',
-				error
-			}
-		}
-		if (
-			input.classifyRejectedError &&
-			(isHttpResponseError(error) || isApiResponseError(error))
-		) {
-			return input.classifyRejectedError(error)
-		}
-		return {
-			classification: 'unknown',
-			reason: error.category,
-			error
-		}
+	if (
+		disposition === 'rejected_response' &&
+		input.classifyRejectedError &&
+		(isHttpResponseError(error) || isApiResponseError(error))
+	) {
+		return input.classifyRejectedError(error)
 	}
 
 	return {

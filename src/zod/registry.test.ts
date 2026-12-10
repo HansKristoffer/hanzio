@@ -170,4 +170,49 @@ describe('zRegistryUnion', () => {
 			)
 		).toThrow('registry entry "bad" is not a Zod schema')
 	})
+
+	test('preserves optionality for .exactOptional(), .optional(), and .default() entry schemas', () => {
+		const union = zRegistryUnion(
+			{
+				exact: z.string().exactOptional(),
+				opt: z.string().optional(),
+				def: z.string().default('fallback')
+			},
+			{ discriminator: 'kind', as: 'val' }
+		)
+
+		const parsedExact = union.parse({ kind: 'exact' })
+		expect(parsedExact).toEqual({ kind: 'exact' })
+		expect('val' in parsedExact).toBe(false)
+
+		expect(union.parse({ kind: 'opt' })).toEqual({ kind: 'opt' })
+		expect(union.parse({ kind: 'def' })).toEqual({
+			kind: 'def',
+			val: 'fallback'
+		})
+
+		type Out = z.output<typeof union>
+		type In = z.input<typeof union>
+		const validInExact: In = { kind: 'exact' }
+		const validInOpt: In = { kind: 'opt' }
+		const validInDef: In = { kind: 'def' }
+		expect([validInExact.kind, validInOpt.kind, validInDef.kind]).toEqual([
+			'exact',
+			'opt',
+			'def'
+		])
+
+		const _typeCheck = (out: Out) => {
+			if (out.kind === 'exact') {
+				// @ts-expect-error exactOptional branch property is optional and may be undefined
+				const _mustBeString: string = out.val
+				void _mustBeString
+			}
+			if (out.kind === 'def') {
+				const _alwaysString: string = out.val
+				void _alwaysString
+			}
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
 })

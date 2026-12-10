@@ -18,16 +18,14 @@ export function defineRegistry<const E extends KeyedUnder<E>>(
 	entries: E
 ): Readonly<E> {
 	for (const registryKey of Object.keys(entries)) {
-		const entry = (entries as Record<string, unknown>)[registryKey]
-		if (
-			typeof entry === 'object' &&
-			entry !== null &&
-			'key' in entry &&
-			typeof (entry as { readonly key?: unknown }).key === 'string' &&
-			(entry as { readonly key: string }).key !== registryKey
-		) {
+		const entry: unknown = (entries as Record<string, unknown>)[registryKey]
+		if (typeof entry !== 'object' || entry === null || !('key' in entry)) {
+			continue
+		}
+		const { key } = entry
+		if (typeof key === 'string' && key !== registryKey) {
 			throw new Error(
-				`Registry entry "${registryKey}" declares mismatched key "${(entry as { readonly key: string }).key}"`
+				`Registry entry "${registryKey}" declares mismatched key "${key}"`
 			)
 		}
 	}

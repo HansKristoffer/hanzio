@@ -334,6 +334,42 @@ describe('classifyApiWrite', () => {
 			expect(retriedCheck.reason).toBe('retried')
 			expect(isApiResponseError(retriedCheck.error)).toBe(true)
 		}
+
+		// 1 retry (attempt === 1): 429 -> onRetry replaces Content-Type -> ConfigError on retry
+		const fetchRetriedConfig = createMockFetch([
+			jsonResponse({ error: 'rate limit' }, { status: 429 })
+		])
+		const apiRetriedConfig = createApiClient({
+			baseUrl: 'https://payments.example.test',
+			fetch: fetchRetriedConfig,
+			retryDelayMs: 0,
+			onRetry: () => ({ headers: { 'Content-Type': 'text/plain' } }),
+			endpoints: {
+				charge: {
+					method: 'POST',
+					path: '/charges',
+					reqBodySchema: z.object({ amount: z.number().positive() }),
+					resSchema: z.object({ status: z.enum(['approved', 'declined']) })
+				}
+			}
+		})
+		const retriedConfig = await classifyApiWrite({
+			send: () => apiRetriedConfig.safe.charge({ reqBody: { amount: 10 } }),
+			classifyResponse: () => ({
+				classification: 'applied',
+				value: { id: 'unused' }
+			}),
+			classifyPreExecutionError: () => {
+				rejectedCalled = true
+				return { code: 'should-not-run' }
+			}
+		})
+		expect(fetchRetriedConfig.calls).toHaveLength(1)
+		expect(rejectedCalled).toBe(false)
+		expect(retriedConfig.classification).toBe('unknown')
+		if (retriedConfig.classification === 'unknown') {
+			expect(retriedConfig.reason).toBe('retried')
+		}
 	})
 
 	test('maps server_error, output_validation, network, timeout, aborted, action, unknown, and thrown errors to unknown without calling classifiers', async () => {
@@ -509,7 +545,7 @@ describe('classifyApiWrite', () => {
 
 		const _typeCheck = async (signal?: AbortSignal) => {
 			const exact = await classifyApiWrite({
-				...(signal !== undefined ? { signal } : {}),
+				signal,
 				send: (options) =>
 					api.safe.charge({ reqBody: { amount: 10 }, ...options }),
 				classifyResponse: (): WriteClassification<

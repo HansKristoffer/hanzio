@@ -28,14 +28,19 @@ type RegistryBranchSchema<
 	E extends z.ZodRawShape
 > = z.ZodType<
 	Simplify<
-		{ readonly [Key in D]: K } & {
-			readonly [Key in V]: z.output<S>
-		} & ExtraOutput<E>
+		{ readonly [Key in D]: K } & Readonly<
+			z.core.$InferObjectOutput<
+				{ readonly [Key in V]: S },
+				z.core.$strict['out']
+			>
+		> &
+			ExtraOutput<E>
 	>,
 	Simplify<
-		{ readonly [Key in D]: K } & {
-			readonly [Key in V]: z.input<S>
-		} & ExtraInput<E>
+		{ readonly [Key in D]: K } & Readonly<
+			z.core.$InferObjectInput<{ readonly [Key in V]: S }, z.core.$strict['in']>
+		> &
+			ExtraInput<E>
 	>
 >
 

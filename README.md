@@ -1080,8 +1080,10 @@ events.emit('logout')
 ### Types
 
 `MaybePromise`, `ValueOf`, `ElementOf`, `NonEmptyArray`, `Simplify`,
-`Nullable` and `DeepReadonly` (treats functions, built-ins, typed arrays and
-Zod schemas as leaves).
+`Nullable` and `DeepReadonly` (treats `unknown`, functions, built-ins, typed
+arrays and Zod schemas as leaves; note that class instances with
+`private`/`protected`/`#` members lose class assignability under mapped
+readonly types even though `deepFreeze` leaves them untouched at runtime).
 
 ```ts
 import type { ElementOf, MaybePromise, ValueOf } from 'hanzio'

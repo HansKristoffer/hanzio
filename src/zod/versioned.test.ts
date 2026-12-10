@@ -246,6 +246,10 @@ describe('zVersioned', () => {
 			{},
 			{ discriminator: 'kind', as: 'data', extra: { version: z.literal(1) } }
 		)
+		const plainUnion = z.union([
+			z.strictObject({ version: z.literal(1), a: z.string() }),
+			z.strictObject({ version: z.literal(1), b: z.number() })
+		])
 
 		expect(() => zVersioned([v1, v1Dup])).toThrow('duplicate version 1')
 		expect(() => zVersioned([v1, v2WithDefault])).toThrow(
@@ -263,11 +267,14 @@ describe('zVersioned', () => {
 		expect(() =>
 			zVersioned([emptyRegistry] as unknown as readonly [typeof v1])
 		).toThrow('must be an object or discriminated union')
+		expect(() =>
+			zVersioned([plainUnion] as unknown as readonly [typeof v1])
+		).toThrow('must be an object or discriminated union')
 		expect(() => zVersioned([] as unknown as readonly [typeof v1])).toThrow(
 			'at least one version branch'
 		)
 
-		// Compile-time missing-version diagnostic (checked under EOPT too).
+		// Compile-time missing-version diagnostic.
 		const _typeCheck = () => {
 			// @ts-expect-error branch is missing the required literal 'version' key
 			zVersioned([missingVersion])

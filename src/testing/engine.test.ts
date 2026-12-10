@@ -121,6 +121,14 @@ describe('roundTripFailures', () => {
 			{ value: -5, encoded: { issues: ['negative'] }, decoded: undefined },
 			{ value: 99, encoded: '99', decoded: { issues: ['forbidden'] } }
 		])
+
+		// Unidirectional Zod transforms throw on safeEncode and are reported as failures.
+		const oneWay = z.string().transform((s) => s.length)
+		const transformFailures = roundTripFailures(oneWay, [3])
+		expect(transformFailures).toHaveLength(1)
+		expect(transformFailures[0]?.value).toBe(3)
+		expect(transformFailures[0]?.encoded).toBeInstanceOf(Error)
+		expect(transformFailures[0]?.decoded).toBeUndefined()
 	})
 })
 
