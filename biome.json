@@ -92,6 +92,7 @@
 				"src/error/**",
 				"src/guard/**",
 				"src/object/**",
+				"src/registry/**",
 				"src/types/**",
 				"src/function/**",
 				"src/emitter/**",

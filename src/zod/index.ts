@@ -4,6 +4,13 @@ import { err, ok, type Result } from '../promise'
 import type { JsonObject, JsonValue } from '../string'
 
 export {
+	type CatalogError,
+	type CatalogErrorOf,
+	defineErrorCatalog,
+	type SafeZodIssue,
+	safeZodIssues
+} from './errors'
+export {
 	getEnumValues,
 	getObjectShape,
 	unwrapSchema,
@@ -11,6 +18,12 @@ export {
 } from './introspect'
 
 export { jsonToZodSchemaMapper } from './jsonToZodSchemaMapper'
+export { type RegistryBranches, zRegistryUnion } from './registry'
+export {
+	findSchemaFallbacks,
+	type SchemaFallbackFinding,
+	zVersioned
+} from './versioned'
 export {
 	createMinMaxFilter,
 	type MinMaxFilter,

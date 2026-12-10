@@ -159,3 +159,41 @@ mockCallArg<CreateUserInput>(createUser, -1) // the last call, like calls.at(-1)
 
 runJob({ logger: noopLogger }) // trace…fatal discard; bind/child return itself
 ```
+
+## Engine and schema test helpers
+
+Synchronous, runtime-neutral (Bun and Node 22) helpers with zero `zod` import. They call `.toJSONSchema()`, `.safeEncode()`, and `.safeDecode()` directly on schemas passed by the caller.
+
+- `Equal`, `Expect`, `IsAny`, `NoAny`: compile-time type-test assertions.
+- `seededRandom(seed)`: deterministic PRNG returning floats in `[0, 1)`.
+- `roundTripFailures(codec, samples, { equals? })`: checks `safeDecode(safeEncode(x))` against `x` using `node:util`'s `isDeepStrictEqual` by default (reporting failures when encode/decode fails or throws, e.g. on unidirectional `.transform()`).
+- `assertJsonSchemaSafe(schema, label?)`: calls `toJSONSchema({ io: 'input' })` and `toJSONSchema({ io: 'output' })`, throwing with the failing direction (e.g. `.transform()` on `output`).
+- `forEachRegistered(registry, fixtures, visit)`: pairs every registry key with a total fixture map (`NoExtraKeys` at compile time and exact parity at runtime).
+- `transitionGraphProblems({ initial, transitions, terminal? })`: checks any transition table (including `createStateMachine(...).config.stateTransitions`) for unreachable states, unknown targets, and outgoing edges from terminal states.
+
+```ts
+import {
+	assertJsonSchemaSafe,
+	forEachRegistered,
+	roundTripFailures,
+	seededRandom,
+	transitionGraphProblems,
+	type Equal,
+	type Expect
+} from 'hanzio/testing'
+
+type _Check = Expect<Equal<1, 1>>
+const next = seededRandom(42)
+assertJsonSchemaSafe(WireSchema, 'WireSchema')
+expect(roundTripFailures(DateCodec, [new Date(0)])).toEqual([])
+forEachRegistered(registry, fixtures, (key, entry, fixture) => {
+	// run contract test per registered kind
+})
+expect(
+	transitionGraphProblems({
+		initial: 'draft',
+		transitions: machine.config.stateTransitions,
+		terminal: ['paid', 'void']
+	})
+).toEqual([])
+```

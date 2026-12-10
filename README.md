@@ -28,7 +28,7 @@ The other optional peers belong to one subpath each: `libphonenumber-js` for
 
 The root export contains only dependency-free, runtime-neutral helpers (array,
 string, promise, cache, state, typedSwitch, date, url, math, color, errors,
-type guards, objects, functions, events and shared types):
+type guards, objects, registries, functions, events and shared types):
 
 ```ts
 import { groupBy, typedSwitch, tryCatch } from 'hanzio'
@@ -1018,7 +1018,37 @@ setAtPath(form, 'contacts.0.email', 'ada@example.com')
 getAtPath(form, 'contacts.0.email')
 ```
 
-`typedFromEntries` is also available.
+`typedFromEntries` and `deepFreeze` (cycle-safe, freezes plain objects and
+arrays including symbol keys while skipping class instances, `Map`/`Set`, typed
+arrays, functions and Zod schemas) are also available.
+
+### Registry
+
+`defineRegistry` checks `entry.key === registryKey` at compile time
+(`KeyedUnder`) and runtime and returns a frozen shallow copy.
+`assertPairedRegistry` checks 1:1 key parity and contract-instance identity
+(`impl.contract === contracts[key]`) for paired registries; combine it with
+`NoExtraKeys` in your own typed 2-arg wrapper.
+
+```ts
+import {
+	assertPairedRegistry,
+	defineRegistry,
+	type NoExtraKeys
+} from 'hanzio'
+
+const contracts = defineRegistry({
+	card: { key: 'card', label: 'Card' },
+	cash: { key: 'cash', label: 'Cash' }
+})
+
+function pairImplementations<
+	const C extends Readonly<Record<string, object>>,
+	const I extends { readonly [K in keyof C]: { readonly contract: C[K] } }
+>(c: C, impls: I & NoExtraKeys<I, C>): Readonly<I> {
+	return assertPairedRegistry(c, impls)
+}
+```
 
 ### Functions and events
 
@@ -1049,8 +1079,11 @@ events.emit('logout')
 
 ### Types
 
-`MaybePromise`, `ValueOf`, `ElementOf`, `NonEmptyArray`, `Simplify` and
-`Nullable`.
+`MaybePromise`, `ValueOf`, `ElementOf`, `NonEmptyArray`, `Simplify`,
+`Nullable` and `DeepReadonly` (treats `unknown`, functions, built-ins, typed
+arrays and Zod schemas as leaves; note that class instances with
+`private`/`protected`/`#` members lose class assignability under mapped
+readonly types even though `deepFreeze` leaves them untouched at runtime).
 
 ```ts
 import type { ElementOf, MaybePromise, ValueOf } from 'hanzio'

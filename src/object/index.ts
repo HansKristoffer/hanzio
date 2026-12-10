@@ -1,3 +1,5 @@
+import type { DeepReadonly } from '../types'
+
 type ObjectKey<T> = (keyof T & string) | `${keyof T & number}`
 
 type ObjectValue<T> = T[keyof T & (string | number)]
@@ -181,4 +183,36 @@ export function setAtPath(object: object, path: Path, value: unknown): void {
 		current = next as Record<PropertyKey, unknown>
 	}
 	current[keys.at(-1)!] = value
+}
+
+function isFreezable(value: unknown): value is object {
+	if (typeof value !== 'object' || value === null) return false
+	if ('_zod' in value) return false
+	const prototype = Object.getPrototypeOf(value)
+	if (Array.isArray(value)) return prototype === Array.prototype
+	return prototype === Object.prototype || prototype === null
+}
+
+function freezeValue(value: unknown, seen: WeakSet<object>): void {
+	if (!isFreezable(value)) return
+	if (seen.has(value)) return
+	seen.add(value)
+	for (const key of Reflect.ownKeys(value)) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, key)
+		if (descriptor && 'value' in descriptor) {
+			freezeValue(descriptor.value, seen)
+		}
+	}
+	Object.freeze(value)
+}
+
+/**
+ * Recursively freezes plain objects (prototype `Object.prototype` or `null`) and arrays,
+ * including symbol keys (`Reflect.ownKeys`), cycle-safe via `WeakSet`. Skips functions,
+ * Zod schemas (`_zod`), and any object with a non-plain prototype (class instances,
+ * `Date`, `RegExp`, `Map`, `Set`, `TypedArray`).
+ */
+export function deepFreeze<T>(value: T): DeepReadonly<T> {
+	freezeValue(value, new WeakSet())
+	return value as DeepReadonly<T>
 }
