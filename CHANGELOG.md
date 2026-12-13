@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.2.0](https://github.com/HansKristoffer/hanzio/compare/v6.1.0...v6.2.0) (2026-12-13)
+
+
+### Features
+
+* add engine registry, zod union/versioned, mutation and testing helpers ([#55](https://github.com/HansKristoffer/hanzio/issues/55)) ([d780d61](https://github.com/HansKristoffer/hanzio/commit/d780d61368c0cbb69b7139269401d8e974d7a535))
+* **registry:** preserve exact entry types when looking up definitions by key ([#56](https://github.com/HansKristoffer/hanzio/issues/56)) ([8ec0e18](https://github.com/HansKristoffer/hanzio/commit/8ec0e1895518b5e628c73ba9d604dbf239ea9d48))
+
 ## [6.1.0](https://github.com/HansKristoffer/hanzio/compare/v6.0.0...v6.1.0) (2026-12-07)
 
 
