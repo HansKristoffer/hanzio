@@ -10,6 +10,57 @@ export type KeyedUnder<E> = {
 		: unknown
 }
 
+type KeyedEntry = { readonly key: string }
+
+// A slot with key 'a' | 'b' guarantees neither key. A string or template
+// index signature also permits an empty record.
+type SingleKey<K extends string, All = K> = K extends unknown
+	? [All] extends [K]
+		? Record<never, never> extends Record<K, unknown>
+			? never
+			: K
+		: never
+	: never
+
+// Only fixed tuple positions guarantee an entry, even with a spread tail.
+type RegisteredKey<E extends readonly KeyedEntry[]> = {
+	[I in keyof E & `${number}`]: SingleKey<E[I]['key']>
+}[keyof E & `${number}`]
+
+export type RegistryIndex<E extends readonly KeyedEntry[]> = {
+	readonly keys: { readonly [I in keyof E]: E[I]['key'] }
+	readonly get: {
+		<K extends RegisteredKey<E>>(
+			key: K
+		): Extract<E[number], { readonly key: K }>
+		(key: string): E[number] | undefined
+	}
+}
+
+/**
+ * Index ordered definitions by their unique string keys. A known tuple key
+ * selects its exact entry. Open lookups can miss, including on dynamic lists.
+ */
+export function indexRegistry<const E extends readonly KeyedEntry[]>(
+	entries: E
+): RegistryIndex<E>
+export function indexRegistry(entries: readonly KeyedEntry[]) {
+	const byKey = new Map<string, KeyedEntry>()
+	for (const entry of entries) {
+		const key = entry?.key
+		if (typeof key !== 'string') {
+			throw new TypeError(`Expected a string registry key, got ${String(key)}`)
+		}
+		if (byKey.has(key)) throw new Error(`Duplicate registry key "${key}"`)
+		byKey.set(key, entry)
+	}
+
+	return Object.freeze({
+		keys: Object.freeze([...byKey.keys()]),
+		get: (key: string) => byKey.get(key)
+	})
+}
+
 /**
  * Freezes a shallow copy of a keyed registry after checking `entry.key === registryKey`
  * at compile time (`KeyedUnder`) and runtime.

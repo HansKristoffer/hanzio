@@ -1024,11 +1024,32 @@ arrays, functions and Zod schemas) are also available.
 
 ### Registry
 
-`defineRegistry` checks `entry.key === registryKey` at compile time
-(`KeyedUnder`) and runtime and returns a frozen shallow copy.
-`assertPairedRegistry` checks 1:1 key parity and contract-instance identity
-(`impl.contract === contracts[key]`) for paired registries; combine it with
-`NoExtraKeys` in your own typed 2-arg wrapper.
+When features contribute lists of definitions, `indexRegistry` preserves their
+order and rejects duplicate keys. Pass a literal list or a tuple (`as const`)
+for exact lookup. A dynamic array or an unverified string can miss.
+
+```ts
+import { indexRegistry } from 'hanzio'
+
+const reports = indexRegistry([
+	{ key: 'total', resolve: (days: number) => days * 2 },
+	{ key: 'rows', resolve: (region: string) => [{ region }] }
+])
+
+type ReportKey = (typeof reports.keys)[number] // 'total' | 'rows'
+reports.get('total').resolve(7) // number
+reports.get('rows').resolve('eu') // { region: string }[]
+const lookup = (key: string) => reports.get(key) // either entry or undefined
+```
+
+The index snapshots membership and freezes `keys`. It keeps the original
+entries by reference, so keep their keys stable. Use `keyBy` when later rows
+should replace earlier ones.
+
+For an object, `defineRegistry` checks `entry.key === registryKey` at compile
+time (`KeyedUnder`) and runtime and returns a frozen shallow copy.
+When contracts and implementations live separately, type the callbacks per
+key. `assertPairedRegistry` checks key parity and contract identity at runtime.
 
 ```ts
 import {
@@ -1038,16 +1059,22 @@ import {
 } from 'hanzio'
 
 const contracts = defineRegistry({
-	card: { key: 'card', label: 'Card' },
-	cash: { key: 'cash', label: 'Cash' }
+	card: { key: 'card', rate: 0.015 },
+	cash: { key: 'cash', rate: 0 }
 })
 
-function pairImplementations<
-	const C extends Readonly<Record<string, object>>,
-	const I extends { readonly [K in keyof C]: { readonly contract: C[K] } }
->(c: C, impls: I & NoExtraKeys<I, C>): Readonly<I> {
-	return assertPairedRegistry(c, impls)
+type Contracts = typeof contracts
+type Fees = {
+	[K in keyof Contracts]: { contract: Contracts[K], fee: (cents: number) => number }
 }
+function bindFees<const T extends Fees>(impls: T & NoExtraKeys<T, Contracts>) {
+	return assertPairedRegistry(contracts, impls)
+}
+
+const fees = bindFees({
+	card: { contract: contracts.card, fee: cents => Math.round(cents * contracts.card.rate) },
+	cash: { contract: contracts.cash, fee: () => 0 }
+})
 ```
 
 ### Functions and events
