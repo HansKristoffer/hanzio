@@ -1,10 +1,97 @@
 import { describe, expect, test } from 'bun:test'
+import type { Equal, Expect } from '../testing'
 import {
 	assertPairedRegistry,
 	defineRegistry,
+	indexRegistry,
 	type KeyedUnder,
 	type NoExtraKeys
 } from '.'
+
+describe('indexRegistry', () => {
+	test('a fixed key selects its own parameters and result across feature lists', async () => {
+		const totals = [
+			{ key: 'sales.total', resolve: async (days: number) => days * 2 }
+		] as const
+		const { keys, get } = indexRegistry([
+			...totals,
+			{ key: 'sales.rows', resolve: async (region: string) => [{ region }] }
+		])
+		const ordered: readonly ['sales.total', 'sales.rows'] = keys
+		expect(ordered).toEqual(['sales.total', 'sales.rows'])
+		expect(get('sales.total')).toBe(totals[0])
+		const total: number = await get('sales.total').resolve(3)
+		const rows: { region: string }[] = await get('sales.rows').resolve('eu')
+		expect(total).toBe(6)
+		expect(rows).toEqual([{ region: 'eu' }])
+
+		const _typeCheck = (key: string, known: (typeof keys)[number]) => {
+			const entry = get(known)
+			type _Both = Expect<Equal<typeof entry.key, typeof known>>
+			get('sales.rows').resolve('eu')
+			// @ts-expect-error a row query takes a region
+			get('sales.rows').resolve(3)
+			get(key)?.key
+			// @ts-expect-error a caller-supplied key might not exist
+			get(key).key
+		}
+	})
+
+	test('rejects duplicate keys and handles prototype names as ordinary strings', () => {
+		expect(() => indexRegistry([{ key: 'wait' }, { key: 'wait' }])).toThrow(
+			'Duplicate registry key "wait"'
+		)
+		const registry = indexRegistry([{ key: '__proto__', label: 'Prototype' }])
+		expect(registry.get('__proto__').label).toBe('Prototype')
+		expect(registry.get('constructor')).toBeUndefined()
+		expect(registry.get('toString')).toBeUndefined()
+		expect(indexRegistry([]).get('unknown')).toBeUndefined()
+		expect(() => indexRegistry([{ key: 42 as unknown as string }])).toThrow(
+			'42'
+		)
+	})
+
+	test('snapshots membership and preserves the entries themselves', () => {
+		const entries = [{ key: '10' }, { key: '2' }]
+		const registry = indexRegistry(entries)
+		const removed = entries.pop()
+		expect(registry.keys).toEqual(['10', '2'])
+		expect(Object.isFrozen(registry.keys)).toBe(true)
+		expect(Object.isFrozen(registry)).toBe(true)
+		expect(registry.get('2')).toBe(removed)
+		const _typeCheck = (get: typeof registry.get) => {
+			// @ts-expect-error the index is frozen
+			registry.get = get
+			// @ts-expect-error its ordered keys are frozen too
+			registry.keys.push('3')
+		}
+	})
+
+	test('only a fixed position with a single key guarantees a match', () => {
+		const _typeCheck = (
+			rows: readonly { key: 'wait' }[],
+			choice: 'wait' | 'branch',
+			pattern: `task.${string}`,
+			variants: readonly [{ key: 'a' }] | readonly [{ key: 'b' }]
+		) => {
+			const actions = indexRegistry([{ key: 'stop' }, ...rows])
+			const _stop: 'stop' = actions.get('stop').key
+			// @ts-expect-error the spread can be empty
+			actions.get('wait').key
+			// @ts-expect-error an array element type cannot prove membership
+			indexRegistry(rows).get('wait').key
+			// @ts-expect-error one entry may be either key
+			indexRegistry([{ key: choice }]).get('branch').key
+			// @ts-expect-error a template key may be a different string
+			indexRegistry([{ key: pattern }]).get('task.start').key
+			// @ts-expect-error the selected tuple may not contain a
+			indexRegistry(variants).get('a').key
+			// @ts-expect-error entries need string keys
+			indexRegistry([{ key: 42 }])
+		}
+		expect(indexRegistry([{ key: 'stop' }]).get('wait')).toBeUndefined()
+	})
+})
 
 describe('defineRegistry', () => {
 	test('freezes a shallow copy and preserves literal key types', () => {
@@ -22,7 +109,7 @@ describe('defineRegistry', () => {
 		expect(registry.plain.label).toBe('No key field')
 
 		// Mutating the input does not affect the returned shallow copy.
-		;(mutableInput as Record<string, unknown>).extra = { key: 'extra' }
+		Object.assign(mutableInput, { extra: { key: 'extra' } })
 		expect('extra' in registry).toBe(false)
 
 		const cardKey: 'card' = registry.card.key

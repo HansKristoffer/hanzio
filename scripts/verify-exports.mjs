@@ -35,6 +35,7 @@ const expectedExports = {
 		'sum',
 		'typedKeysNonEmpty',
 		'defineRegistry',
+		'indexRegistry',
 		'assertPairedRegistry',
 		'deepFreeze'
 	],
