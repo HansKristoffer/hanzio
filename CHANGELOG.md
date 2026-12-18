@@ -1,5 +1,16 @@
 # Changelog
 
+## [7.0.0](https://github.com/HansKristoffer/hanzio/compare/v6.2.0...v7.0.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **api-wrapper:** add client.with, useAttempt and typed error schemas ([#58](https://github.com/HansKristoffer/hanzio/issues/58))
+
+### Features
+
+* **api-wrapper:** add client.with, useAttempt and typed error schemas ([#58](https://github.com/HansKristoffer/hanzio/issues/58)) ([76ef5d8](https://github.com/HansKristoffer/hanzio/commit/76ef5d833d32882cf222369db7a0297d6d8f4d04))
+
 ## [6.2.0](https://github.com/HansKristoffer/hanzio/compare/v6.1.0...v6.2.0) (2026-12-13)
 
 
