@@ -82,7 +82,7 @@ await exampleApi.usersGet({ reqParams: { userId: 'u1' } })
 When a schema has required fields for `reqParams`, `reqBody`, `reqQuery`, or
 `reqHeaders` (or the path has `:params`), the corresponding input field is
 **required at the type level**. Endpoint and action names can't be `request`,
-`cache` or `safe`; the client reserves them.
+`cache`, `safe` or `with`; the client reserves them.
 
 ### Handling Errors Without try/catch
 
@@ -162,7 +162,8 @@ Every `RequestInput` accepts these extra options:
 | Option | Description |
 | --- | --- |
 | `signal` | `AbortSignal` to cancel the request from the caller. |
-| `timeoutMs` | Override the client-level timeout for this call. |
+| `timeoutMs` | Override the per-attempt timeout for this call. |
+| `totalTimeoutMs` | Override the cumulative deadline across all attempts, retry waits, and middleware waits. |
 | `retries` | Override the retry count for this call. |
 | `fetch` | Override the fetch implementation for this call. |
 | `meta` | Arbitrary metadata forwarded to hooks and error context. |
@@ -205,14 +206,19 @@ accepts:
 | `baseApiUrls` | Named base URLs for multi-host APIs. Keys are checked against `defaultBaseApiUrl` and each endpoint's `baseApiUrl`. |
 | `defaultBaseApiUrl` | Key in `baseApiUrls` to use when an endpoint doesn't specify one. |
 | `defaultHeaders` | Static headers, or a (sync or async) function `({ signal, meta }) => headers` resolved on every request, e.g. `() => ({ Authorization: \`Bearer ${getSecret('TOKEN')}\` })`. |
+| `meta` | Default metadata shallow-merged into every call's `meta`. |
 | `responseFormat` | Default response reading mode: `'auto'` (default), `'json'`, `'text'`, `'blob'`, or `'arrayBuffer'`. Endpoints can override it. |
-| `timeoutMs` | Default per-request timeout (uses `AbortController`). Applied **per attempt** and covers the response body, so a server that sends headers and then stalls times out too. Each retry gets its own timeout window, not a cumulative budget across retries. |
+| `timeoutMs` | Default per-attempt timeout (uses `AbortController`). Covers the response body, so a server that sends headers and then stalls times out too. |
+| `totalTimeoutMs` | Cumulative deadline across all attempts, retry sleeps, `defaultHeaders`, and middleware waits. Aborts in-flight work with `RequestTimeoutError`, and skips a retry immediately (surfacing the last error) if the next retry delay would outlast the remaining budget. |
 | `retries` | Default retry count (default `3`). POST and PATCH are retried only on `429` unless the endpoint sets `idempotent: true`: a POST that timed out after the server did the work would otherwise be sent twice. |
-| `retryDelayMs` | Delay between retries. `number \| (attempt) => number`, where `attempt` is `0` before the first retry. Default: exponential backoff with full jitter, a random delay in `[0, 300 * 2^attempt]` ms, capped at `maxRetryDelayMs`. |
+| `retryDelayMs` | Delay between retries. `number \| (attempt, ctx) => number`, where `attempt` is `0` before the first retry and `ctx` is `RetryContext` (including `response` and `error` for headers like `X-RateLimit-Reset`). Default: exponential backoff with full jitter, a random delay in `[0, 300 * 2^attempt]` ms, capped at `maxRetryDelayMs`. |
 | `maxRetryDelayMs` | Upper bound on retry delay (default `30000`). Caps the default backoff, `retryDelayMs`, and `Retry-After` headers on `429`/`503` responses. |
 | `shouldRetry` | `(ctx) => boolean` to override the default retry policy, including the POST/PATCH rule. `ctx.idempotent` is the endpoint's flag, else `false` for POST and PATCH. |
 | `fetch` | Custom fetch implementation, typed as `FetchLike` (`(input, init?) => Promise<Response>`), so plain functions work without Bun's `preconnect`. |
 | `use` | Middleware around each whole request (see [Middleware](#middleware)). |
+| `useAttempt` | Middleware around each individual HTTP attempt, inside the retry loop (see [Per-Attempt Middleware](#per-attempt-middleware)). |
+| `errorSchema` | Default Zod schema for HTTP error responses across endpoints (populates `HttpResponseError.parsedBody`; non-matching bodies degrade to `undefined`). |
+| `errorSchemas` | Status-keyed Zod schemas (`{ 401: AuthError, ... }`) for HTTP error responses across endpoints; overridden per status by endpoint `errorSchemas`. |
 | `unwrapResponse` | `(data, ctx) => unknown` run **before** `resFormatter` and `resSchema`. Unwraps shared envelopes (`{ success, result, errors }`) and turns throws into `ApiResponseError` before schema validation runs. Endpoints can replace it or set `false` to skip it. |
 | `checkResponse` | `(data, ctx) => void` run **after** `resSchema` validation on every attempt. Throw to reject a response that is an error in disguise (see [Envelopes and Rejecting 200 Responses](#envelopes-and-rejecting-200-responses)). Endpoints can replace or skip it. |
 | `logger` | `Pick<Console, 'debug' \| 'error'>`. Each failed request is logged once with a categorized summary (see [Debugging Failed Requests](#debugging-failed-requests)). |
@@ -230,15 +236,41 @@ wait, so its connection is released. `Retry-After` headers on `429`/`503` are
 respected up to `maxRetryDelayMs`. Aborting the caller's `signal` while waiting
 between retries throws `RequestAbortedError` immediately.
 
+### Scoped & Derived Clients (`client.with`)
+
+Derive a lightweight client from an existing one without rebuilding endpoints
+or actions — for per-tenant auth/hosts, per-request `signal`/`meta`, or test
+overrides (`fetch`, `retryDelayMs: 0`):
+
+```ts
+const tenantApi = shopApi.with({
+	baseUrl: tenant.apiUrl,
+	defaultHeaders: { Authorization: `Bearer ${tenant.token}` },
+	meta: { tenantId: tenant.id },
+	shareCache: false
+})
+
+// In tests, reuse the real client with a mock transport:
+const testApi = exampleApi.with({ fetch: mockFetch, retryDelayMs: 0 })
+```
+
+`defaultHeaders` layer case-insensitively on top of the parent, `meta` merges
+shallowly, `signal` combines via `anySignal`, `use`/`useAttempt` append inside
+the parent's middleware, and `baseApiUrls` shallow-merges. `cache` is shared by
+default (so per-request `api.with({ signal, meta })` keeps cached entries warm);
+pass `shareCache: false` for a fresh cache.
+
 ### Middleware
 
 `use` takes middleware that wraps one logical request: `onRequest`, every
 retry attempt, validation and `checkResponse`. They run in array order (the
 first is outermost), see the final `ApiWrapperResponse` (`httpStatus`,
-`retryCount`, sizes, timing), and see thrown errors after redaction and
-`onError`. Input validation and config errors (unknown endpoint, missing path
-parameter) are thrown before middleware runs. Middleware applies to endpoint
-calls made inside actions too.
+`retryCount`, sizes, timing), and see redacted `ApiError`s **before** `onError`
+and `logger.error` run. A middleware that recovers from an error (for example,
+refreshing a token on 401 and calling `next()` again) suppresses false error
+reports; if an `ApiError` escapes the outermost middleware, `onError` and
+`logger.error` fire once. Input validation and config errors are thrown before
+middleware runs. Middleware applies to endpoint calls made inside actions too.
 
 ```ts
 import type { ApiMiddleware } from 'hanzio/api-wrapper'
@@ -255,9 +287,26 @@ const timing: ApiMiddleware = async (ctx, next) => {
 const api = createApiClient({ name: 'stream', use: [timing], ...config })
 ```
 
-`ctx` is `{ client?, endpoint, path?, method, url, headers, body?, rawResponse?, meta? }`, where
-`endpoint` is the endpoint key, `path` is the path template when static, and `client` is the client's `name`. Mutating
-`ctx.headers` before calling `next()` adds headers to the outgoing request.
+`ctx` is `{ client?, endpoint, path?, method, url, headers, body?, rawResponse?, signal?, meta? }`, where
+`endpoint` is the endpoint key, `path` is the path template when static, `signal` is the effective abort signal (caller signal, scoped signal, and `totalTimeoutMs`), and `client` is the client's `name`. Mutating or replacing `ctx.headers` before calling `next()` updates the outgoing request.
+
+### Per-Attempt Middleware
+
+`useAttempt` wraps each individual HTTP attempt around `fetch`, inside the retry
+loop. Because it completes before retry backoff sleeps and receives the
+attempt's combined `signal`, it fits per-attempt rate limiting (such as `PQueue`
+from `hanzio/p-queue`), circuit breakers, and per-attempt request signing:
+
+```ts
+import PQueue from 'hanzio/p-queue'
+
+const queue = new PQueue({ concurrency: 4, intervalCap: 10, interval: 1000 })
+
+const api = createApiClient({
+	...config,
+	useAttempt: [(ctx, next) => queue.add(() => next(), { signal: ctx.signal })]
+})
+```
 
 ### OpenTelemetry
 
@@ -602,7 +651,7 @@ type ApiErrorContext = {
 
 | Class | Thrown when |
 | --- | --- |
-| `HttpResponseError` | Response status >= 400. Exposes `status`, `body`, `bodyJson` (auto-parsed), `parseBody(schema)` (typed, non-throwing), `responseHeaders`, `contentType`, `requestId`. |
+| `HttpResponseError` | Response status >= 400. Exposes `status`, `body`, `bodyJson` (auto-parsed), `parsedBody` (validated against matching `errorSchemas[status]` / `errorSchema`), `parseBody(schema)` (typed, non-throwing), `responseHeaders`, `contentType`, `requestId`. |
 | `ResponseValidationError` | Response failed `resSchema`, wasn't valid JSON (`invalidJson`), or `resFormatter` threw (`formatterFailed`). Exposes `issues: FormattedZodIssue[]`, `rawResponse`, `status`, `contentType`, `responseHeaders`, `requestId`. |
 | `RequestValidationError` | Caller-supplied `reqBody`/`reqQuery`/`reqParams`/`reqHeaders` failed schema validation. Exposes `target`, `issues`, `rawInput`. |
 | `RequestTimeoutError` | Internal `timeoutMs` exceeded. Exposes `timeoutMs`. |
@@ -656,6 +705,35 @@ try {
 			// issue.valuePreview, issue.code, issue.message, issue.extra
 		}
 	}
+}
+```
+
+### Typed Error Schemas
+
+Declare a client-wide `errorSchema` (for API error envelopes like RFC 7807 or
+Stripe) and/or status-keyed `errorSchemas` on the client or endpoint.
+`HttpResponseError.parsedBody` is populated automatically, and
+`isHttpResponseError(err, status)` narrows both `status` and `parsedBody`. If a
+response doesn't match the schema (such as an HTML `502` from a gateway),
+`parsedBody` degrades to `undefined` without replacing `HttpResponseError`.
+
+```ts
+const createOrder = defineEndpoint({
+	method: 'POST',
+	path: '/orders',
+	resSchema: z.object({ id: z.string() }),
+	errorSchemas: {
+		409: z.object({ existingId: z.string() }),
+		422: z.object({ fields: z.record(z.string(), z.string()) })
+	}
+})
+
+const result = await api.safe.createOrder()
+if (!result.ok) {
+	if (isHttpResponseError(result.error, 409)) {
+		return result.error.parsedBody?.existingId // string | undefined
+	}
+	throw result.error
 }
 ```
 
@@ -763,8 +841,8 @@ defineAction({
 | Field | Description |
 | --- | --- |
 | `input` | The caller input: parsed by the `input` schema, or typed via the generic on `defineAction`. |
-| `api` | The client's typed endpoints (compose shared logic as regular helper functions when multiple actions need it). Calls inside the handler benefit from the same hooks/retries/errors as direct calls. |
-| `signal` | Caller's `AbortSignal`. Forward it into inner `api.endpoint({ signal })` calls to make cancellation work. |
+| `api` | The client's typed endpoints, automatically scoped with the action's `signal` and `meta` so inner calls inherit cancellation and metadata without manual threading. Calls inside the handler benefit from the same hooks/retries/errors as direct calls. |
+| `signal` | Caller's (and scoped client's) `AbortSignal`. Inner `api.*` calls inherit it automatically; pass it into non-client async work. |
 | `meta` | Arbitrary metadata passed by the caller. |
 | `logger` | Same logger as the client. |
 | `cache` | A shared cache (see below). |
@@ -850,8 +928,11 @@ of them. It needs `node:crypto` (Bun, Node, Deno, or Workers with
 `nodejs_compat`), so it is not part of `hanzio/api-wrapper`.
 
 ```ts
-import { createApiClient, defaultShouldRetry } from 'hanzio/api-wrapper'
-import { ConnectionAuthCache } from 'hanzio/api-wrapper/connection-auth'
+import { createApiClient } from 'hanzio/api-wrapper'
+import {
+	ConnectionAuthCache,
+	connectionAuthMiddleware
+} from 'hanzio/api-wrapper/connection-auth'
 
 const authCache = new ConnectionAuthCache() // keeps at most 1,000 connections
 
@@ -866,26 +947,16 @@ export function createShopClient(connection: { id: string; apiKey: string; secre
 	return createApiClient({
 		name: 'shop',
 		baseUrl: 'https://shop.example.com',
-		defaultHeaders: async ({ signal }) => ({
-			Authorization: `Bearer ${(await auth.get({ signal })).token}`
-		}),
-		shouldRetry: (ctx) =>
-			(ctx.response?.status === 401 && ctx.retryCount === 0) ||
-			defaultShouldRetry(ctx),
-		onRetry: async (ctx) => {
-			if (ctx.response?.status !== 401) return
-			const refused = ctx.headers.Authorization?.replace(/^Bearer /i, '')
-			if (refused) auth.reject(refused)
-			const fresh = await auth.get({ signal: ctx.signal })
-			return {
-				headers: { ...ctx.headers, Authorization: `Bearer ${fresh.token}` },
-				delayMs: 0
-			}
-		},
+		use: [connectionAuthMiddleware(auth)],
 		endpoints
 	})
 }
 ```
+
+`connectionAuthMiddleware(auth, { header?, format?, refreshOnStatus? })`
+attaches the token before each request and, on a 401, rejects that exact token
+generation, fetches a fresh token, and retries once without triggering false
+`onError` / `logger.error` reports when the retry succeeds.
 
 - Concurrent callers share one exchange, and aborting one caller's wait leaves
   it running for the others.
@@ -916,7 +987,10 @@ runs these races against your client.
 | `baseApiUrl` | No | Key in `baseApiUrls` for a non-default base URL (checked at compile time and client creation time). |
 | `defaultHeaders` | No | Endpoint-specific headers. |
 | `timeoutMs` | No | Per-endpoint timeout override in ms (overridden by per-call `timeoutMs`). |
+| `totalTimeoutMs` | No | Per-endpoint cumulative deadline across all attempts and retry waits (overridden by per-call `totalTimeoutMs`). |
 | `retries` | No | Per-endpoint retry count override (overridden by per-call `retries`). |
+| `errorSchema` | No | Replaces the client's `errorSchema` for this endpoint; `false` skips it. |
+| `errorSchemas` | No | Status-keyed Zod schemas for HTTP error responses (`{ 409: ..., 422: ... }`). |
 | `idempotent` | No | Set `true` on POST/PATCH endpoints safe to retry on 5xx/timeouts. |
 | `unwrapResponse` | No | Replaces the client's `unwrapResponse` (before `resFormatter`/`resSchema`); `false` skips it. |
 | `resFormatter` | No | `(data, headers) => …` transforms the response before validation (sync or async). `headers` is keyed by lowercase name. |

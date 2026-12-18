@@ -5,12 +5,14 @@ import {
 	type ApiClientError,
 	type ApiEndpoint,
 	type ApiError,
+	classifyApiWrite,
 	createApiClient,
 	defineEndpoint,
 	type EndpointRequest,
 	type EndpointResponse,
 	type InferRequest,
 	type InferResponse,
+	isHttpResponseError,
 	type PathParamNames,
 	RequestValidationError
 } from '.'
@@ -218,13 +220,19 @@ describe('action input schemas', () => {
 })
 
 describe('client names', () => {
-	test('endpoints named request, cache or safe are rejected', () => {
+	test('endpoints named request, cache, safe or with are rejected', () => {
 		expect(() =>
 			createApiClient({
 				baseApiUrls: { default: 'https://api.test' },
 				endpoints: { safe: byId }
 			})
 		).toThrow('reserved by the client: safe')
+		expect(() =>
+			createApiClient({
+				baseApiUrls: { default: 'https://api.test' },
+				endpoints: { with: byId }
+			})
+		).toThrow('reserved by the client: with')
 	})
 })
 
@@ -247,7 +255,10 @@ describe('strict client typing & ergonomics', () => {
 		})
 
 		assertType<
-			Equal<keyof typeof api, 'request' | 'cache' | 'safe' | 'byId' | 'list'>
+			Equal<
+				keyof typeof api,
+				'request' | 'cache' | 'safe' | 'with' | 'byId' | 'list'
+			>
 		>()
 
 		const _typeCheck = () => {
@@ -263,9 +274,11 @@ describe('strict client typing & ergonomics', () => {
 			void api.request('byId', {})
 			// @ts-expect-error reserved client keys are rejected by InferResponse
 			type _Bad1 = InferResponse<typeof api, 'safe'>
+			// @ts-expect-error reserved client keys are rejected by InferResponse
+			type _Bad1b = InferResponse<typeof api, 'with'>
 			// @ts-expect-error unknown keys are rejected by InferRequest
 			type _Bad2 = InferRequest<typeof api, 'doesNotExist'>
-			void (null as unknown as [_Bad1, _Bad2])
+			void (null as unknown as [_Bad1, _Bad1b, _Bad2])
 		}
 		expect(_typeCheck).toBeInstanceOf(Function)
 
@@ -548,6 +561,125 @@ describe('strict client typing & ergonomics', () => {
 			})
 			// @ts-expect-error static paths without :params do not accept reqParams
 			void api.list({ reqParams: { id: '1' } })
+		}
+		expect(_typeCheck).toBeInstanceOf(Function)
+	})
+
+	test('typed errorSchema and errorSchemas narrow parsedBody via api.safe and isHttpResponseError', async () => {
+		const DefaultError = z.object({ message: z.string() })
+		const ConflictError = z.object({ existingId: z.string() })
+		const ValidationError = z.object({ fields: z.array(z.string()) })
+
+		const createUser = defineEndpoint({
+			method: 'POST',
+			path: '/users',
+			resSchema: z.object({ id: z.string() }),
+			errorSchemas: {
+				409: ConflictError,
+				422: ValidationError
+			}
+		})
+		const plain = defineEndpoint({
+			method: 'GET',
+			path: '/plain',
+			resSchema: z.object({ ok: z.boolean() }),
+			errorSchema: false
+		})
+
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			errorSchema: DefaultError,
+			endpoints: { createUser, plain },
+			fetch: createMockFetch([
+				jsonResponse({ existingId: 'u_9' }, { status: 409 }),
+				jsonResponse({ message: 'bad gateway' }, { status: 502 })
+			])
+		})
+
+		// Derived clients preserve exact error schema typing.
+		const scoped = api.with({ meta: { traceId: 't1' } })
+		const general: AnyApiClient = scoped
+		expect(typeof general.with).toBe('function')
+
+		const res1 = await scoped.safe.createUser()
+		expect(res1.ok).toBe(false)
+		if (!res1.ok) {
+			if (isHttpResponseError(res1.error, 409)) {
+				assertType<Equal<typeof res1.error.status, 409>>()
+				assertType<
+					Equal<
+						typeof res1.error.parsedBody,
+						{ existingId: string } | undefined
+					>
+				>()
+				expect(res1.error.parsedBody?.existingId).toBe('u_9')
+			} else {
+				throw new Error('expected 409')
+			}
+		}
+
+		const res2 = await scoped.safe.createUser()
+		expect(res2.ok).toBe(false)
+		if (!res2.ok) {
+			if (isHttpResponseError(res2.error, 502)) {
+				assertType<
+					Equal<typeof res2.error.parsedBody, { message: string } | undefined>
+				>()
+				expect(res2.error.parsedBody?.message).toBe('bad gateway')
+			} else {
+				throw new Error('expected 502')
+			}
+		}
+
+		const _typeCheck = async () => {
+			const r = await api.safe.createUser()
+			if (!r.ok) {
+				if (isHttpResponseError(r.error, [409, 422])) {
+					assertType<
+						Equal<
+							typeof r.error.parsedBody,
+							{ existingId: string } | { fields: string[] } | undefined
+						>
+					>()
+				}
+				if (isHttpResponseError(r.error)) {
+					assertType<
+						Equal<
+							typeof r.error.parsedBody,
+							| { existingId: string }
+							| { fields: string[] }
+							| { message: string }
+							| undefined
+						>
+					>()
+				}
+			}
+
+			// Endpoint without client errorSchema narrows unlisted statuses to undefined
+			const endpointOnly = createApiClient({
+				baseUrl: 'https://api.test',
+				endpoints: { createUser }
+			})
+			const rOnly = await endpointOnly.safe.createUser()
+			if (!rOnly.ok && isHttpResponseError(rOnly.error, 404)) {
+				assertType<Equal<typeof rOnly.error.parsedBody, undefined>>()
+			}
+
+			// Opt-out endpoint falls back to unknown parsedBody
+			const rPlain = await api.safe.plain()
+			if (!rPlain.ok && isHttpResponseError(rPlain.error, 400)) {
+				assertType<Equal<typeof rPlain.error.parsedBody, unknown>>()
+			}
+
+			// Assignable to classifyApiWrite
+			void classifyApiWrite({
+				send: (options) => api.safe.createUser(options),
+				classifyResponse: (res) => ({
+					classification: 'applied',
+					value: res.data
+				})
+			})
 		}
 		expect(_typeCheck).toBeInstanceOf(Function)
 	})

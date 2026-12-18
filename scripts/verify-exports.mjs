@@ -61,7 +61,10 @@ const expectedExports = {
 		'inferZodSchemaFromSamples',
 		'inspectMiddleware'
 	],
-	'hanzio/api-wrapper/connection-auth': ['ConnectionAuthCache'],
+	'hanzio/api-wrapper/connection-auth': [
+		'ConnectionAuthCache',
+		'connectionAuthMiddleware'
+	],
 	'hanzio/jwt': ['jwtSign', 'jwtVerify', 'jwtDecodePayload'],
 	'hanzio/sitemap': ['getDomainSitemap'],
 	'hanzio/p-queue': ['default', 'PQueue'],

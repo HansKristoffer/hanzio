@@ -1,6 +1,11 @@
 import type { z } from 'zod'
 import type { Result } from '../promise'
-import type { ApiClientError, ApiError } from './errors'
+import type {
+	ApiClientError,
+	ApiError,
+	HttpErrorSchemaMap,
+	HttpResponseError
+} from './errors'
 import type {
 	ApiErrorContext,
 	BaseApiUrl,
@@ -11,6 +16,48 @@ import type {
 	RequestMeta,
 	ResponseFormat
 } from './shared'
+
+export type ErrorSchemas = Readonly<Record<number, z.ZodType>>
+
+type ParsedErrorSchemas<TSchemas> = TSchemas extends ErrorSchemas
+	? { readonly [K in keyof TSchemas & number]: z.output<TSchemas[K]> }
+	: Record<never, never>
+
+type MergeErrorSchemaMaps<TClientMap, TEndpointMap> = {
+	readonly [K in
+		| (keyof TClientMap & number)
+		| (keyof TEndpointMap & number)]: K extends keyof TEndpointMap
+		? TEndpointMap[K]
+		: K extends keyof TClientMap
+			? TClientMap[K]
+			: never
+}
+
+type HasErrorSchemaMap<TMap> = [keyof TMap & number] extends [never]
+	? false
+	: true
+
+export type EndpointHttpError<
+	TEndpoint extends ApiEndpoint,
+	TClientSchemas extends ErrorSchemas | undefined = undefined,
+	TClientSchema extends z.ZodType | undefined = undefined
+> =
+	MergeErrorSchemaMaps<
+		ParsedErrorSchemas<TClientSchemas>,
+		ParsedErrorSchemas<TEndpoint['errorSchemas']>
+	> extends infer TMap extends HttpErrorSchemaMap
+		? TEndpoint['errorSchema'] extends false
+			? HasErrorSchemaMap<TMap> extends true
+				? HttpResponseError<TMap, never>
+				: HttpResponseError
+			: TEndpoint['errorSchema'] extends z.ZodType
+				? HttpResponseError<TMap, z.output<TEndpoint['errorSchema']>>
+				: TClientSchema extends z.ZodType
+					? HttpResponseError<TMap, z.output<TClientSchema>>
+					: HasErrorSchemaMap<TMap> extends true
+						? HttpResponseError<TMap, never>
+						: HttpResponseError
+		: HttpResponseError
 
 export type UnwrapResponseContext = {
 	endpoint: string
@@ -49,8 +96,20 @@ export interface ApiEndpoint<
 	defaultHeaders?: Record<string, string>
 	/** Per-endpoint timeout override in ms (overridden by per-call `timeoutMs`). */
 	timeoutMs?: number
+	/** Per-endpoint cumulative deadline across all attempts and retry waits (overridden by per-call `totalTimeoutMs`). */
+	totalTimeoutMs?: number
 	/** Per-endpoint retry count override (overridden by per-call `retries`). */
 	retries?: number
+	/**
+	 * Replaces the client's `errorSchema` for this endpoint; `false` skips it.
+	 * Non-matching HTTP error bodies degrade gracefully (`parsedBody` is `undefined`).
+	 */
+	errorSchema?: z.ZodType | false
+	/**
+	 * Status-keyed Zod schemas for HTTP error responses (e.g. `{ 409: ConflictSchema }`).
+	 * Overrides client-level `errorSchemas` / `errorSchema` for matching statuses.
+	 */
+	errorSchemas?: ErrorSchemas
 	/**
 	 * Replaces the client's `unwrapResponse` for this endpoint; `false` skips it.
 	 * Runs before `resFormatter` and `resSchema`.
@@ -350,6 +409,7 @@ type CommonRequestOptions = {
 	url?: string
 	signal?: AbortSignal
 	timeoutMs?: number
+	totalTimeoutMs?: number
 	retries?: number
 	fetch?: FetchLike
 	meta?: RequestMeta
@@ -374,7 +434,9 @@ type RequestArgs<TEndpoint extends ApiEndpoint> =
 
 export type ApiClient<
 	T extends Record<string, ApiEndpoint>,
-	A extends Record<string, ApiAction> = Record<never, never>
+	A extends Record<string, ApiAction> = Record<never, never>,
+	TErrorSchemas extends ErrorSchemas | undefined = undefined,
+	TErrorSchema extends z.ZodType | undefined = undefined
 > = {
 	request: [keyof A] extends [never]
 		? <K extends keyof T>(
@@ -393,15 +455,25 @@ export type ApiClient<
 			}
 	cache: ActionCache
 	/**
+	 * Derives a lightweight scoped client over the same endpoints and actions,
+	 * merging `defaultHeaders`, `meta`, `signal`, `use`, `useAttempt`, and `baseApiUrls`.
+	 */
+	with: (
+		overrides: ClientOverrides
+	) => ApiClient<T, A, TErrorSchemas, TErrorSchema>
+	/**
 	 * The same endpoints and actions, resolving to `Result` instead of throwing
-	 * `ApiError`s. Narrow on `result.error.category`. Other errors (bugs in
-	 * hooks or middleware) still throw.
+	 * `ApiError`s. Narrow on `result.error.category` or `isHttpResponseError(result.error, status)`.
+	 * Other errors (bugs in hooks or middleware) still throw.
 	 */
 	safe: {
 		[K in keyof T]: (
 			...args: RequestArgs<T[K]>
 		) => Promise<
-			Result<ApiWrapperResponse<EndpointResponse<T[K]>>, ApiClientError>
+			Result<
+				ApiWrapperResponse<EndpointResponse<T[K]>>,
+				ApiClientError<EndpointHttpError<T[K], TErrorSchemas, TErrorSchema>>
+			>
 		>
 	} & ([keyof A] extends [never]
 		? unknown
@@ -431,6 +503,7 @@ export type AnyApiClient = {
 	// biome-ignore lint/suspicious/noExplicitAny: accepts every client's argument shapes
 	request(key: string, ...args: any[]): Promise<unknown>
 	cache: ActionCache
+	with(overrides: ClientOverrides): AnyApiClient
 	// biome-ignore lint/suspicious/noExplicitAny: accepts every client's argument shapes
 	safe: Record<string, (...args: any[]) => Promise<Result<unknown, ApiError>>>
 }
@@ -444,7 +517,7 @@ export type EndpointResponse<TEndpoint extends ApiEndpoint> = z.output<
 export type EndpointRequest<TEndpoint extends ApiEndpoint> =
 	RequestInput<TEndpoint>
 
-type ClientReservedKeys = 'request' | 'cache' | 'safe'
+type ClientReservedKeys = 'request' | 'cache' | 'safe' | 'with'
 
 /** Endpoint and action keys of a client (excludes `request`, `cache`, `safe`). */
 export type ClientMethodKey<TClient> = Exclude<
@@ -476,10 +549,12 @@ export type InferRequest<
 
 export type ActionsFactoryHelpers<
 	T extends Record<string, ApiEndpoint>,
-	A extends Record<string, ApiAction> = Record<never, never>
+	A extends Record<string, ApiAction> = Record<never, never>,
+	TErrorSchemas extends ErrorSchemas | undefined = undefined,
+	TErrorSchema extends z.ZodType | undefined = undefined
 > = {
-	api: ApiClient<T, A>
-	defineAction: DefineAction<ApiClient<T, A>>
+	api: ApiClient<T, A, TErrorSchemas, TErrorSchema>
+	defineAction: DefineAction<ApiClient<T, A, TErrorSchemas, TErrorSchema>>
 }
 
 /** Any fetch-compatible function; avoids Bun's `typeof fetch` extras like `preconnect`. */
@@ -498,7 +573,7 @@ export type ApiMiddlewareContext = {
 	method: HttpMethod
 	/** Full URL including the query string. */
 	url: string
-	/** Outgoing headers. Mutate before `next()` to add headers (e.g. `traceparent`). */
+	/** Outgoing headers. Mutate or replace before `next()` to update outgoing headers. */
 	headers: Record<string, string>
 	/** Outgoing request body before serialization, when present. */
 	body?: unknown
@@ -507,18 +582,100 @@ export type ApiMiddlewareContext = {
 	 * unknown keys, for dev/inspection middleware.
 	 */
 	rawResponse?: unknown
+	/** Effective abort signal for the request (caller signal, scoped signal, and `totalTimeoutMs`). */
+	signal?: AbortSignal
 	meta?: RequestMeta
 }
 
 /**
  * Wraps one logical request: `onRequest`, every retry attempt, validation and
- * `checkResponse`. Call `next()` to continue; errors it throws are `ApiError`s
- * that were already redacted and passed to `onError`.
+ * `checkResponse`. Call `next()` to continue; errors it throws are redacted
+ * `ApiError`s, and `onError`/`logger.error` run only if an `ApiError` escapes
+ * the outermost middleware.
  */
 export type ApiMiddleware = (
 	context: ApiMiddlewareContext,
 	next: () => Promise<ApiWrapperResponse<unknown>>
 ) => Promise<ApiWrapperResponse<unknown>>
+
+export type ApiAttemptContext = {
+	/** The client's `name`, when set. */
+	client?: string
+	/** The endpoint key, e.g. `usersGet`. */
+	endpoint: string
+	/** The endpoint's path template when it is a string (e.g. `'/users/:userId'`). */
+	path?: string
+	method: HttpMethod
+	/** Full URL including the query string. */
+	url: string
+	/** Outgoing headers for this attempt. Mutate or replace before `next()`. */
+	headers: Record<string, string>
+	/** Outgoing request body before serialization, when present. */
+	body?: unknown
+	/** 0-based attempt index (`0` for the first try, `1` for the first retry, …). */
+	attempt: number
+	maxRetries: number
+	/** Combined abort signal for this attempt (caller/scoped signal, `totalTimeoutMs`, and `timeoutMs`). */
+	signal: AbortSignal
+	meta?: RequestMeta
+}
+
+/**
+ * Wraps a single HTTP attempt around `fetch`, inside the retry loop. Runs per
+ * attempt and finishes before retry backoff sleeps — ideal for rate limiting
+ * (e.g. `PQueue`), circuit breakers, or per-attempt request signing.
+ */
+export type ApiAttemptMiddleware = (
+	context: ApiAttemptContext,
+	next: () => Promise<Response>
+) => Promise<Response>
+
+export type ClientOverrides = {
+	name?: string
+	/** Overrides the default base URL (mutually exclusive with `baseApiUrls`). */
+	baseUrl?: BaseApiUrl
+	/** Shallow-merged into the parent client's `baseApiUrls` (mutually exclusive with `baseUrl`). */
+	baseApiUrls?: Record<string, BaseApiUrl>
+	defaultBaseApiUrl?: string
+	/** Layered on top of the parent's `defaultHeaders` (child wins per header key, case-insensitive). */
+	defaultHeaders?: DefaultHeaders
+	/** Default `AbortSignal` applied to every call on the derived client (combined with per-call `signal`). */
+	signal?: AbortSignal
+	/** Shallow-merged with the parent's `meta` and per-call `meta`. */
+	meta?: Partial<RequestMeta>
+	responseFormat?: ResponseFormat
+	timeoutMs?: number
+	totalTimeoutMs?: number
+	retries?: number
+	retryDelayMs?: number | ((attempt: number, context: RetryContext) => number)
+	maxRetryDelayMs?: number
+	shouldRetry?: (context: RetryContext) => boolean
+	logger?: Pick<Console, 'debug' | 'error'>
+	fetch?: FetchLike
+	/** Appended after the parent's `use` middleware (parent stays outermost). */
+	use?: readonly ApiMiddleware[]
+	/** Appended after the parent's `useAttempt` middleware (parent stays outermost). */
+	useAttempt?: readonly ApiAttemptMiddleware[]
+	unwrapResponse?: UnwrapResponseFn
+	checkResponse?: (
+		data: unknown,
+		context: CheckResponseContext
+	) => void | Promise<void>
+	onRequest?: (
+		context: OnRequestContext
+	) => RequestInterceptorResult | Promise<RequestInterceptorResult>
+	onResponse?: (context: OnResponseContext) => void | Promise<void>
+	onError?: (error: ApiClientError) => void | Promise<void>
+	onRetry?: (
+		context: OnRetryContext
+	) => RetryInterceptorResult | Promise<RetryInterceptorResult>
+	redact?: (context: ApiErrorContext) => ApiErrorContext
+	/**
+	 * Share the parent client's `cache` (default `true`). Pass `false` for an
+	 * isolated cache when deriving a client for a different tenant or test.
+	 */
+	shareCache?: boolean
+}
 
 export type CheckResponseContext = {
 	endpoint: string
@@ -573,23 +730,35 @@ export type BaseUrlOptions<
 
 type ApiClientCommonConfig<
 	T extends Record<string, ApiEndpoint>,
-	TBaseUrls extends Record<string, BaseApiUrl>
+	TBaseUrls extends Record<string, BaseApiUrl>,
+	TErrorSchemas extends ErrorSchemas | undefined = undefined,
+	TErrorSchema extends z.ZodType | undefined = undefined
 > = {
 	name?: string
 	endpoints: T & ValidEndpointBaseUrls<T, NoInfer<keyof TBaseUrls & string>>
 	/** Static headers, or a function resolved on every request (e.g. auth from a secret store). */
 	defaultHeaders?: DefaultHeaders
+	/** Default metadata shallow-merged into every call's `meta`. */
+	meta?: Partial<RequestMeta>
 	/** Default response reading mode across endpoints (default: `'auto'`). */
 	responseFormat?: ResponseFormat
 	timeoutMs?: number
+	/** Cumulative deadline across all attempts, retry waits, and middleware waits. */
+	totalTimeoutMs?: number
 	retries?: number
-	retryDelayMs?: number | ((attempt: number) => number)
+	retryDelayMs?: number | ((attempt: number, context: RetryContext) => number)
 	maxRetryDelayMs?: number
 	shouldRetry?: (context: RetryContext) => boolean
 	logger?: Pick<Console, 'debug' | 'error'>
 	fetch?: FetchLike
 	/** Middleware around each whole request, in array order (first is outermost). */
 	use?: readonly ApiMiddleware[]
+	/** Middleware around each individual HTTP attempt, inside the retry loop. */
+	useAttempt?: readonly ApiAttemptMiddleware[]
+	/** Default Zod schema for HTTP error responses across endpoints (non-matching bodies degrade to `parsedBody: undefined`). */
+	errorSchema?: TErrorSchema
+	/** Status-keyed Zod schemas for HTTP error responses across endpoints (overridden per status by endpoint `errorSchemas`). */
+	errorSchemas?: TErrorSchemas
 	/**
 	 * Runs after body reading and before `resFormatter`/`resSchema` on every
 	 * attempt. Use it to unwrap API envelopes (`{ success, result, errors }`)
@@ -619,27 +788,51 @@ type ApiClientCommonConfig<
 export type ApiClientConfig<
 	T extends Record<string, ApiEndpoint>,
 	A extends Record<string, ApiAction> = Record<never, never>,
-	TBaseUrls extends Record<string, BaseApiUrl> = Record<string, BaseApiUrl>
+	TBaseUrls extends Record<string, BaseApiUrl> = Record<string, BaseApiUrl>,
+	TErrorSchemas extends ErrorSchemas | undefined = undefined,
+	TErrorSchema extends z.ZodType | undefined = undefined
 > = BaseUrlOptions<TBaseUrls> &
-	ApiClientCommonConfig<T, TBaseUrls> & {
-		actions?: A | ((helpers: ActionsFactoryHelpers<T>) => A)
+	ApiClientCommonConfig<T, TBaseUrls, TErrorSchemas, TErrorSchema> & {
+		actions?:
+			| A
+			| ((
+					helpers: ActionsFactoryHelpers<
+						T,
+						Record<never, never>,
+						TErrorSchemas,
+						TErrorSchema
+					>
+			  ) => A)
 	}
 
 export type ApiClientConfigNoActions<
 	T extends Record<string, ApiEndpoint>,
-	TBaseUrls extends Record<string, BaseApiUrl> = Record<'default', BaseApiUrl>
+	TBaseUrls extends Record<string, BaseApiUrl> = Record<'default', BaseApiUrl>,
+	TErrorSchemas extends ErrorSchemas | undefined = undefined,
+	TErrorSchema extends z.ZodType | undefined = undefined
 > = BaseUrlOptions<TBaseUrls> &
-	ApiClientCommonConfig<T, TBaseUrls> & {
+	ApiClientCommonConfig<T, TBaseUrls, TErrorSchemas, TErrorSchema> & {
 		actions?: undefined
 	}
 
 export type ApiClientConfigWithActions<
 	T extends Record<string, ApiEndpoint>,
 	A extends Record<string, ApiAction>,
-	TBaseUrls extends Record<string, BaseApiUrl> = Record<'default', BaseApiUrl>
+	TBaseUrls extends Record<string, BaseApiUrl> = Record<'default', BaseApiUrl>,
+	TErrorSchemas extends ErrorSchemas | undefined = undefined,
+	TErrorSchema extends z.ZodType | undefined = undefined
 > = BaseUrlOptions<TBaseUrls> &
-	ApiClientCommonConfig<T, TBaseUrls> & {
-		actions: A | ((helpers: ActionsFactoryHelpers<T>) => A)
+	ApiClientCommonConfig<T, TBaseUrls, TErrorSchemas, TErrorSchema> & {
+		actions:
+			| A
+			| ((
+					helpers: ActionsFactoryHelpers<
+						T,
+						Record<never, never>,
+						TErrorSchemas,
+						TErrorSchema
+					>
+			  ) => A)
 	}
 
 export type {

@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { z } from 'zod'
+import PQueue from '../p-queue'
 import {
+	type ApiAttemptMiddleware,
 	type ApiEndpoint,
 	type ApiMiddleware,
 	type ApiResponseError,
@@ -8,7 +10,10 @@ import {
 	defineEndpoint,
 	HttpResponseError,
 	isApiResponseError,
+	isHttpResponseError,
 	isResponseValidationError,
+	RequestAbortedError,
+	RequestTimeoutError,
 	type ResponseValidationError
 } from '.'
 import { createMockFetch, jsonResponse } from './testing'
@@ -152,15 +157,22 @@ describe('use (middleware)', () => {
 		])
 	})
 
-	test('sees errors after redaction and onError', async () => {
+	test('sees redacted errors before onError and logger, so recovery suppresses false reports', async () => {
 		const order: string[] = []
 		let seen: unknown
+		let logged = 0
 		const api = createApiClient({
 			baseApiUrls: { default: 'https://api.test' },
 			endpoints: { getUser },
 			defaultHeaders: { Authorization: 'Bearer secret' },
 			retries: 0,
 			fetch: createMockFetch(() => jsonResponse({}, { status: 404 })),
+			logger: {
+				debug: () => {},
+				error: () => {
+					logged++
+				}
+			},
 			onError: () => {
 				order.push('onError')
 			},
@@ -180,10 +192,196 @@ describe('use (middleware)', () => {
 		await expect(
 			api.getUser({ reqParams: { id: '1' } })
 		).rejects.toBeInstanceOf(HttpResponseError)
-		expect(order).toEqual(['onError', 'middleware'])
+		expect(order).toEqual(['middleware', 'onError'])
+		expect(logged).toBe(1)
 		expect(
 			(seen as HttpResponseError).context.requestHeaders?.Authorization
 		).not.toBe('Bearer secret')
+
+		// Recovering inside middleware by retrying next() suppresses onError/logger.
+		let recoveredErrors = 0
+		let recoveredLogs = 0
+		let attempt = 0
+		const fetch = createMockFetch((req) => {
+			attempt++
+			if (attempt === 1) return jsonResponse({}, { status: 401 })
+			return jsonResponse({ id: req.headers.get('authorization') ?? '' })
+		})
+		const recovering = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { getUser },
+			retries: 0,
+			fetch,
+			logger: {
+				debug: () => {},
+				error: () => {
+					recoveredLogs++
+				}
+			},
+			onError: () => {
+				recoveredErrors++
+			},
+			use: [
+				async (ctx, next) => {
+					ctx.headers = { ...ctx.headers, Authorization: 'Bearer old' }
+					try {
+						return await next()
+					} catch (error) {
+						if (!isHttpResponseError(error, 401)) throw error
+						ctx.headers = { ...ctx.headers, Authorization: 'Bearer fresh' }
+						return next()
+					}
+				}
+			]
+		})
+
+		const res = await recovering.getUser({ reqParams: { id: '1' } })
+		expect(res.data.id).toBe('Bearer fresh')
+		expect(recoveredErrors).toBe(0)
+		expect(recoveredLogs).toBe(0)
+		expect(fetch.calls).toHaveLength(2)
+	})
+
+	test('exposes signal to middleware and maps signal aborts cleanly', async () => {
+		const controller = new AbortController()
+		let receivedSignal: AbortSignal | undefined
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { getUser },
+			fetch: ok,
+			use: [
+				(ctx, next) => {
+					receivedSignal = ctx.signal
+					return new Promise((_resolve, reject) => {
+						ctx.signal?.addEventListener('abort', () =>
+							reject(ctx.signal?.reason)
+						)
+						void next
+					})
+				}
+			]
+		})
+
+		const p = api.safe.getUser({
+			reqParams: { id: '1' },
+			signal: controller.signal
+		})
+		setTimeout(() => controller.abort(new Error('stop')), 5)
+		const result = await p
+		expect(receivedSignal).toBe(controller.signal)
+		expect(result.ok).toBe(false)
+		if (!result.ok) {
+			expect(result.error).toBeInstanceOf(RequestAbortedError)
+		}
+
+		// totalTimeoutMs also aborts middleware via ctx.signal as RequestTimeoutError
+		const timed = await api.safe.getUser({
+			reqParams: { id: '1' },
+			totalTimeoutMs: 15
+		})
+		expect(timed.ok).toBe(false)
+		if (!timed.ok) {
+			expect(timed.error).toBeInstanceOf(RequestTimeoutError)
+			if (timed.error.category === 'timeout') {
+				expect(timed.error.timeoutMs).toBe(15)
+			}
+		}
+	})
+
+	test('useAttempt wraps each HTTP attempt, supports per-attempt signing, and frees slots before retry sleep', async () => {
+		const attempts: number[] = []
+		const signAttempt: ApiAttemptMiddleware = (ctx, next) => {
+			attempts.push(ctx.attempt)
+			ctx.headers['X-Attempt-Sig'] = `sig-${ctx.attempt}`
+			return next()
+		}
+
+		let calls = 0
+		const fetch = createMockFetch(() =>
+			++calls === 1
+				? jsonResponse({}, { status: 503 })
+				: jsonResponse({ id: '1' })
+		)
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { getUser },
+			retryDelayMs: 0,
+			useAttempt: [signAttempt],
+			fetch
+		})
+
+		await api.getUser({ reqParams: { id: '1' } })
+		expect(attempts).toEqual([0, 1])
+		expect(fetch.calls.map((c) => c.headers.get('x-attempt-sig'))).toEqual([
+			'sig-0',
+			'sig-1'
+		])
+
+		// With concurrency: 1 in PQueue, a second request runs while the first is in retry backoff.
+		const queue = new PQueue({ concurrency: 1 })
+		const order: string[] = []
+		let req1Calls = 0
+		const queuedFetch = createMockFetch((request) => {
+			if (request.url.endsWith('/users/1')) {
+				req1Calls++
+				order.push(`req1:attempt${req1Calls}`)
+				return req1Calls === 1
+					? jsonResponse({}, { status: 503 })
+					: jsonResponse({ id: '1' })
+			}
+			order.push('req2')
+			return jsonResponse({ id: '2' })
+		})
+		const rateLimitedApi = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { getUser },
+			retryDelayMs: 30,
+			fetch: queuedFetch,
+			useAttempt: [
+				(ctx, next) => queue.add(() => next(), { signal: ctx.signal })
+			]
+		})
+
+		await Promise.all([
+			rateLimitedApi.getUser({ reqParams: { id: '1' } }),
+			rateLimitedApi.getUser({ reqParams: { id: '2' } })
+		])
+		// req2 runs during req1's retry backoff sleep instead of waiting for req1's retry.
+		expect(order).toEqual(['req1:attempt1', 'req2', 'req1:attempt2'])
+	})
+
+	test('useAttempt abort while queued throws RequestAbortedError without fetching', async () => {
+		const queue = new PQueue({ concurrency: 1 })
+		const blocker = Promise.withResolvers<Response>()
+		const fetch = createMockFetch((req) =>
+			req.url.endsWith('/users/1') ? blocker.promise : jsonResponse({ id: '2' })
+		)
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			endpoints: { getUser },
+			retries: 0,
+			fetch,
+			useAttempt: [
+				(ctx, next) => queue.add(() => next(), { signal: ctx.signal })
+			]
+		})
+
+		const first = api.getUser({ reqParams: { id: '1' } })
+		const controller = new AbortController()
+		const second = api.safe.getUser({
+			reqParams: { id: '2' },
+			signal: controller.signal
+		})
+		controller.abort(new Error('nevermind'))
+
+		const secondResult = await second
+		expect(secondResult.ok).toBe(false)
+		if (!secondResult.ok) {
+			expect(secondResult.error).toBeInstanceOf(RequestAbortedError)
+		}
+		blocker.resolve(jsonResponse({ id: '1' }))
+		await first
+		expect(fetch.calls).toHaveLength(1)
 	})
 
 	test('actions go through middleware via their endpoint calls', async () => {

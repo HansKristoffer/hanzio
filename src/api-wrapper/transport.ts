@@ -2,6 +2,8 @@ import { ZodError, type z } from 'zod'
 import { anySignal, promiseTimeout, raceAbort } from '../promise'
 import { parseRetryAfter } from '../url'
 import type {
+	ApiAttemptContext,
+	ApiAttemptMiddleware,
 	ApiEndpoint,
 	FetchLike,
 	OnResponseContext,
@@ -34,7 +36,17 @@ import {
 	normalizeHeaders
 } from './headers'
 import { redactUrl } from './redaction'
-import { makeFormatterZodError, makeJsonParseZodError } from './zod-issues'
+import {
+	makeFormatterZodError,
+	makeJsonParseZodError,
+	tryParseJson
+} from './zod-issues'
+
+export type RequestDeadline = {
+	timeoutMs: number
+	deadlineAt: number
+	signal: AbortSignal
+}
 
 export type RequestConfig = {
 	method: HttpMethod
@@ -42,6 +54,7 @@ export type RequestConfig = {
 	body: unknown
 	headers: Record<string, string>
 	timeoutMs?: number
+	deadline?: RequestDeadline
 	fetchFn: FetchLike
 	userSignal?: AbortSignal
 }
@@ -75,8 +88,8 @@ type Attempt = {
 }
 
 /**
- * One attempt's deadline: `timeoutMs` and the caller's signal cover the
- * fetch and the body read that follows it.
+ * One attempt's deadline: `timeoutMs`, the cumulative `deadline`, and the
+ * caller's signal cover the fetch, attempt middleware, and body read.
  */
 function startAttempt(config: RequestConfig): Attempt {
 	const timeoutController = new AbortController()
@@ -84,7 +97,11 @@ function startAttempt(config: RequestConfig): Attempt {
 		config.timeoutMs === undefined
 			? undefined
 			: setTimeout(() => timeoutController.abort(), config.timeoutMs)
-	const signal = anySignal(timeoutController.signal, config.userSignal)
+	const signal = anySignal(
+		timeoutController.signal,
+		config.deadline?.signal,
+		config.userSignal
+	)
 	return {
 		signal,
 		abortError: (error, ctx) => {
@@ -94,11 +111,13 @@ function startAttempt(config: RequestConfig): Attempt {
 			) {
 				return error
 			}
-			if (
-				!config.userSignal?.aborted &&
-				timeoutController.signal.aborted &&
-				config.timeoutMs !== undefined
-			) {
+			if (config.userSignal?.aborted) {
+				return new RequestAbortedError(ctx(), error)
+			}
+			if (config.deadline?.signal.aborted) {
+				return new RequestTimeoutError(config.deadline.timeoutMs, ctx())
+			}
+			if (timeoutController.signal.aborted && config.timeoutMs !== undefined) {
 				return new RequestTimeoutError(config.timeoutMs, ctx())
 			}
 			return new RequestAbortedError(ctx(), error)
@@ -110,26 +129,40 @@ function startAttempt(config: RequestConfig): Attempt {
 async function httpRequest(
 	config: RequestConfig,
 	attempt: Attempt,
-	ctx: (over?: Partial<ApiErrorContext>) => ApiErrorContext
+	ctx: (over?: Partial<ApiErrorContext>) => ApiErrorContext,
+	override?: {
+		url?: string
+		headers?: Record<string, string>
+		body?: unknown
+	}
 ): Promise<Response> {
+	const url = override?.url ?? config.fullUrl
+	const headers = override?.headers ?? config.headers
+	const body = override && 'body' in override ? override.body : config.body
+	const reqCtx = () => ctx({ url, requestHeaders: headers, requestBody: body })
 	try {
-		return await config.fetchFn(config.fullUrl, {
+		return await config.fetchFn(url, {
 			method: config.method,
-			headers: config.headers,
+			headers,
 			body: buildFetchBody(
-				config.body,
-				config.headers,
-				(msg) => new ConfigError(msg, ctx())
+				body,
+				headers,
+				(msg) => new ConfigError(msg, reqCtx())
 			),
 			signal: attempt.signal
 		})
 	} catch (error) {
-		if (isDomAbortError(error)) throw attempt.abortError(error, ctx)
+		if (
+			isDomAbortError(error) ||
+			(attempt.signal.aborted && error === attempt.signal.reason)
+		) {
+			throw attempt.abortError(error, reqCtx)
+		}
 		if (error instanceof ConfigError) throw error
 
 		throw new NetworkError(
 			error instanceof Error ? error.message : String(error),
-			ctx(),
+			reqCtx(),
 			error
 		)
 	}
@@ -142,6 +175,35 @@ function isDomAbortError(error: unknown): boolean {
 		'name' in error &&
 		error.name === 'AbortError'
 	)
+}
+
+function isZodAsyncError(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		(error.constructor?.name === '$ZodAsyncError' ||
+			error.message.includes('parseAsync'))
+	)
+}
+
+async function parseErrorBody(
+	body: string,
+	schema: z.ZodType | undefined
+): Promise<unknown> {
+	if (!schema) return undefined
+	const json = tryParseJson(body)
+	const candidate = json !== undefined ? json : body
+	try {
+		const parsed = schema.safeParse(candidate)
+		return parsed.success ? parsed.data : undefined
+	} catch (error) {
+		if (!isZodAsyncError(error)) return undefined
+		try {
+			const parsed = await schema.safeParseAsync(candidate)
+			return parsed.success ? parsed.data : undefined
+		} catch {
+			return undefined
+		}
+	}
 }
 
 async function readErrorResponse(response: Response): Promise<{
@@ -157,14 +219,38 @@ async function readErrorResponse(response: Response): Promise<{
 	}
 }
 
+async function buildHttpResponseError(
+	response: Response,
+	signal: AbortSignal,
+	ctx: () => ApiErrorContext,
+	resolveErrorSchema?: (status: number) => z.ZodType | undefined
+): Promise<HttpResponseError> {
+	const { body, headers: responseHeaders } = await raceAbort(
+		readErrorResponse(response),
+		signal
+	)
+	const schema = resolveErrorSchema?.(response.status)
+	const parsedBody = schema
+		? await raceAbort(parseErrorBody(body, schema), signal)
+		: undefined
+	return new HttpResponseError(
+		response.status,
+		body,
+		responseHeaders,
+		ctx(),
+		parsedBody !== undefined ? { parsedBody } : undefined
+	)
+}
+
 export function getRetryDelay(params: {
-	retryDelay: number | ((attempt: number) => number)
+	retryDelay: number | ((attempt: number, context: RetryContext) => number)
 	attempt: number
+	context?: RetryContext
 	response?: Response
 	maxRetryDelayMs?: number
 }): number {
 	const maxDelay = params.maxRetryDelayMs ?? 30_000
-	const { retryDelay, attempt, response } = params
+	const { retryDelay, attempt, response, context } = params
 
 	// Retry-After is honored only on 429 and 503, the statuses that ask for a wait.
 	if (response && (response.status === 429 || response.status === 503)) {
@@ -172,8 +258,15 @@ export function getRetryDelay(params: {
 		if (retryAfterMs !== undefined) return Math.min(retryAfterMs, maxDelay)
 	}
 
+	const retryContext: RetryContext = context ?? {
+		retryCount: attempt,
+		maxRetries: 0,
+		response
+	}
 	const delayMs =
-		typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay
+		typeof retryDelay === 'function'
+			? retryDelay(attempt, retryContext)
+			: retryDelay
 	// A user function can return a negative or NaN delay; retry right away
 	// instead of letting the sleep reject.
 	return Number.isNaN(delayMs) ? 0 : Math.min(Math.max(0, delayMs), maxDelay)
@@ -182,10 +275,15 @@ export function getRetryDelay(params: {
 type MakeRequestArgs<TValidated> = {
 	config: RequestConfig
 	maxRetries: number
-	retryDelay: number | ((attempt: number) => number)
+	retryDelay: number | ((attempt: number, context: RetryContext) => number)
 	maxRetryDelayMs?: number
 	validateFn: (response: Response, attempt: number) => Promise<TValidated>
 	shouldRetry: (context: RetryContext) => boolean
+	resolveErrorSchema?: (status: number) => z.ZodType | undefined
+	attemptMiddleware?: readonly ApiAttemptMiddleware[]
+	clientName?: string
+	endpointKey?: string
+	endpointPath?: string
 	logger?: Pick<Console, 'debug'>
 	ctx: (over?: Partial<ApiErrorContext>) => ApiErrorContext
 	endpointName: string
@@ -215,6 +313,11 @@ export async function makeRequestWithRetry<TValidated>(
 		maxRetryDelayMs,
 		validateFn,
 		shouldRetry,
+		resolveErrorSchema,
+		attemptMiddleware = [],
+		clientName,
+		endpointKey,
+		endpointPath,
 		logger,
 		ctx,
 		endpointName,
@@ -250,7 +353,39 @@ export async function makeRequestWithRetry<TValidated>(
 				url: redactUrl(fullUrl),
 				attempt: retryCount
 			})
-			const response = await httpRequest(config, attempt, attemptCtx)
+
+			let response: Response
+			if (attemptMiddleware.length === 0) {
+				response = await httpRequest(config, attempt, attemptCtx)
+			} else {
+				const attemptContext: ApiAttemptContext = {
+					client: clientName,
+					endpoint: endpointKey ?? endpointName,
+					path: endpointPath,
+					method,
+					url: config.fullUrl,
+					headers: { ...config.headers },
+					body: config.body,
+					attempt: retryCount,
+					maxRetries,
+					signal: attempt.signal,
+					meta
+				}
+				const dispatchAttempt = (index: number): Promise<Response> => {
+					const current = attemptMiddleware[index]
+					if (!current) {
+						const attemptHeaders = normalizeHeaders(attemptContext.headers)
+						attemptContext.headers = attemptHeaders
+						return httpRequest(config, attempt, attemptCtx, {
+							url: attemptContext.url,
+							headers: attemptHeaders,
+							body: attemptContext.body
+						})
+					}
+					return current(attemptContext, () => dispatchAttempt(index + 1))
+				}
+				response = await dispatchAttempt(0)
+			}
 
 			// Bun types clone() as the undici Response; it is the same runtime object.
 			await onResponse?.({
@@ -275,16 +410,11 @@ export async function makeRequestWithRetry<TValidated>(
 
 			retryCtx = { ...baseRetryCtx, response }
 			if (retryCount >= maxRetries || !shouldRetry(retryCtx)) {
-				const { body, headers: responseHeaders } = await raceAbort(
-					readErrorResponse(response),
-					attempt.signal
-				)
-
-				throw new HttpResponseError(
-					response.status,
-					body,
-					responseHeaders,
-					attemptCtx()
+				throw await buildHttpResponseError(
+					response,
+					attempt.signal,
+					attemptCtx,
+					resolveErrorSchema
 				)
 			}
 		} catch (caught) {
@@ -292,6 +422,11 @@ export async function makeRequestWithRetry<TValidated>(
 
 			// Non-ApiErrors come from bugs in hooks (e.g. onResponse); never retry them.
 			if (!(error instanceof ApiError)) {
+				throw error
+			}
+
+			// Cumulative deadline expiry must never retry.
+			if (config.deadline?.signal.aborted && !config.userSignal?.aborted) {
 				throw error
 			}
 
@@ -311,20 +446,31 @@ export async function makeRequestWithRetry<TValidated>(
 			attempt.end()
 		}
 
+		const effectiveRetrySignal = anySignal(
+			config.deadline?.signal,
+			config.userSignal
+		)
 		const delayMs = getRetryDelay({
 			retryDelay,
 			attempt: retryCount,
+			context: retryCtx,
 			response: retryCtx.response,
 			maxRetryDelayMs
 		})
-		const retryOverride = await onRetry?.({
-			...retryCtx,
-			delayMs,
-			nextAttempt: retryCount + 1,
-			headers: config.headers,
-			signal: config.userSignal,
-			meta
-		})
+		let retryOverride: RetryInterceptorResult
+		try {
+			retryOverride = await onRetry?.({
+				...retryCtx,
+				delayMs,
+				nextAttempt: retryCount + 1,
+				headers: config.headers,
+				signal: effectiveRetrySignal,
+				meta
+			})
+		} catch (error) {
+			retryCtx.response?.body?.cancel().catch(() => {})
+			throw error
+		}
 		if (retryOverride?.headers) {
 			config.headers = normalizeHeaders(retryOverride.headers)
 			onHeadersUpdated?.(config.headers)
@@ -334,12 +480,56 @@ export async function makeRequestWithRetry<TValidated>(
 				? Math.max(0, retryOverride.delayMs)
 				: delayMs
 
+		if (config.userSignal?.aborted) {
+			retryCtx.response?.body?.cancel().catch(() => {})
+			throw new RequestAbortedError(attemptCtx(), config.userSignal.reason)
+		}
+
+		if (config.deadline) {
+			const remainingMs = config.deadline.deadlineAt - Date.now()
+			if (config.deadline.signal.aborted || remainingMs <= 0) {
+				retryCtx.response?.body?.cancel().catch(() => {})
+				throw new RequestTimeoutError(config.deadline.timeoutMs, attemptCtx())
+			}
+			// Don't sleep past the total budget just to time out; surface the last failure now.
+			if (waitMs >= remainingMs) {
+				if (retryCtx.response) {
+					try {
+						throw await buildHttpResponseError(
+							retryCtx.response,
+							effectiveRetrySignal,
+							attemptCtx,
+							resolveErrorSchema
+						)
+					} catch (caught) {
+						if (caught instanceof ApiError) throw caught
+						if (config.userSignal?.aborted) {
+							throw new RequestAbortedError(attemptCtx(), caught)
+						}
+						if (config.deadline.signal.aborted) {
+							throw new RequestTimeoutError(
+								config.deadline.timeoutMs,
+								attemptCtx()
+							)
+						}
+						throw caught
+					}
+				}
+				throw retryCtx.error
+			}
+		}
+
 		// Free the connection now instead of at GC. Not awaited: a clone handed to
 		// onResponse keeps a tee'd body from finishing its cancel, so awaiting could
 		// hang. A failed cancel is ignored because the attempt is already over.
 		retryCtx.response?.body?.cancel().catch(() => {})
 
-		await sleepBeforeRetry(waitMs, config.userSignal, attemptCtx)
+		await sleepBeforeRetry(
+			waitMs,
+			config.userSignal,
+			config.deadline,
+			attemptCtx
+		)
 		retryCount++
 	}
 }
@@ -509,12 +699,20 @@ export function defaultShouldRetry(ctx: RetryContext): boolean {
 
 async function sleepBeforeRetry(
 	ms: number,
-	signal: AbortSignal | undefined,
+	userSignal: AbortSignal | undefined,
+	deadline: RequestDeadline | undefined,
 	ctx: () => ApiErrorContext
 ): Promise<void> {
+	const signal = anySignal(deadline?.signal, userSignal)
 	try {
 		await promiseTimeout(ms, { signal })
 	} catch (error) {
+		if (userSignal?.aborted) {
+			throw new RequestAbortedError(ctx(), error)
+		}
+		if (deadline?.signal.aborted) {
+			throw new RequestTimeoutError(deadline.timeoutMs, ctx())
+		}
 		throw new RequestAbortedError(ctx(), error)
 	}
 }
