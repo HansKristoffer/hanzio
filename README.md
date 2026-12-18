@@ -71,6 +71,16 @@ subpath export:
 `scripts/verify-exports.mjs` imports every entry above from the packed tarball
 in CI, so this table and `package.json#exports` can't drift apart.
 
+## Migrating to 7.0
+
+- `hanzio/api-wrapper`:
+  - `with` is now a reserved client method (`client.with(overrides)`); endpoints
+    and actions cannot be named `with`.
+  - `use` middleware now receives redacted `ApiError`s **before** `onError` and
+    `logger.error` run, so recovery middleware (such as
+    `connectionAuthMiddleware`) can retry `next()` without triggering false
+    error reports.
+
 ## Migrating to 6.0
 
 - `hanzio/secrets`:

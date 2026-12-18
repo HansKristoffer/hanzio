@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { z } from 'zod'
 import {
+	ConfigError,
 	createApiClient,
 	defaultShouldRetry,
 	defineEndpoint,
@@ -746,5 +747,149 @@ describe('refreshing auth headers on retry', () => {
 			'Bearer tok-1',
 			'Bearer tok-2'
 		])
+	})
+
+	test('totalTimeoutMs caps total duration across attempts and never retries after expiring', async () => {
+		let calls = 0
+		const fetch = createMockFetch(
+			(req) =>
+				new Promise((resolve, reject) => {
+					calls++
+					const timer = setTimeout(() => {
+						resolve(jsonResponse({}, { status: 503 }))
+					}, 30)
+					req.signal.addEventListener('abort', () => {
+						clearTimeout(timer)
+						const err = new Error('aborted')
+						err.name = 'AbortError'
+						reject(err)
+					})
+				})
+		)
+
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 5,
+			retryDelayMs: 5,
+			totalTimeoutMs: 45,
+			fetch,
+			endpoints: {
+				ping: defineEndpoint({
+					method: 'GET',
+					path: '/ping',
+					resSchema: z.object({ ok: z.boolean() })
+				})
+			}
+		})
+
+		const err = await api.ping().catch((e: unknown) => e)
+		expect(err).toBeInstanceOf(RequestTimeoutError)
+		expect((err as RequestTimeoutError).timeoutMs).toBe(45)
+		// Attempt 0 finished at ~30ms, attempt 1 was aborted at ~45ms, no attempt 2.
+		expect(calls).toBeLessThanOrEqual(2)
+	})
+
+	test('totalTimeoutMs skips a retry sleep that would outlast the remaining budget and surfaces the last error', async () => {
+		let calls = 0
+		const fetch = createMockFetch(() => {
+			calls++
+			return jsonResponse({ error: 'busy' }, { status: 503 })
+		})
+
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 3,
+			retryDelayMs: 5_000,
+			totalTimeoutMs: 100,
+			fetch,
+			endpoints: {
+				ping: defineEndpoint({
+					method: 'GET',
+					path: '/ping',
+					resSchema: z.object({ ok: z.boolean() })
+				})
+			}
+		})
+
+		const startedAt = Date.now()
+		const err = await api.ping().catch((e: unknown) => e)
+		expect(Date.now() - startedAt).toBeLessThan(80)
+		expect(calls).toBe(1)
+		expect(err).toBeInstanceOf(HttpResponseError)
+		expect((err as HttpResponseError).status).toBe(503)
+		expect((err as HttpResponseError).bodyJson).toEqual({ error: 'busy' })
+	})
+
+	test('totalTimeoutMs aborts slow async defaultHeaders as RequestTimeoutError and rejects invalid values', async () => {
+		expect(() =>
+			createApiClient({
+				baseUrl: 'https://api.test',
+				totalTimeoutMs: 0,
+				endpoints: {}
+			})
+		).toThrow(ConfigError)
+
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			defaultHeaders: () => new Promise(() => {}),
+			fetch: createMockFetch(() => jsonResponse({ ok: true })),
+			endpoints: {
+				ping: defineEndpoint({
+					method: 'GET',
+					path: '/ping',
+					resSchema: z.object({ ok: z.boolean() })
+				})
+			}
+		})
+
+		const err = await api.ping({ totalTimeoutMs: 15 }).catch((e: unknown) => e)
+		expect(err).toBeInstanceOf(RequestTimeoutError)
+		expect((err as RequestTimeoutError).timeoutMs).toBe(15)
+	})
+
+	test('retryDelayMs receives RetryContext with response/error for custom backoff headers', async () => {
+		const seen: Array<{
+			attempt: number
+			status?: number
+			header?: string | null
+		}> = []
+		let calls = 0
+		const fetch = createMockFetch(() => {
+			calls++
+			if (calls === 1) {
+				return new Response('limited', {
+					status: 429,
+					headers: { 'x-custom-wait-ms': '5' }
+				})
+			}
+			return jsonResponse({ ok: true })
+		})
+
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 2,
+			retryDelayMs: (attempt, ctx) => {
+				seen.push({
+					attempt,
+					status: ctx.response?.status,
+					header: ctx.response?.headers.get('x-custom-wait-ms')
+				})
+				return Number(ctx.response?.headers.get('x-custom-wait-ms') ?? 0)
+			},
+			fetch,
+			endpoints: {
+				ping: defineEndpoint({
+					method: 'GET',
+					path: '/ping',
+					resSchema: z.object({ ok: z.boolean() })
+				})
+			}
+		})
+
+		const res = await api.ping()
+		expect(res.data).toEqual({ ok: true })
+		expect(res.retryCount).toBe(1)
+		expect(seen).toEqual([{ attempt: 0, status: 429, header: '5' }])
 	})
 })

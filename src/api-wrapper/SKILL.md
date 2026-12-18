@@ -81,6 +81,17 @@ Client-level options to decide up front:
 - **Observability:** pass `logger` so failures log with category, status,
   sibling keys and fix hints. If the app uses OpenTelemetry, add
   `use: [otelMiddleware(trace.getTracer('app'))]`.
+- **Per-tenant / test specialization:** define the client once and derive
+  scoped instances with `client.with({ baseUrl, defaultHeaders, meta, signal, fetch, retryDelayMs: 0 })`
+  (pass `shareCache: false` for isolated caches).
+- **Typed error payloads:** declare a client-wide `errorSchema` and/or
+  per-status `errorSchemas` (`{ 409: ConflictSchema }`) so
+  `isHttpResponseError(err, 409)` narrows `err.parsedBody` automatically.
+- **Rate limits & shared auth:** put `PQueue` in `useAttempt` so concurrency
+  slots release during retry backoff, and use `connectionAuthMiddleware(auth)`
+  from `hanzio/api-wrapper/connection-auth` in `use` for automatic 401 refresh.
+- **Latency budgets:** set `totalTimeoutMs` alongside per-attempt `timeoutMs`
+  when a call must fail within a cumulative deadline across retries.
 
 ### Step 3: Create Shared Types
 
@@ -250,7 +261,7 @@ It has the same `report()` and also lists `unmodeled keys` that your
 | `hanzio/api-wrapper` | `createApiClient`, `defineEndpoint`, `defineAction`, `paginate`, errors (`isHttpResponseError`, `describeApiError`), `otelMiddleware`, type helpers |
 | `hanzio/api-wrapper/testing` | `createMockFetch`, `jsonResponse` |
 | `hanzio/api-wrapper/dev` | `createApiProbe`, `inspectMiddleware`, `inferZodSchema`, `inferZodSchemaFromSamples` (dev only, never in shipped code) |
-| `hanzio/api-wrapper/connection-auth` | `ConnectionAuthCache` for logins shared across clients |
+| `hanzio/api-wrapper/connection-auth` | `ConnectionAuthCache` and `connectionAuthMiddleware` for logins shared across clients |
 
 The root `hanzio` entry exports none of these. Option names and types are in
 [README.md](./README.md#endpoint-configuration-reference); let `typecheck`
@@ -285,7 +296,7 @@ catch a wrong one.
 | `application/x-www-form-urlencoded` POST | `reqBodyFormat: 'urlencoded'` |
 | `next_cursor` / `has_more` / `Link: rel="next"` | `paginate` with the cursor; `initialCursor` for page numbers |
 | Slow report / export endpoint | Per-endpoint `timeoutMs` and `retries` |
-| Shared OAuth/session login across per-tenant clients | `ConnectionAuthCache` from `hanzio/api-wrapper/connection-auth` |
+| Shared OAuth/session login across per-tenant clients | `ConnectionAuthCache` + `connectionAuthMiddleware(auth)` from `hanzio/api-wrapper/connection-auth` |
 
 ## Checklist
 

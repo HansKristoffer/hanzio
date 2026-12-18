@@ -68,19 +68,56 @@ export class ApiError extends Error {
 	}
 }
 
-export class HttpResponseError extends ApiError {
-	public readonly status: number
+declare const HTTP_ERROR_SCHEMAS: unique symbol
+
+export type HttpErrorSchemaMap = Readonly<Partial<Record<number, unknown>>>
+
+type ParsedBodyOfMap<TMap extends HttpErrorSchemaMap, TDefault> =
+	| TMap[keyof TMap]
+	| TDefault
+
+type ParsedBodyForStatus<
+	TMap extends HttpErrorSchemaMap,
+	TDefault,
+	S extends number
+> = number extends S
+	? ParsedBodyOfMap<TMap, TDefault>
+	: S extends keyof TMap
+		? TMap[S]
+		: TDefault
+
+export type HttpResponseErrorOptions<TParsedBody = unknown> = {
+	parsedBody?: TParsedBody
+}
+
+export class HttpResponseError<
+	TErrorMap extends HttpErrorSchemaMap = Record<never, never>,
+	TDefaultError = unknown,
+	TStatus extends number = number
+> extends ApiError {
+	declare readonly [HTTP_ERROR_SCHEMAS]?: TErrorMap
+	public readonly status: TStatus
 	public readonly body: string
 	public readonly bodyJson?: unknown
+	/**
+	 * Response body parsed against the matching `errorSchemas[status]` or
+	 * `errorSchema`, or `undefined` when no schema matched or parsing failed.
+	 */
+	public readonly parsedBody?: ParsedBodyForStatus<
+		TErrorMap,
+		TDefaultError,
+		TStatus
+	>
 	public readonly responseHeaders: Record<string, string>
 	public readonly contentType?: string
 	public readonly requestId?: string
 
 	constructor(
-		status: number,
+		status: TStatus,
 		body: string,
 		responseHeaders: Record<string, string>,
-		context: ApiErrorContext
+		context: ApiErrorContext,
+		options?: HttpResponseErrorOptions<unknown>
 	) {
 		const preview =
 			body.length > MAX_BODY_PREVIEW
@@ -97,6 +134,9 @@ export class HttpResponseError extends ApiError {
 		this.contentType = getHeader(responseHeaders, 'content-type')
 		this.requestId = extractRequestId(responseHeaders)
 		this.bodyJson = tryParseJson(body)
+		this.parsedBody = options?.parsedBody as
+			| ParsedBodyForStatus<TErrorMap, TDefaultError, TStatus>
+			| undefined
 	}
 
 	override get category(): 'server_error' | 'client_error' {
@@ -119,6 +159,9 @@ export class HttpResponseError extends ApiError {
 			status: this.status,
 			body: this.body,
 			bodyJson: this.bodyJson,
+			...(this.parsedBody !== undefined
+				? { parsedBody: redactValue(this.parsedBody) }
+				: {}),
 			contentType: this.contentType,
 			requestId: this.requestId,
 			responseHeaders: redactHeaders(this.responseHeaders)
@@ -431,8 +474,11 @@ export class ActionError extends ApiError {
  * Discriminated union of all concrete `ApiError` subclasses thrown by the
  * client. Narrow on `error.category` (e.g. `if (error.category === 'client_error') error.status`).
  */
-export type ApiClientError =
-	| HttpResponseError
+export type ApiClientError<
+	// biome-ignore lint/suspicious/noExplicitAny: variance-friendly bound for typed HttpResponseError subclasses
+	THttpError extends HttpResponseError<any, any, any> = HttpResponseError
+> =
+	| THttpError
 	| ResponseValidationError
 	| RequestValidationError
 	| RequestTimeoutError
@@ -446,13 +492,29 @@ export const isApiError = (e: unknown): e is ApiError => e instanceof ApiError
 
 /**
  * Type guard for `HttpResponseError`. Pass a status code or list of status
- * codes to narrow `error.status` to those literals in one check.
+ * codes to narrow `error.status` (and `error.parsedBody` when `errorSchemas` /
+ * `errorSchema` are declared) in one check.
  */
+export function isHttpResponseError<
+	TMap extends HttpErrorSchemaMap,
+	TDefault,
+	TStatus extends number = number
+>(
+	e: ApiClientError<HttpResponseError<TMap, TDefault, TStatus>>
+): e is HttpResponseError<TMap, TDefault, TStatus>
 export function isHttpResponseError(e: unknown): e is HttpResponseError
+export function isHttpResponseError<
+	TMap extends HttpErrorSchemaMap,
+	TDefault,
+	const S extends number
+>(
+	e: ApiClientError<HttpResponseError<TMap, TDefault>>,
+	status: S | readonly S[]
+): e is HttpResponseError<TMap, TDefault, S>
 export function isHttpResponseError<const S extends number>(
 	e: unknown,
 	status: S | readonly S[]
-): e is HttpResponseError & { readonly status: S }
+): e is HttpResponseError<Record<never, never>, unknown, S>
 export function isHttpResponseError(
 	e: unknown,
 	status?: number | readonly number[]

@@ -519,4 +519,102 @@ describe('createApiClient: validation & HTTP errors', () => {
 			throw new Error('expected 404 HttpResponseError')
 		}
 	})
+
+	test('errorSchema and errorSchemas populate parsedBody, respect precedence, and degrade gracefully on mismatches', async () => {
+		const DefaultError = z.object({
+			error: z.object({ code: z.string(), secret: z.string().optional() })
+		})
+		const Client401 = z.object({ reason: z.string() })
+		const ConflictError = z.object({
+			existingId: z.string().transform((v) => v.toUpperCase())
+		})
+
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			errorSchema: DefaultError,
+			errorSchemas: { 401: Client401 },
+			fetch: createMockFetch([
+				jsonResponse({ existingId: 'ord_1' }, { status: 409 }),
+				jsonResponse({ reason: 'expired' }, { status: 401 }),
+				jsonResponse(
+					{ error: { code: 'BAD_INPUT', secret: 'do-not-leak' } },
+					{ status: 400 }
+				),
+				new Response('<html>502 Bad Gateway</html>', {
+					status: 502,
+					headers: { 'content-type': 'text/html' }
+				}),
+				jsonResponse({ error: { code: 'IGNORED' } }, { status: 400 })
+			]),
+			endpoints: {
+				create: defineEndpoint({
+					method: 'POST',
+					path: '/orders',
+					resSchema: z.object({ id: z.string() }),
+					errorSchemas: { 409: ConflictError }
+				}),
+				raw: defineEndpoint({
+					method: 'GET',
+					path: '/raw',
+					resSchema: z.object({ ok: z.boolean() }),
+					errorSchema: false
+				})
+			}
+		})
+
+		// 1. Endpoint status schema (with transform)
+		const r1 = await api.safe.create()
+		expect(r1.ok).toBe(false)
+		if (!r1.ok && isHttpResponseError(r1.error, 409)) {
+			expect(r1.error.parsedBody).toEqual({ existingId: 'ORD_1' })
+		} else {
+			throw new Error('expected 409')
+		}
+
+		// 2. Client status schema
+		const r2 = await api.safe.create()
+		expect(r2.ok).toBe(false)
+		if (!r2.ok && isHttpResponseError(r2.error, 401)) {
+			expect(r2.error.parsedBody).toEqual({ reason: 'expired' })
+		} else {
+			throw new Error('expected 401')
+		}
+
+		// 3. Client default errorSchema + secret redaction in toJSON()
+		const r3 = await api.safe.create()
+		expect(r3.ok).toBe(false)
+		if (!r3.ok && isHttpResponseError(r3.error, 400)) {
+			expect(r3.error.parsedBody).toEqual({
+				error: { code: 'BAD_INPUT', secret: 'do-not-leak' }
+			})
+			expect(JSON.stringify(r3.error.toJSON().parsedBody)).not.toContain(
+				'do-not-leak'
+			)
+			expect(JSON.stringify(r3.error.toJSON().parsedBody)).toContain(
+				'[REDACTED]'
+			)
+		} else {
+			throw new Error('expected 400')
+		}
+
+		// 4. Non-matching HTML 502 degrades gracefully to HttpResponseError with parsedBody: undefined
+		const r4 = await api.safe.create()
+		expect(r4.ok).toBe(false)
+		if (!r4.ok && isHttpResponseError(r4.error, 502)) {
+			expect(r4.error.parsedBody).toBeUndefined()
+			expect(r4.error.body).toContain('502 Bad Gateway')
+		} else {
+			throw new Error('expected 502 HttpResponseError')
+		}
+
+		// 5. Endpoint errorSchema: false opts out of client errorSchema
+		const r5 = await api.safe.raw()
+		expect(r5.ok).toBe(false)
+		if (!r5.ok && isHttpResponseError(r5.error, 400)) {
+			expect(r5.error.parsedBody).toBeUndefined()
+		} else {
+			throw new Error('expected 400')
+		}
+	})
 })

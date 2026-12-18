@@ -1,5 +1,12 @@
-import { expect, test } from 'bun:test'
-import { ConnectionAuthCache } from './connection-auth'
+import { describe, expect, test } from 'bun:test'
+import { z } from 'zod'
+import { connectionAuthContract } from '../testing'
+import { createApiClient, defineEndpoint, HttpResponseError } from '.'
+import {
+	ConnectionAuthCache,
+	connectionAuthMiddleware
+} from './connection-auth'
+import { createMockFetch, jsonResponse } from './testing'
 
 function bind(
 	cache: ConnectionAuthCache,
@@ -70,4 +77,102 @@ test('cache pressure retains pending ownership and prunes after settlement', asy
 	first.resolve({ token: 'first', expiresAt: Date.now() + 10_000 })
 	await Promise.all([one, two])
 	expect(cache.size).toBe(1)
+})
+
+const contractCache = new ConnectionAuthCache()
+
+const readEndpoint = defineEndpoint({
+	method: 'GET',
+	path: '/items',
+	resSchema: z.object({ ok: z.boolean() })
+})
+
+await connectionAuthContract({
+	reset: () => contractCache.clear(),
+	create: (fetchImpl, variant) => {
+		const connectionId = variant === 'connection' ? 'conn-2' : 'conn-1'
+		const apiKey = variant === 'apiKey' ? 'key-2' : 'key-1'
+		const secret = variant === 'secret' ? 'sec-2' : 'sec-1'
+		const auth = contractCache.bind({
+			connectionId,
+			authInputs: [apiKey, secret],
+			refreshMarginMs: 60_000,
+			exchange: async () => {
+				const res = await fetchImpl('https://api.test/oauth/token', {
+					method: 'POST'
+				})
+				const body = (await res.json()) as { token: string }
+				return { token: body.token, expiresAt: Date.now() + 3_600_000 }
+			}
+		})
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			fetch: fetchImpl,
+			use: [connectionAuthMiddleware(auth)],
+			endpoints: { read: readEndpoint }
+		})
+		return {
+			read: () => api.read(),
+			login: async (options) =>
+				(await auth.get({ fresh: true, ...options })).token
+		}
+	},
+	identityChanges: ['apiKey'],
+	isLogin: (url) => url.endsWith('/oauth/token'),
+	loginResponse: (token) => jsonResponse({ token }),
+	readResponse: () => jsonResponse({ ok: true }),
+	tokenHeader: 'authorization'
+})
+
+describe('connectionAuthMiddleware', () => {
+	test('supports custom header/format, suppresses onError on recovered 401, and reports once on second 401', async () => {
+		const cache = new ConnectionAuthCache()
+		let logins = 0
+		const auth = cache.bind({
+			connectionId: 'c1',
+			authInputs: ['k'],
+			refreshMarginMs: 1_000,
+			exchange: async () => ({
+				token: `t-${++logins}`,
+				expiresAt: Date.now() + 60_000
+			})
+		})
+
+		let reported = 0
+		let calls = 0
+		const fetch = createMockFetch(() => {
+			calls++
+			if (calls === 1) return jsonResponse({}, { status: 401 })
+			if (calls === 2) return jsonResponse({ ok: true })
+			return jsonResponse({}, { status: 401 })
+		})
+		const api = createApiClient({
+			baseUrl: 'https://api.test',
+			retries: 0,
+			fetch,
+			onError: () => {
+				reported++
+			},
+			use: [
+				connectionAuthMiddleware(auth, {
+					header: 'X-Api-Token',
+					format: (token) => `Tok ${token}`
+				})
+			],
+			endpoints: { read: readEndpoint }
+		})
+
+		const res = await api.read()
+		expect(res.data).toEqual({ ok: true })
+		expect(reported).toBe(0)
+		expect(fetch.calls.map((c) => c.headers.get('x-api-token'))).toEqual([
+			'Tok t-1',
+			'Tok t-2'
+		])
+
+		// Second call gets 401 twice: fails and reports once.
+		await expect(api.read()).rejects.toBeInstanceOf(HttpResponseError)
+		expect(reported).toBe(1)
+	})
 })

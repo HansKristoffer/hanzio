@@ -1,7 +1,25 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { raceAbort } from '../promise'
+import type { ApiMiddleware } from './types'
 
 export type ConnectionAuthToken = { token: string; expiresAt: number }
+
+export type ConnectionAuthBinding = {
+	get: (options?: {
+		fresh?: boolean
+		signal?: AbortSignal
+	}) => Promise<ConnectionAuthToken>
+	reject: (token: ConnectionAuthToken | string) => void
+}
+
+export type ConnectionAuthMiddlewareOptions = {
+	/** Header carrying the token (default `'Authorization'`). */
+	header?: string
+	/** Formats the token into the header value (default ``Bearer ${token}``). */
+	format?: (token: string) => string
+	/** HTTP status codes that reject the token and retry once (default `[401]`). */
+	refreshOnStatus?: readonly number[]
+}
 
 type Entry = {
 	identity: string
@@ -142,6 +160,67 @@ export class ConnectionAuthCache {
 					state.token = undefined
 				}
 			}
+		}
+	}
+}
+
+function setHeaderCaseInsensitive(
+	headers: Record<string, string>,
+	name: string,
+	value: string
+): void {
+	const lower = name.toLowerCase()
+	for (const key of Object.keys(headers)) {
+		if (key.toLowerCase() === lower && key !== name) {
+			delete headers[key]
+		}
+	}
+	headers[name] = value
+}
+
+function isRefreshableStatusError(
+	error: unknown,
+	statuses: readonly number[]
+): boolean {
+	if (typeof error !== 'object' || error === null) return false
+	const candidate = error as { name?: unknown; status?: unknown }
+	return (
+		candidate.name === 'HttpResponseError' &&
+		typeof candidate.status === 'number' &&
+		statuses.includes(candidate.status)
+	)
+}
+
+/**
+ * Middleware that attaches a token from `ConnectionAuthCache.bind(...)` to each
+ * request and, on a `401` (or `refreshOnStatus`), rejects that exact token
+ * generation, fetches a fresh token, and retries the request once.
+ *
+ * @example
+ * const auth = authCache.bind({ connectionId, authInputs, refreshMarginMs: 60_000, exchange })
+ * const api = createApiClient({ baseUrl, use: [connectionAuthMiddleware(auth)], endpoints })
+ */
+export function connectionAuthMiddleware(
+	auth: ConnectionAuthBinding,
+	options: ConnectionAuthMiddlewareOptions = {}
+): ApiMiddleware {
+	const {
+		header = 'Authorization',
+		format = (token) => `Bearer ${token}`,
+		refreshOnStatus = [401]
+	} = options
+
+	return async (context, next) => {
+		const current = await auth.get({ signal: context.signal })
+		setHeaderCaseInsensitive(context.headers, header, format(current.token))
+		try {
+			return await next()
+		} catch (error) {
+			if (!isRefreshableStatusError(error, refreshOnStatus)) throw error
+			auth.reject(current)
+			const fresh = await auth.get({ signal: context.signal })
+			setHeaderCaseInsensitive(context.headers, header, format(fresh.token))
+			return next()
 		}
 	}
 }
